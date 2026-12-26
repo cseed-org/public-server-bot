@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
+use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
     application::{command::Command, interaction::Interaction},
@@ -47,6 +48,7 @@ pub struct Rest {
     client: Client,
     guild: Id<GuildMarker>,
     officer_channel: Option<Id<ChannelMarker>>,
+    own_id: OnceCell<Id<UserMarker>>,
 }
 
 /// `fake_host` is a fake server's address in tests. `None` connects to Discord.
@@ -75,6 +77,7 @@ impl Rest {
             client: client(token, fake_host),
             guild,
             officer_channel,
+            own_id: OnceCell::new(),
         }
     }
 
@@ -112,6 +115,22 @@ impl Rest {
         Ok(())
     }
 
+    /// The bot's own ID, which never changes.
+    async fn own_id(&self) -> Result<Id<UserMarker>, SendError> {
+        let read = async || {
+            let user = self
+                .client
+                .current_user()
+                .await
+                .map_err(|error| send_error(&error))?
+                .model()
+                .await
+                .map_err(|_| UNREADABLE)?;
+            Ok(user.id)
+        };
+        self.own_id.get_or_try_init(read).await.copied()
+    }
+
     async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
         let roles = self
             .client
@@ -121,13 +140,37 @@ impl Rest {
             .models()
             .await
             .map_err(|_| UNREADABLE)?;
-        match roles.iter().find(|candidate| candidate.id == role) {
-            None => Err(SendError::Refused("the role does not exist")),
-            Some(role) if role.managed || role.permissions.intersects(POWERS) => Err(
-                SendError::Refused("the role has admin or moderation powers, or is managed"),
-            ),
-            Some(_) => Ok(()),
+        let role = roles
+            .iter()
+            .find(|candidate| candidate.id == role)
+            .ok_or(SendError::Refused("the role does not exist"))?;
+        if role.managed || role.permissions.intersects(POWERS) {
+            return Err(SendError::Refused(
+                "the role has admin or moderation powers, or is managed",
+            ));
         }
+        let bot = self
+            .fetch(self.own_id().await?)
+            .await?
+            .ok_or(SendError::Refused("the bot is not in the server"))?;
+        // Everyone has the role that shares the server's ID.
+        let own: Vec<_> = roles
+            .iter()
+            .filter(|role| bot.roles.contains(&role.id) || role.id == self.guild.cast())
+            .collect();
+        let able = Permissions::ADMINISTRATOR.union(Permissions::MANAGE_ROLES);
+        if !own.iter().any(|role| role.permissions.intersects(able)) {
+            return Err(SendError::Refused(
+                "the bot lacks the Manage Roles permission",
+            ));
+        }
+        // At the same position, Discord ranks the older role higher. Treat that as too high.
+        if own.iter().all(|own| own.position <= role.position) {
+            return Err(SendError::Refused(
+                "the role is not below the bot's highest role",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -210,6 +253,10 @@ impl RoleChanges for Rest {
             };
             result.map(drop).map_err(|error| send_error(&error))
         })
+    }
+
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(self.check_role(role))
     }
 }
 

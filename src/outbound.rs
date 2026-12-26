@@ -93,20 +93,31 @@ pub trait MailSender: Send + Sync {
 }
 
 pub trait RoleChanges: Send + Sync {
-    /// Must refuse to add a role that has admin or moderation powers.
+    /// Must refuse to add a role that `check` refuses.
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
+    /// Whether the bot may give out this role and is able to. It changes nothing.
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
 }
 
 pub trait OfficerNotices: Send + Sync {
     fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
 }
 
+/// Which memberships still exist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Existing {
+    /// Those of the requested ones that do.
+    pub ids: Vec<String>,
+    /// How many members there are in all. A sudden drop means that the list is broken.
+    pub total: u64,
+}
+
 /// The website's membership service.
 pub trait MemberLookup: Send + Sync {
     /// The membership that an email belongs to.
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>>;
-    /// Which of these memberships still exist.
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>>;
+    /// Which of these memberships still exist. At most 100 at a time.
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>>;
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>>;
 }
 
@@ -152,7 +163,7 @@ impl MemberLookup for NotSetUp {
         Box::pin(async { Err(NO_LOOKUP) })
     }
 
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async { Err(NO_LOOKUP) })
     }
 
@@ -241,6 +252,12 @@ impl Outbound {
             self.senders.officers.notify(message)
         })
         .await
+    }
+
+    /// Whether the bot may give out this role and is able to. It only reads, so it also works in
+    /// practice mode.
+    pub async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+        self.senders.roles.check(role).await
     }
 
     /// Changes a role and records it in `role_log`, before and after.

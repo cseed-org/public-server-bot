@@ -7,9 +7,9 @@ use public_server_bot::{
         RoleChanges, Sent, ServerMembers,
     },
     testing::{
-        CHANNEL, Effect, Fakes, GUILD, PERSON, TOKEN,
+        BOT, CHANNEL, Effect, Fakes, GUILD, PERSON, TOKEN,
         http::FakeHttp,
-        payloads::{application, button, member_json, message, role},
+        payloads::{application, button, member_json, message, role, user},
     },
 };
 use serde_json::{Value, json};
@@ -66,6 +66,8 @@ async fn practice_mode_changes_nothing_outside() {
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
+    // Reading is allowed, so officers hear about a wrong role before practice mode ends.
+    assert_eq!(outbound.check_role(CHANGE.role).await, Ok(()));
     assert_eq!(fakes.world.effects(), []);
     assert_eq!(log_statuses(&fakes).await, ["practice"]);
 }
@@ -184,23 +186,51 @@ async fn failures_say_whether_to_try_again() {
     ));
 }
 
+const BOT_ROLE: u64 = 810;
+
+/// A role at this position in the server's list. A higher one ranks above a lower one.
+fn role_at(id: u64, permissions: u64, position: i64) -> Value {
+    let mut role = role(id, permissions);
+    role["position"] = json!(position);
+    role
+}
+
+/// A server with these roles, in which the bot has `BOT_ROLE`.
+async fn server_with(roles: &[Value]) -> FakeHttp {
+    FakeHttp::start(vec![
+        ("GET /api/v10/guilds/200/roles", 200, json!(roles)),
+        ("GET /api/v10/users/@me", 200, user(BOT, true)),
+        (
+            "GET /api/v10/guilds/200/members/100",
+            200,
+            member_json(BOT, &[BOT_ROLE]),
+        ),
+        ("/members/400/roles/", 204, Value::Null),
+    ])
+    .await
+}
+
+const MANAGE_ROLES: u64 = 1 << 28;
+
+fn changes(server: &FakeHttp) -> usize {
+    let requests = server.requests();
+    let changes = requests
+        .iter()
+        .filter(|request| !request.line.starts_with("GET"));
+    changes.count()
+}
+
 #[tokio::test]
 async fn only_harmless_roles_are_given_out() {
     let mut managed = role(803, 0);
     managed["managed"] = json!(true);
-    let server = FakeHttp::start(vec![
-        // Administrator, and moderate members.
-        (
-            "GET /api/v10/guilds/200/roles",
-            200,
-            json!([
-                role(800, 1 << 10),
-                role(801, 1 << 3),
-                role(802, 1 << 40),
-                managed
-            ]),
-        ),
-        ("/members/400/roles/", 204, Value::Null),
+    // Administrator, and moderate members.
+    let server = server_with(&[
+        role(800, 1 << 10),
+        role(801, 1 << 3),
+        role(802, 1 << 40),
+        managed,
+        role_at(BOT_ROLE, MANAGE_ROLES, 5),
     ])
     .await;
     let rest = rest(&server);
@@ -222,14 +252,8 @@ async fn only_harmless_roles_are_given_out() {
             })
             .await;
         assert!(matches!(refused, Err(SendError::Refused(_))), "{id}");
+        assert_eq!(rest.check(Id::new(id)).await, refused);
     }
-    let changes = |server: &FakeHttp| {
-        server
-            .requests()
-            .iter()
-            .filter(|request| !request.line.starts_with("GET"))
-            .count()
-    };
     assert_eq!(changes(&server), 1);
 
     // Taking a role away is always allowed.
@@ -239,6 +263,51 @@ async fn only_harmless_roles_are_given_out() {
     };
     rest.change(remove).await.unwrap();
     assert_eq!(changes(&server), 2);
+}
+
+#[tokio::test]
+async fn a_role_must_rank_below_the_bot() {
+    let everyone = |permissions| role_at(GUILD, permissions, 0);
+    for (own, permissions, wanted, expected) in [
+        (5, MANAGE_ROLES, 4, Ok(())),
+        // Administrator includes every permission.
+        (5, 1 << 3, 4, Ok(())),
+        (
+            5,
+            MANAGE_ROLES,
+            5,
+            Err("the role is not below the bot's highest role"),
+        ),
+        (
+            5,
+            MANAGE_ROLES,
+            6,
+            Err("the role is not below the bot's highest role"),
+        ),
+        (5, 0, 4, Err("the bot lacks the Manage Roles permission")),
+    ] {
+        let server = server_with(&[
+            everyone(0),
+            role_at(800, 0, wanted),
+            role_at(BOT_ROLE, permissions, own),
+        ])
+        .await;
+        let expected = expected.map_err(SendError::Refused);
+        let rest = rest(&server);
+        assert_eq!(rest.check(CHANGE.role).await, expected);
+        assert_eq!(changes(&server), 0, "a check changes nothing");
+        // It is checked again at every change, because the order can change.
+        assert_eq!(rest.change(CHANGE).await, expected);
+        assert_eq!(changes(&server), usize::from(expected.is_ok()));
+    }
+    // The permission can also come from the role that everyone has.
+    let server = server_with(&[
+        everyone(MANAGE_ROLES),
+        role_at(800, 0, 1),
+        role_at(BOT_ROLE, 0, 5),
+    ])
+    .await;
+    assert_eq!(rest(&server).check(CHANGE.role).await, Ok(()));
 }
 
 #[tokio::test]

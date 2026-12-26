@@ -16,8 +16,8 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup, OfficerNotices,
-        Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        DirectMessages, Existing, InteractionReplies, Mail, MailSender, MemberLookup,
+        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
     },
     store::Store,
 };
@@ -34,7 +34,10 @@ use twilight_model::{
     application::interaction::Interaction,
     guild::Member,
     http::interaction::InteractionResponse,
-    id::{Id, marker::UserMarker},
+    id::{
+        Id,
+        marker::{RoleMarker, UserMarker},
+    },
 };
 
 pub const BOT: u64 = 100;
@@ -163,6 +166,10 @@ impl RoleChanges for FakeWorld {
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         self.record(Effect::Role(change))
     }
+
+    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        self.answer(())
+    }
 }
 
 impl OfficerNotices for FakeWorld {
@@ -195,10 +202,13 @@ impl MemberLookup for FakeWorld {
         self.answer(memberships.get(email.expose_secret()).cloned())
     }
 
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         let memberships = self.memberships.lock().unwrap();
         let exists = |id: &&String| memberships.values().any(|known| known == *id);
-        self.answer(ids.iter().filter(exists).cloned().collect())
+        self.answer(Existing {
+            ids: ids.iter().filter(exists).cloned().collect(),
+            total: memberships.len() as u64,
+        })
     }
 
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
