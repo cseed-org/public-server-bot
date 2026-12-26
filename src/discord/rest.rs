@@ -5,8 +5,8 @@ use crate::{
     error::SendError,
     features::OFFICER_PERMISSIONS,
     outbound::{
-        DirectMessages, InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
-        RoleChange, RoleChanges, ServerMembers,
+        ChannelMessages, DirectMessages, InteractionReplies, OfficerNotices, Outgoing,
+        REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -18,7 +18,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -102,13 +102,22 @@ impl Rest {
             .map_err(|error| send_error(&error))
     }
 
-    async fn post(&self, to: Id<ChannelMarker>, message: &Outgoing) -> Result<(), SendError> {
-        self.client
-            .create_message(to)
+    async fn create(
+        &self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &Outgoing,
+    ) -> Result<(), SendError> {
+        let mut request = self
+            .client
+            .create_message(channel)
             .content(&message.text)
-            .components(&message.components)
-            .await
-            .map_err(|error| send_error(&error))?;
+            .components(&message.components);
+        if let Some(reply_to) = reply_to {
+            // If that message is gone by now, this is posted without the reference.
+            request = request.reply(reply_to).fail_if_not_exists(false);
+        }
+        request.await.map_err(|error| send_error(&error))?;
         Ok(())
     }
 
@@ -173,8 +182,19 @@ impl DirectMessages for Rest {
                 .model()
                 .await
                 .map_err(|_| UNREADABLE)?;
-            self.post(channel.id, message).await
+            self.create(channel.id, None, message).await
         })
+    }
+}
+
+impl ChannelMessages for Rest {
+    fn post<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(self.create(channel, reply_to, message))
     }
 }
 
@@ -184,7 +204,7 @@ impl OfficerNotices for Rest {
             let channel = self
                 .officer_channel
                 .ok_or(SendError::Refused("the officer channel is not set up"))?;
-            self.post(channel, message).await
+            self.create(channel, None, message).await
         })
     }
 }

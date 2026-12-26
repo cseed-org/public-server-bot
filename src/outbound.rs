@@ -17,7 +17,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{RoleMarker, UserMarker},
+        marker::{ChannelMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -84,6 +84,17 @@ pub trait DirectMessages: Send + Sync {
     fn send<'a>(
         &'a self,
         to: Id<UserMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
+}
+
+pub trait ChannelMessages: Send + Sync {
+    /// Posts in a server channel, as a reply if `reply_to` is set. Must ping nobody, not even
+    /// the person replied to.
+    fn post<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>>;
 }
@@ -174,6 +185,7 @@ pub enum Sent {
 #[derive(Clone)]
 pub struct Senders {
     pub direct_messages: Arc<dyn DirectMessages>,
+    pub channels: Arc<dyn ChannelMessages>,
     pub mail: Arc<dyn MailSender>,
     pub roles: Arc<dyn RoleChanges>,
     pub officers: Arc<dyn OfficerNotices>,
@@ -228,6 +240,19 @@ impl Outbound {
     ) -> Result<Sent, SendError> {
         self.send("a direct message", || {
             self.senders.direct_messages.send(to, message)
+        })
+        .await
+    }
+
+    /// Posts a message that everyone in the channel sees, as a reply if `reply_to` is set.
+    pub async fn post(
+        &self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        self.send("a channel message", || {
+            self.senders.channels.post(channel, reply_to, message)
         })
         .await
     }
