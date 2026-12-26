@@ -4,28 +4,14 @@ use public_server_bot::{
         BOT, CHANNEL, GUILD, TOKEN,
         gateway::FakeGateway,
         http::FakeHttp,
-        payloads::{message, user},
+        payloads::{application, message, user},
     },
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{collections::HashMap, io::Write as _, time::Duration};
 use twilight_model::id::Id;
 
 const PRIVATE: &str = "private-words";
-
-fn application(flags: u64) -> Value {
-    json!({
-        "id": "101",
-        "name": "synthetic",
-        "icon": null,
-        "description": "",
-        "bot_public": false,
-        "bot_require_code_grant": false,
-        "verify_key": "",
-        "team": null,
-        "flags": flags,
-    })
-}
 
 fn check(server: &FakeGateway, http: &FakeHttp) -> Check {
     Check {

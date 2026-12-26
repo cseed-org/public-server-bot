@@ -14,12 +14,16 @@ use crate::{
 };
 use std::{fmt, sync::Arc};
 use twilight_model::{
-    application::interaction::{Interaction, InteractionData},
+    application::{
+        command::{Command, CommandOption, CommandType},
+        interaction::{Interaction, InteractionData},
+    },
     channel::Message,
     gateway::{
         Intents,
         payload::incoming::{MemberAdd, MemberRemove, MemberUpdate},
     },
+    guild::Permissions,
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker},
@@ -75,8 +79,9 @@ pub struct Context {
 /// Something that happened on Discord, already checked to come from the configured server.
 #[derive(Clone, Debug)]
 pub enum Incoming {
-    /// A button or form whose `custom_id` starts with the feature's name. In a DM it carries no
-    /// server member: fetch it, and check it again before any change.
+    /// A button or form whose `custom_id` starts with the feature's name, or one of its slash
+    /// commands. In a DM it carries no server member: fetch it, and check it again before any
+    /// change.
     Interaction(Arc<Interaction>),
     /// A person directly @mentioned the bot.
     Mention(Arc<Message>),
@@ -94,6 +99,13 @@ pub trait Feature: Send + Sync {
         Intents::empty()
     }
 
+    /// Its slash commands, built with [`officer_command`]. They are set on the server once, at
+    /// every start. Handlers must still check the officer role: server admins can show a command
+    /// to anyone.
+    fn commands(&self) -> Vec<Command> {
+        Vec::new()
+    }
+
     /// Handles one event, outside the gateway loop and at the same time as others. Discord may
     /// repeat an event, and drops an interaction that has no first response within 3 seconds.
     fn handle<'a>(
@@ -107,6 +119,42 @@ pub trait Feature: Send + Sync {
     fn tasks(&self, _context: &Context) -> Vec<Boxed<'static, ()>> {
         Vec::new()
     }
+}
+
+/// Who sees a slash command by default: people who may already give out roles.
+pub const OFFICER_PERMISSIONS: Permissions = Permissions::MANAGE_ROLES;
+
+/// Builds a slash command that only officers see. `name` is `feature-action`, in lower case.
+#[must_use]
+#[allow(deprecated)] // The type has a deprecated field that has to be named.
+pub fn officer_command(name: &str, description: &str, options: Vec<CommandOption>) -> Command {
+    Command {
+        application_id: None,
+        contexts: None,
+        default_member_permissions: Some(OFFICER_PERMISSIONS),
+        description: description.to_owned(),
+        description_localizations: None,
+        dm_permission: None,
+        guild_id: None,
+        id: None,
+        integration_types: None,
+        kind: CommandType::ChatInput,
+        name: name.to_owned(),
+        name_localizations: None,
+        nsfw: None,
+        options,
+        version: Id::new(1),
+    }
+}
+
+/// The name of the feature that an interaction belongs to: what comes before the first `:` of a
+/// `custom_id`, or before the first `-` of a command's name.
+#[must_use]
+pub fn owner(interaction: &Interaction) -> Option<&str> {
+    if let Some(InteractionData::ApplicationCommand(command)) = &interaction.data {
+        return command.name.split_once('-').map(|(feature, _)| feature);
+    }
+    parse_custom_id(interaction).map(|(feature, _)| feature)
 }
 
 /// Builds the `custom_id` of a button or form: `feature:action`. Discord allows 100 characters.

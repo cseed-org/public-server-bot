@@ -1,6 +1,6 @@
 //! Hands events to the features, outside the gateway loop.
 
-use crate::features::{Context, Feature, Incoming, parse_custom_id};
+use crate::features::{Context, Feature, Incoming, owner};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -103,7 +103,7 @@ fn report(ended: &Result<(), tokio::task::JoinError>) {
     }
 }
 
-/// An interaction goes to the one feature its `custom_id` names, and anything else to all.
+/// An interaction goes to the one feature that owns it, and anything else to all.
 fn receivers<'a>(
     incoming: &Incoming,
     features: &'a [Arc<dyn Feature>],
@@ -111,10 +111,10 @@ fn receivers<'a>(
     let Incoming::Interaction(interaction) = incoming else {
         return features.iter().collect();
     };
-    let name = parse_custom_id(interaction).map(|(name, _)| name);
+    let name = owner(interaction);
     let receiver = features.iter().find(|feature| Some(feature.name()) == name);
     if receiver.is_none() {
-        tracing::warn!("a button or form belongs to no feature");
+        tracing::warn!("an interaction belongs to no feature");
     }
     receiver.into_iter().collect()
 }

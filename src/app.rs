@@ -72,7 +72,24 @@ async fn run(config: Config, registry: Registry) -> ExitCode {
     };
     tracing::info!(practice_mode = config.practice_mode, features = ?registry, "starting");
     outbound::install_tls();
-    let context = context(&config, &registry, store);
+    let discord = Arc::new(Rest::new(
+        &config.discord_token,
+        config.guild_id,
+        registry.officer_channel,
+        None,
+    ));
+    let commands: Vec<_> = registry
+        .features
+        .iter()
+        .flat_map(|feature| feature.commands())
+        .collect();
+    let context = context(&config, &registry, store, discord.clone());
+    tokio::spawn(async move {
+        // The bot works without them, so a failure here must not stop it.
+        if let Err(error) = discord.set_commands(commands).await {
+            tracing::error!("the slash commands could not be set: {error}");
+        }
+    });
     let gateway = Gateway {
         token: config.discord_token,
         health_file: config.health_file,
@@ -96,14 +113,8 @@ async fn run(config: Config, registry: Registry) -> ExitCode {
     }
 }
 
-fn context(config: &Config, registry: &Registry, store: Store) -> Context {
+fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest>) -> Context {
     let clock = Arc::new(SystemClock);
-    let discord = Arc::new(Rest::new(
-        &config.discord_token,
-        config.guild_id,
-        registry.officer_channel,
-        None,
-    ));
     let senders = Senders {
         direct_messages: discord.clone(),
         mail: registry.mail.clone().unwrap_or_else(|| Arc::new(NotSetUp)),

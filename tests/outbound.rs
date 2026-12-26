@@ -1,6 +1,7 @@
 use public_server_bot::{
     discord::rest::Rest,
     error::SendError,
+    features::officer_command,
     outbound::{
         DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing, RoleAction, RoleChange,
         RoleChanges, Sent, ServerMembers,
@@ -8,7 +9,7 @@ use public_server_bot::{
     testing::{
         CHANNEL, Effect, Fakes, GUILD, PERSON, TOKEN,
         http::FakeHttp,
-        payloads::{button, member_json, message, role},
+        payloads::{application, button, member_json, message, role},
     },
 };
 use serde_json::{Value, json};
@@ -277,4 +278,34 @@ async fn interactions_are_answered() {
     let requests = server.requests();
     assert!(requests[0].line.contains("/interactions/700/"));
     assert!(requests[1].line.contains("/webhooks/101/"));
+}
+
+#[tokio::test]
+async fn slash_commands_are_for_officers_by_default() {
+    let server = FakeHttp::start(vec![
+        ("GET /api/v10/applications/@me", 200, application(0)),
+        (
+            "PUT /api/v10/applications/101/guilds/200/commands",
+            200,
+            json!([]),
+        ),
+    ])
+    .await;
+    let mut unmarked = officer_command("roles-other", "Synthetic", vec![]);
+    unmarked.default_member_permissions = None;
+    let queue = officer_command("roles-queue", "Synthetic", vec![]);
+    let commands = vec![queue, unmarked];
+    rest(&server).set_commands(commands).await.unwrap();
+
+    let body = server.requests().last().unwrap().body.clone();
+    let sent: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sent[0]["name"], "roles-queue");
+    for command in sent.as_array().unwrap() {
+        // Manage Roles.
+        assert_eq!(command["default_member_permissions"], "268435456");
+    }
+
+    let failing = FakeHttp::start(vec![]).await;
+    let result = rest(&failing).set_commands(vec![]).await;
+    assert!(matches!(result, Err(SendError::Refused(_))));
 }

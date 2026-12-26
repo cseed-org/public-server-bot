@@ -118,6 +118,36 @@ pub fn button(custom_id: &str, in_server: bool) -> Interaction {
     serde_json::from_value(button_json(custom_id, in_server)).unwrap()
 }
 
+/// A slash command without options, used in the server.
+#[must_use]
+pub fn command_json(name: &str) -> Value {
+    let mut command = button_json("", true);
+    command["type"] = json!(2);
+    command["data"] = json!({"id": "900", "name": name, "type": 1});
+    command
+}
+
+#[must_use]
+pub fn command(name: &str) -> Interaction {
+    serde_json::from_value(command_json(name)).unwrap()
+}
+
+/// The bot's own application. `flags` are the portal's settings.
+#[must_use]
+pub fn application(flags: u64) -> Value {
+    json!({
+        "id": "101",
+        "name": "synthetic",
+        "icon": null,
+        "description": "",
+        "bot_public": false,
+        "bot_require_code_grant": false,
+        "verify_key": "",
+        "team": null,
+        "flags": flags,
+    })
+}
+
 /// A sent form. `fields` are the text inputs' `custom_id`s and values.
 #[must_use]
 pub fn form_json(custom_id: &str, fields: &[(&str, &str)]) -> Value {

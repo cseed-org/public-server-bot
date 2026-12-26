@@ -3,12 +3,12 @@
 use public_server_bot::{
     clock::{Clock as _, SystemClock},
     error::SendError,
-    features::{custom_id, parse_custom_id},
+    features::{custom_id, owner, parse_custom_id},
     outbound::{InteractionReplies as _, MemberLookup as _, Outgoing, ServerMembers as _},
     testing::{
         Effect, Fakes,
         http::{self, FakeHttp},
-        payloads::{button, form, member},
+        payloads::{button, command, form, member},
     },
 };
 use serde_json::json;
@@ -80,6 +80,14 @@ fn custom_ids_round_trip() {
     assert_eq!(parse_custom_id(&button(&id, false)), expected);
     assert_eq!(parse_custom_id(&form(&id, &[("code", "000000")])), expected);
     assert_eq!(parse_custom_id(&button("none", true)), None);
+}
+
+#[test]
+fn interactions_name_their_feature() {
+    assert_eq!(owner(&button("roles:keep:7", true)), Some("roles"));
+    assert_eq!(owner(&command("roles-queue-all")), Some("roles"));
+    assert_eq!(owner(&command("roles")), None);
+    assert_eq!(parse_custom_id(&command("roles-queue")), None);
 }
 
 #[test]

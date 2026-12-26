@@ -3,12 +3,12 @@ use public_server_bot::{
     app::logging,
     discord::{self, Gateway, GatewayError},
     error::Failure,
-    features::{Context, Feature, Incoming},
+    features::{Context, Feature, Incoming, parse_custom_id},
     health, outbound,
     testing::{
         BOT, Fakes, GUILD, Logs, PERSON, TOKEN,
         gateway::FakeGateway,
-        payloads::{button_json, form_json, guild, member_json, message, user},
+        payloads::{button_json, command_json, form_json, guild, member_json, message, user},
         until, within,
     },
 };
@@ -121,8 +121,8 @@ impl Feature for Recorder {
         Box::pin(async move {
             let what = match &incoming {
                 Incoming::Interaction(interaction) => {
-                    let (_, action) =
-                        public_server_bot::features::parse_custom_id(interaction).unwrap();
+                    let action =
+                        parse_custom_id(interaction).map_or("command", |(_, action)| action);
                     match action {
                         "crash" => panic!("synthetic"),
                         "fail" => return Err(Failure("synthetic failure")),
@@ -181,6 +181,8 @@ async fn events_reach_the_right_features() {
         ),
         ("INTERACTION_CREATE", button_json("one:crash", true)),
         ("INTERACTION_CREATE", button_json("one:fail", true)),
+        ("INTERACTION_CREATE", command_json("two-list-all")),
+        ("INTERACTION_CREATE", command_json("nobody-x")),
         ("INTERACTION_CREATE", button_json("nobody:x", true)),
         ("INTERACTION_CREATE", button_json("no-separator", true)),
         ("INTERACTION_CREATE", elsewhere),
@@ -217,6 +219,7 @@ async fn events_reach_the_right_features() {
             "one left",
             "one slow",
             "one updated",
+            "two command",
             "two form",
             "two in-dm",
             "two joined",
@@ -227,7 +230,7 @@ async fn events_reach_the_right_features() {
     let text = logs.text();
     assert_eq!(text.matches("a handler crashed").count(), 1, "{text}");
     assert_eq!(text.matches("synthetic failure").count(), 1, "{text}");
-    assert_eq!(text.matches("belongs to no feature").count(), 2, "{text}");
+    assert_eq!(text.matches("belongs to no feature").count(), 3, "{text}");
     assert!(!text.contains(PRIVATE), "{text}");
 }
 

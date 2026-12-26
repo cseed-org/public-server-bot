@@ -3,6 +3,7 @@
 use crate::{
     Boxed,
     error::SendError,
+    features::OFFICER_PERMISSIONS,
     outbound::{
         DirectMessages, InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
         RoleChange, RoleChanges, ServerMembers,
@@ -11,7 +12,7 @@ use crate::{
 use secrecy::{ExposeSecret as _, SecretString};
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
-    application::interaction::Interaction,
+    application::{command::Command, interaction::Interaction},
     channel::message::AllowedMentions,
     guild::{Member, Permissions},
     http::interaction::InteractionResponse,
@@ -75,6 +76,30 @@ impl Rest {
             guild,
             officer_channel,
         }
+    }
+
+    /// Replaces the server's slash commands with these. One that does not say who may see it is
+    /// shown only to officers.
+    pub async fn set_commands(&self, mut commands: Vec<Command>) -> Result<(), SendError> {
+        for command in &mut commands {
+            command
+                .default_member_permissions
+                .get_or_insert(OFFICER_PERMISSIONS);
+        }
+        let application = self
+            .client
+            .current_user_application()
+            .await
+            .map_err(|error| send_error(&error))?
+            .model()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        self.client
+            .interaction(application.id)
+            .set_guild_commands(self.guild, &commands)
+            .await
+            .map(drop)
+            .map_err(|error| send_error(&error))
     }
 
     async fn post(&self, to: Id<ChannelMarker>, message: &Outgoing) -> Result<(), SendError> {
