@@ -1,7 +1,6 @@
 //! Start-up, logging and shutdown.
 
 use crate::{
-    clock::SystemClock,
     config::{self, Config},
     discord::{self, Gateway, GatewayError, rest::Rest},
     features::{Context, Registry},
@@ -59,10 +58,16 @@ pub async fn main(command: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -
     };
     // Fails only when logging already runs, as in tests.
     let _ = tracing::subscriber::set_global_default(logging(config.log_level, std::io::stderr));
-    run(config, registry).await
+    run(config, registry, shutdown()).await
 }
 
-async fn run(config: Config, registry: Registry) -> ExitCode {
+/// Runs the bot until `shutdown` resolves or it has to stop.
+pub async fn run(
+    config: Config,
+    registry: Registry,
+    shutdown: impl Future<Output = ()>,
+) -> ExitCode {
+    tokio::pin!(shutdown);
     let store = match Store::open(&config.database) {
         Ok(store) => store,
         Err(error) => {
@@ -76,7 +81,7 @@ async fn run(config: Config, registry: Registry) -> ExitCode {
         &config.discord_token,
         config.guild_id,
         registry.officer_channel,
-        None,
+        registry.services.discord_host(),
     ));
     let commands: Vec<_> = registry
         .features
@@ -94,9 +99,9 @@ async fn run(config: Config, registry: Registry) -> ExitCode {
         token: config.discord_token,
         health_file: config.health_file,
         silence_limit: SILENCE_LIMIT,
-        url: None,
+        url: registry.services.gateway_url(),
     };
-    match discord::run(&gateway, registry.features, context, shutdown()).await {
+    match discord::run(&gateway, registry.features, context, &mut shutdown).await {
         Ok(()) => {
             tracing::info!("stopped");
             ExitCode::SUCCESS
@@ -106,7 +111,7 @@ async fn run(config: Config, registry: Registry) -> ExitCode {
             if error == GatewayError::Refused {
                 // Docker restarts a bot that exits, and each restart uses up a sign-in. Stay up
                 // and unhealthy until a person has fixed the cause.
-                shutdown().await;
+                shutdown.await;
             }
             ExitCode::FAILURE
         }
@@ -114,7 +119,7 @@ async fn run(config: Config, registry: Registry) -> ExitCode {
 }
 
 fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest>) -> Context {
-    let clock = Arc::new(SystemClock);
+    let clock = registry.services.clock.clone();
     let senders = Senders {
         direct_messages: discord.clone(),
         mail: registry.mail.clone().unwrap_or_else(|| Arc::new(NotSetUp)),

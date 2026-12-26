@@ -14,6 +14,7 @@ Discord ──> discord::run ──bounded queue──> feature handlers ──>
 | `src/discord/` | The connection, the @mention filter, sign-in limits, event dispatch and Discord's HTTP API |
 | `src/features/` | One directory per feature, the `Feature` trait and the `Context` that features work with |
 | `src/outbound.rs` | The traits for everything outside the bot, and `Outbound`, which sends |
+| `src/services.rs` | Where outside services are, so that a test can replace them |
 | `src/store.rs` | The database thread and the migrations |
 | `src/testing/` | Fakes. Compiled only for tests, by the `testing` Cargo feature |
 
@@ -41,19 +42,8 @@ Discord ──> discord::run ──bounded queue──> feature handlers ──>
 - **Errors** are `Failure` or `SendError`, which hold fixed text only. Library errors can quote messages, emails or tokens, so never log one.
 - **Sign-ins** are counted in the database and spaced out, because Discord resets the bot's token after 1000 in a day. If Discord refuses the token or the intents, the bot stays up and unhealthy instead of restarting.
 - **Silence.** The bot exits after 5 minutes without hearing from Discord, and Docker restarts it.
-- **HTTP clients** come from `outbound::client()`, which sets timeouts, requires HTTPS and refuses redirects.
+- **HTTP clients** come from `registry.services.client()`, which sets timeouts, requires HTTPS and refuses redirects. Get a fixed address from `registry.services.url("https://...")`, so that a test can point it at a local server.
 
 ## Test a feature
 
-```rust
-let fakes = Fakes::new(); // or Fakes::with_practice_mode(true)
-fakes.world.join(member(PERSON, &[]));
-let press = Incoming::Interaction(Arc::new(button("verification:start", true)));
-feature.handle(press, &fakes.context).await?;
-assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
-```
-
-- `FakeWorld` stands for Discord, email and the membership service. It records what was sent, and `fail_with` makes it fail.
-- `FakeClock` moves only when a test calls `advance`.
-- `FakeHttp` is a real local server, for testing an API client. Use it with `testing::http::client()`.
-- `FakeGateway` is a scripted Discord gateway.
+[testing.md](testing.md) explains the layers and the fakes.

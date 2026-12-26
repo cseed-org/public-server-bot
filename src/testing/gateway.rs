@@ -28,7 +28,7 @@ impl FakeGateway {
         connection
             .send(json!({"op": 10, "s": null, "t": null, "d": {"heartbeat_interval": 45_000}}))
             .await;
-        let first = connection.sign_in().await;
+        let first = connection.receive(&[2, 6]).await;
         (connection, first)
     }
 
@@ -68,16 +68,24 @@ impl Connection {
             .await;
     }
 
-    /// Skips heartbeats until the bot identifies or resumes.
-    async fn sign_in(&mut self) -> Value {
+    /// The next payload with one of these opcodes.
+    async fn receive(&mut self, opcodes: &[u64]) -> Value {
         loop {
             if let Message::Text(text) = self.0.next().await.unwrap().unwrap() {
                 let payload: Value = serde_json::from_str(&text).unwrap();
-                if payload["op"] == 2 || payload["op"] == 6 {
+                if opcodes.iter().any(|opcode| payload["op"] == *opcode) {
                     return payload;
                 }
             }
         }
+    }
+
+    /// Waits until the bot has read every event up to this one. It asks for a heartbeat, whose
+    /// answer names the last event read.
+    pub async fn synced(&mut self, sequence: u64) {
+        self.send(json!({"op": 1, "s": null, "t": null, "d": null}))
+            .await;
+        while self.receive(&[1]).await["d"] != sequence {}
     }
 
     pub async fn close(&mut self, code: u16) {

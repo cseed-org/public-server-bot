@@ -9,3 +9,4 @@ data/
 /target/
 /secrets/
 /bot.env
+mutants.out/
