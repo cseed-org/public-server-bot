@@ -1,0 +1,141 @@
+//! Start-up, logging and shutdown.
+
+use crate::{
+    clock::SystemClock,
+    config::{self, Config},
+    discord::{self, Gateway, GatewayError, rest::Rest},
+    features::{Context, Registry},
+    health,
+    outbound::{self, NotSetUp, Outbound, Senders},
+    store::Store,
+};
+use std::{process::ExitCode, sync::Arc, time::Duration};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{Level, Subscriber, level_filters::LevelFilter};
+use tracing_subscriber::{
+    Layer as _, filter::Targets, fmt::MakeWriter, layer::SubscriberExt as _, registry,
+};
+
+const SILENCE_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Our own messages at `level`. Libraries only warn, because their detail can hold event data.
+pub fn logging<W>(level: Level, writer: W) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    let filter = Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target(env!("CARGO_CRATE_NAME"), level);
+    registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(writer)
+            .with_filter(filter),
+    )
+}
+
+#[allow(clippy::print_stderr)] // Logging starts only once the settings are known.
+pub async fn main(command: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
+    match command {
+        None => {}
+        Some("healthcheck") => {
+            return if health::is_healthy(&config::health_file(get)) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Some(_) => {
+            eprintln!("usage: bot [healthcheck]");
+            return ExitCode::from(2);
+        }
+    }
+    let (config, registry) = match Config::load(get) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    // Fails only when logging already runs, as in tests.
+    let _ = tracing::subscriber::set_global_default(logging(config.log_level, std::io::stderr));
+    run(config, registry).await
+}
+
+async fn run(config: Config, registry: Registry) -> ExitCode {
+    let store = match Store::open(&config.database) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::error!("cannot open the database: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(practice_mode = config.practice_mode, features = ?registry, "starting");
+    outbound::install_tls();
+    let context = context(&config, &registry, store);
+    let gateway = Gateway {
+        token: config.discord_token,
+        health_file: config.health_file,
+        silence_limit: SILENCE_LIMIT,
+        url: None,
+    };
+    match discord::run(&gateway, registry.features, context, shutdown()).await {
+        Ok(()) => {
+            tracing::info!("stopped");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            tracing::error!("{error}");
+            if error == GatewayError::Refused {
+                // Docker restarts a bot that exits, and each restart uses up a sign-in. Stay up
+                // and unhealthy until a person has fixed the cause.
+                shutdown().await;
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn context(config: &Config, registry: &Registry, store: Store) -> Context {
+    let clock = Arc::new(SystemClock);
+    let discord = Arc::new(Rest::new(
+        &config.discord_token,
+        config.guild_id,
+        registry.officer_channel,
+        None,
+    ));
+    let senders = Senders {
+        direct_messages: discord.clone(),
+        mail: registry.mail.clone().unwrap_or_else(|| Arc::new(NotSetUp)),
+        roles: discord.clone(),
+        officers: discord.clone(),
+    };
+    Context {
+        guild: config.guild_id,
+        outbound: Outbound::new(senders, config.practice_mode, store.clone(), clock.clone()),
+        store,
+        clock,
+        interactions: discord.clone(),
+        members: discord,
+        member_lookup: registry
+            .member_lookup
+            .clone()
+            .unwrap_or_else(|| Arc::new(NotSetUp)),
+    }
+}
+
+/// Resolves on Ctrl+C or when the container is stopped.
+async fn shutdown() {
+    let stop = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = stop => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}

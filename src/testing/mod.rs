@@ -1,0 +1,293 @@
+//! Fakes for tests, shared by every feature. Every value here is synthetic.
+//!
+//! Start with [`Fakes::new`]: its `context` is a complete [`Context`] whose senders only record.
+#![allow(clippy::missing_panics_doc, clippy::unwrap_used)] // A failed test should panic.
+
+pub mod gateway;
+pub mod http;
+pub mod payloads;
+
+use crate::{
+    Boxed,
+    clock::Clock,
+    error::SendError,
+    features::Context,
+    outbound::{
+        DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup, OfficerNotices,
+        Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+    },
+    store::Store,
+};
+use secrecy::{ExposeSecret as _, SecretString};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tracing_subscriber::fmt::MakeWriter;
+use twilight_model::{
+    application::interaction::Interaction,
+    guild::Member,
+    http::interaction::InteractionResponse,
+    id::{Id, marker::UserMarker},
+};
+
+pub const BOT: u64 = 100;
+pub const GUILD: u64 = 200;
+pub const CHANNEL: u64 = 300;
+pub const PERSON: u64 = 400;
+pub const TOKEN: &str = "not-a-real-token";
+
+/// Waits for a future that must finish soon.
+pub async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), future)
+        .await
+        .unwrap()
+}
+
+/// Waits for a condition that must become true soon.
+pub async fn until(condition: impl Fn() -> bool) {
+    within(async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// A clock that moves only when told to.
+#[derive(Debug)]
+pub struct FakeClock(Mutex<i64>);
+
+impl FakeClock {
+    pub fn advance(&self, seconds: i64) {
+        *self.0.lock().unwrap() += seconds;
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> i64 {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Something that reached a sender. In practice mode, nothing but interaction replies may.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    DirectMessage(Id<UserMarker>, Outgoing),
+    Mail {
+        to: String,
+        subject: String,
+        text: String,
+        idempotency_key: String,
+    },
+    Role(RoleChange),
+    OfficerNotice(Outgoing),
+    Response(Box<InteractionResponse>),
+    Edit(Outgoing),
+}
+
+/// Stands in for Discord, the mail service and the membership service. It records effects, and
+/// fails when told to.
+#[derive(Default)]
+pub struct FakeWorld {
+    effects: Mutex<Vec<Effect>>,
+    failure: Mutex<Option<SendError>>,
+    /// Email to membership ID.
+    pub memberships: Mutex<BTreeMap<String, String>>,
+    /// The people in the server.
+    pub members: Mutex<BTreeMap<Id<UserMarker>, Member>>,
+}
+
+impl FakeWorld {
+    /// Everything sent so far, in order.
+    pub fn effects(&self) -> Vec<Effect> {
+        self.effects.lock().unwrap().clone()
+    }
+
+    /// Makes every sending and lookup fail from now on, or work again.
+    pub fn fail_with(&self, failure: Option<SendError>) {
+        *self.failure.lock().unwrap() = failure;
+    }
+
+    pub fn join(&self, member: Member) {
+        self.members.lock().unwrap().insert(member.user.id, member);
+    }
+
+    fn answer<T: Send + 'static>(&self, value: T) -> Boxed<'static, Result<T, SendError>> {
+        let failure = *self.failure.lock().unwrap();
+        Box::pin(async move { failure.map_or(Ok(value), Err) })
+    }
+
+    fn record(&self, effect: Effect) -> Boxed<'static, Result<(), SendError>> {
+        if self.failure.lock().unwrap().is_none() {
+            self.effects.lock().unwrap().push(effect);
+        }
+        self.answer(())
+    }
+}
+
+impl DirectMessages for FakeWorld {
+    fn send<'a>(
+        &'a self,
+        to: Id<UserMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::DirectMessage(to, message.clone()))
+    }
+}
+
+impl MailSender for FakeWorld {
+    fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::Mail {
+            to: mail.to.expose_secret().to_owned(),
+            subject: mail.subject.clone(),
+            text: mail.text.expose_secret().to_owned(),
+            idempotency_key: mail.idempotency_key.clone(),
+        })
+    }
+}
+
+impl RoleChanges for FakeWorld {
+    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        self.record(Effect::Role(change))
+    }
+}
+
+impl OfficerNotices for FakeWorld {
+    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::OfficerNotice(message.clone()))
+    }
+}
+
+impl InteractionReplies for FakeWorld {
+    fn respond<'a>(
+        &'a self,
+        _: &'a Interaction,
+        response: &'a InteractionResponse,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::Response(Box::new(response.clone())))
+    }
+
+    fn edit<'a>(
+        &'a self,
+        _: &'a Interaction,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::Edit(message.clone()))
+    }
+}
+
+impl MemberLookup for FakeWorld {
+    fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
+        let memberships = self.memberships.lock().unwrap();
+        self.answer(memberships.get(email.expose_secret()).cloned())
+    }
+
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+        let memberships = self.memberships.lock().unwrap();
+        let exists = |id: &&String| memberships.values().any(|known| known == *id);
+        self.answer(ids.iter().filter(exists).cloned().collect())
+    }
+
+    fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        let memberships = self.memberships.lock().unwrap();
+        let known = memberships.values().any(|known| known == id);
+        self.answer(known.then(|| format!("Name of {id}")))
+    }
+}
+
+impl ServerMembers for FakeWorld {
+    fn fetch(&self, member: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>> {
+        self.answer(self.members.lock().unwrap().get(&member).cloned())
+    }
+
+    fn page(&self, after: Option<Id<UserMarker>>) -> Boxed<'_, Result<Vec<Member>, SendError>> {
+        let members = self.members.lock().unwrap();
+        let later = members.iter().filter(|(id, _)| Some(**id) > after);
+        self.answer(later.map(|(_, member)| member.clone()).take(1000).collect())
+    }
+}
+
+/// A complete [`Context`] made of fakes, with its own database.
+pub struct Fakes {
+    pub context: Context,
+    pub world: Arc<FakeWorld>,
+    pub clock: Arc<FakeClock>,
+    /// Removed with the database when dropped.
+    pub dir: TempDir,
+}
+
+impl Fakes {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_practice_mode(false)
+    }
+
+    #[must_use]
+    pub fn with_practice_mode(practice_mode: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("bot.sqlite3")).unwrap();
+        let clock = Arc::new(FakeClock(Mutex::new(1_800_000_000)));
+        let world = Arc::new(FakeWorld::default());
+        let senders = Senders {
+            direct_messages: world.clone(),
+            mail: world.clone(),
+            roles: world.clone(),
+            officers: world.clone(),
+        };
+        let context = Context {
+            guild: Id::new(GUILD),
+            outbound: Outbound::new(senders, practice_mode, store.clone(), clock.clone()),
+            store,
+            clock: clock.clone(),
+            interactions: world.clone(),
+            members: world.clone(),
+            member_lookup: world.clone(),
+        };
+        Self {
+            context,
+            world,
+            clock,
+            dir,
+        }
+    }
+}
+
+impl Default for Fakes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Collects log output, to check what it does not hold.
+#[derive(Clone, Default)]
+pub struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Logs {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}

@@ -1,0 +1,395 @@
+use public_server_bot::{
+    Boxed,
+    app::logging,
+    discord::{self, Gateway, GatewayError},
+    error::Failure,
+    features::{Context, Feature, Incoming},
+    health, outbound,
+    testing::{
+        BOT, Fakes, GUILD, Logs, PERSON, TOKEN,
+        gateway::FakeGateway,
+        payloads::{button_json, form_json, guild, member_json, message, user},
+        until, within,
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::oneshot, task::JoinHandle, time};
+use tracing::Level;
+use twilight_model::gateway::Intents;
+
+/// Stands for a member's private words. It must never show up in the logs.
+const PRIVATE: &str = "private-words";
+
+struct Bot {
+    task: JoinHandle<Result<(), GatewayError>>,
+    stop: Option<oneshot::Sender<()>>,
+    fakes: Fakes,
+}
+
+impl Bot {
+    fn start(url: &str, features: Vec<Arc<dyn Feature>>) -> Self {
+        Self::with_silence_limit(url, features, Duration::from_secs(300))
+    }
+
+    fn with_silence_limit(
+        url: &str,
+        features: Vec<Arc<dyn Feature>>,
+        silence_limit: Duration,
+    ) -> Self {
+        outbound::install_tls();
+        let fakes = Fakes::new();
+        let gateway = Gateway {
+            token: TOKEN.into(),
+            health_file: fakes.dir.path().join("health"),
+            silence_limit,
+            url: Some(url.to_owned()),
+        };
+        let context = fakes.context.clone();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let shutdown = async {
+                let _ = stopped.await;
+            };
+            discord::run(&gateway, features, context, shutdown).await
+        });
+        Self {
+            task,
+            stop: Some(stop),
+            fakes,
+        }
+    }
+
+    fn health_file(&self) -> PathBuf {
+        self.fakes.dir.path().join("health")
+    }
+
+    fn stop(&mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+    }
+
+    async fn finished(self) -> Result<(), GatewayError> {
+        within(self.task).await.unwrap()
+    }
+}
+
+async fn until_healthy(path: &Path, healthy: bool) {
+    until(|| health::is_healthy(path) == healthy).await;
+}
+
+fn intents(identify: &Value) -> u64 {
+    identify["d"]["intents"].as_u64().unwrap()
+}
+
+/// Counts mentions.
+#[derive(Default)]
+struct Mentions(Arc<Mutex<u32>>);
+
+impl Feature for Mentions {
+    fn name(&self) -> &'static str {
+        "counter"
+    }
+
+    fn intents(&self) -> Intents {
+        Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT | Intents::DIRECT_MESSAGES
+    }
+
+    fn handle<'a>(&'a self, incoming: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
+        if matches!(incoming, Incoming::Mention(_)) {
+            *self.0.lock().unwrap() += 1;
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Notes what it is given. Its button "crash" panics, "fail" fails and "slow" takes a while.
+struct Recorder {
+    name: &'static str,
+    seen: Seen,
+}
+
+impl Feature for Recorder {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn handle<'a>(&'a self, incoming: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            let what = match &incoming {
+                Incoming::Interaction(interaction) => {
+                    let (_, action) =
+                        public_server_bot::features::parse_custom_id(interaction).unwrap();
+                    match action {
+                        "crash" => panic!("synthetic"),
+                        "fail" => return Err(Failure("synthetic failure")),
+                        "slow" => time::sleep(Duration::from_millis(300)).await,
+                        _ => {}
+                    }
+                    action.to_owned()
+                }
+                Incoming::Mention(_) => "mention".into(),
+                Incoming::MemberJoined(_) => "joined".into(),
+                Incoming::MemberUpdated(_) => "updated".into(),
+                Incoming::MemberLeft(_) => "left".into(),
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("{} {what}", self.name));
+            Ok(())
+        })
+    }
+}
+
+type Seen = Arc<Mutex<Vec<String>>>;
+
+fn recorders() -> (Vec<Arc<dyn Feature>>, Seen) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let feature = |name| -> Arc<dyn Feature> {
+        Arc::new(Recorder {
+            name,
+            seen: seen.clone(),
+        })
+    };
+    (vec![feature("one"), feature("two")], seen)
+}
+
+#[tokio::test]
+async fn events_reach_the_right_features() {
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logging(Level::INFO, logs.clone()));
+    let server = FakeGateway::start().await;
+    let (features, seen) = recorders();
+    let mut bot = Bot::start(&server.url, features);
+    let (mut connection, _) = within(server.accept_ready()).await;
+
+    let mut elsewhere = button_json("one:elsewhere", true);
+    elsewhere["guild_id"] = json!("201");
+    let mut other_member = member_json(PERSON, &[]);
+    other_member["guild_id"] = json!("201");
+    let left = json!({"guild_id": GUILD.to_string(), "user": user(PERSON, false)});
+    let events = [
+        ("INTERACTION_CREATE", button_json("one:slow", true)),
+        ("INTERACTION_CREATE", button_json("two:in-dm", false)),
+        (
+            "INTERACTION_CREATE",
+            form_json("two:form", &[("email", PRIVATE)]),
+        ),
+        ("INTERACTION_CREATE", button_json("one:crash", true)),
+        ("INTERACTION_CREATE", button_json("one:fail", true)),
+        ("INTERACTION_CREATE", button_json("nobody:x", true)),
+        ("INTERACTION_CREATE", button_json("no-separator", true)),
+        ("INTERACTION_CREATE", elsewhere),
+        ("GUILD_MEMBER_ADD", member_json(PERSON, &[])),
+        ("GUILD_MEMBER_ADD", other_member),
+        ("GUILD_MEMBER_UPDATE", member_json(PERSON, &[])),
+        ("GUILD_MEMBER_REMOVE", left),
+    ];
+    for (sequence, (name, event)) in (2..).zip(events) {
+        connection.dispatch(sequence, name, event).await;
+    }
+    // The last event sent has arrived, and the slow handler is still running.
+    until(|| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|what| what.ends_with("left"))
+            .count()
+            == 2
+    })
+    .await;
+    assert!(!seen.lock().unwrap().contains(&"one slow".to_owned()));
+
+    // Stopping lets it finish.
+    bot.stop();
+    within(connection.closed()).await;
+    bot.finished().await.unwrap();
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "one joined",
+            "one left",
+            "one slow",
+            "one updated",
+            "two form",
+            "two in-dm",
+            "two joined",
+            "two left",
+            "two updated",
+        ]
+    );
+    let text = logs.text();
+    assert_eq!(text.matches("a handler crashed").count(), 1, "{text}");
+    assert_eq!(text.matches("synthetic failure").count(), 1, "{text}");
+    assert_eq!(text.matches("belongs to no feature").count(), 2, "{text}");
+    assert!(!text.contains(PRIVATE), "{text}");
+}
+
+#[tokio::test]
+async fn silence_and_ended_jobs_stop_the_bot() {
+    struct ShortJob;
+    impl Feature for ShortJob {
+        fn name(&self) -> &'static str {
+            "short"
+        }
+        fn handle<'a>(&'a self, _: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn tasks(&self, _: &Context) -> Vec<Boxed<'static, ()>> {
+            vec![Box::pin(async {})]
+        }
+    }
+    let server = FakeGateway::start().await;
+    let bot = Bot::with_silence_limit(&server.url, vec![], Duration::from_millis(200));
+    let _connection = within(server.accept_ready()).await;
+    assert_eq!(bot.finished().await, Err(GatewayError::Silent));
+
+    let bot = Bot::start(&server.url, vec![Arc::new(ShortJob)]);
+    assert_eq!(bot.finished().await, Err(GatewayError::TaskEnded));
+}
+
+#[test]
+fn features_cannot_ask_for_forbidden_intents() {
+    let all = discord::intents(&[Arc::new(Mentions::default())]);
+    assert_eq!(all, Intents::GUILDS | Intents::GUILD_MESSAGES);
+}
+
+#[tokio::test]
+async fn sign_ins_are_counted() {
+    let server = FakeGateway::start().await;
+    let bot = Bot::start(&server.url, vec![]);
+    let _connection = within(server.accept()).await;
+    let count: i64 = bot
+        .fakes
+        .context
+        .store
+        .call(|db| db.query_row("SELECT count(*) FROM identifies", [], |row| row.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn connects_with_the_smallest_intents_and_stops_cleanly() {
+    let server = FakeGateway::start().await;
+    let mut bot = Bot::start(&server.url, vec![]);
+    let (mut connection, identify) = within(server.accept_ready()).await;
+    assert_eq!(identify["d"]["token"], format!("Bot {TOKEN}"));
+    // GUILDS only: no members, messages, direct messages or message content.
+    assert_eq!(intents(&identify), 1);
+
+    let health = bot.health_file();
+    assert!(!health::is_healthy(&health));
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    until_healthy(&health, true).await;
+
+    bot.stop();
+    assert_eq!(within(connection.closed()).await, Some(1000));
+    assert_eq!(bot.finished().await, Ok(()));
+    assert!(!health.exists());
+}
+
+#[tokio::test]
+async fn health_follows_the_server() {
+    let server = FakeGateway::start().await;
+    let bot = Bot::start(&server.url, vec![]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    let health = bot.health_file();
+    let unavailable = json!({"id": GUILD.to_string(), "unavailable": true});
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    until_healthy(&health, true).await;
+    connection.dispatch(3, "GUILD_DELETE", unavailable).await;
+    until_healthy(&health, false).await;
+}
+
+#[tokio::test]
+async fn resumes_after_a_dropped_connection() {
+    let server = FakeGateway::start().await;
+    let bot = Bot::start(&server.url, vec![]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    let health = bot.health_file();
+    until_healthy(&health, true).await;
+
+    connection.close(4000).await;
+    until_healthy(&health, false).await;
+    let (mut connection, resume) = within(server.accept()).await;
+    assert_eq!(resume["op"], 6);
+    assert_eq!(resume["d"]["session_id"], "synthetic-session");
+    assert_eq!(resume["d"]["seq"], 2);
+    connection.dispatch(3, "RESUMED", json!({})).await;
+    until_healthy(&health, true).await;
+}
+
+#[tokio::test]
+async fn a_refused_token_ends_the_run() {
+    let server = FakeGateway::start().await;
+    let bot = Bot::start(&server.url, vec![]);
+    let (mut connection, _) = within(server.accept()).await;
+    connection.close(4004).await;
+    assert_eq!(bot.finished().await, Err(GatewayError::Refused));
+}
+
+#[tokio::test]
+async fn stops_while_disconnected() {
+    // Nothing listens on this address once the listener is dropped.
+    let url = FakeGateway::start().await.url;
+    let mut bot = Bot::start(&url, vec![]);
+    time::sleep(Duration::from_millis(100)).await;
+    bot.stop();
+    assert_eq!(bot.finished().await, Ok(()));
+}
+
+/// Even if Discord sends messages that were never asked for, and even at the most detailed level.
+#[tokio::test]
+async fn message_text_and_the_token_never_reach_the_logs() {
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logging(Level::DEBUG, logs.clone()));
+    let server = FakeGateway::start().await;
+    let feature = Arc::new(Mentions::default());
+    let mentions = feature.0.clone();
+    let mut bot = Bot::start(&server.url, vec![feature]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+
+    connection
+        .dispatch(2, "MESSAGE_CREATE", message(PRIVATE, &[]))
+        .await;
+    // An event that cannot be read: the library's own error would quote all of it.
+    connection
+        .dispatch(3, "MESSAGE_CREATE", json!({"content": PRIVATE}))
+        .await;
+    let mention = format!("<@{BOT}> {PRIVATE}");
+    connection
+        .dispatch(4, "MESSAGE_CREATE", message(&mention, &[BOT]))
+        .await;
+    until(|| *mentions.lock().unwrap() == 1).await;
+
+    bot.stop();
+    within(connection.closed()).await;
+    bot.finished().await.unwrap();
+    let text = logs.text();
+    assert!(text.contains("an event could not be read"), "{text}");
+    // Only the message that mentions the bot reached the feature.
+    assert_eq!(*mentions.lock().unwrap(), 1);
+    for secret in [PRIVATE, TOKEN, "user-400"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_server_is_reported() {
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logging(Level::INFO, logs.clone()));
+    let server = FakeGateway::start().await;
+    let bot = Bot::start(&server.url, vec![]);
+    let (mut connection, _) = within(server.accept()).await;
+    connection.dispatch(1, "READY", server.ready(201)).await;
+    until(|| logs.text().contains("DISCORD_GUILD_ID")).await;
+    assert!(!health::is_healthy(&bot.health_file()));
+}

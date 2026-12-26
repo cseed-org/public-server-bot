@@ -1,0 +1,6 @@
+title = "Public server bot secret scanning"
+
+# Synthetic test values that trip a rule get a narrow allowlist here:
+# match the literal fake value, never a whole file or directory.
+[extend]
+useDefault = true
