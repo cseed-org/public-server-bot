@@ -7,7 +7,7 @@ A Dockerized Python bot for one Discord server. It checks new members, name chan
 
 The membership source is the `People` table in `cseed-membership`. Full names are built from trimmed `first_name` and `last_name` values separated by one space. DM verification accepts either `uw_email` or `cs_email` on the same row as the matching name. Matching trims surrounding spaces and ignores ASCII case using SQLite `lower`. It does not use fuzzy matching or remove accents. Duplicate matches fail closed. A name match is the requested trust policy, **not proof of identity**; anyone who knows a listed name can use it. Email ownership is not verified either.
 
-See [the security review](SECURITY_REVIEW.md) for safeguards, accepted risks, and validation results. Do not use this matching policy to protect sensitive information or privileged operations.
+See [the security policy](SECURITY.md) for known limits and how to report a problem. Do not use this matching policy to protect sensitive information or privileged operations.
 
 The bot downloads eligible names and emails from D1 when its six-hour refresh is due (including first startup), or when a new human member joins the configured Discord server and none of their Discord names is present in the local SQLite snapshot at `data/members.sqlite3`. Name changes, DMs, and routine member scans only use SQLite. A duplicate/ambiguous name counts as present but cannot grant a role by itself. Join-triggered refreshes share a persistent one-minute minimum interval after a successful refresh, so join bursts reuse the snapshot. Every refresh starts a new six-hour window; failed attempts block both refresh paths for six hours, including across restarts. A background task checks the local deadline every minute, including when no members need verification.
 
@@ -252,6 +252,10 @@ python -m bot
 ```
 
 Tests use fake Discord members and mock HTTP services; they do not contact your server or database. Running `python -m bot` connects to the configured services and can message members. Press `Ctrl+C` to stop it. Local state is created in `data/state.sqlite3` by default and is separate from the Docker volume; switching execution methods does not transfer opt-outs or reminder history.
+
+## Rust rewrite
+
+A Rust bot that will replace this one is being built in `src/`. It has no features yet and is not deployed. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and run it, and [docs/architecture.md](docs/architecture.md) how it works.
 
 ## Troubleshooting
 

@@ -1,0 +1,48 @@
+name: Main failure
+
+# Opens one issue when a check fails on main, or adds to the open one. GitHub itself tells only
+# the person whose push it was.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] no checkout, and no text from the run reaches the shell
+    workflows: [CI, Security, CodeQL]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+# One at a time, so that two failures do not open two issues.
+concurrency:
+  group: main-failure
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: report
+    # A fork can also have a branch called main, but its runs are pull requests.
+    if: >-
+      github.event.workflow_run.event != 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      !contains(fromJSON('["success", "skipped", "neutral"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write # opens the issue or comments on it
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          RUN: ${{ github.event.workflow_run.html_url }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          title="A check is failing on main"
+          body="$WORKFLOW failed on $COMMIT: $RUN"
+          issue="$(gh issue list --state open --author app/github-actions --limit 100 --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body
+
+          Close this issue once main is green again."
+          fi
