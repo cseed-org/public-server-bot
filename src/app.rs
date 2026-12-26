@@ -117,6 +117,7 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
     let clock = Arc::new(SystemClock);
     let senders = Senders {
         direct_messages: discord.clone(),
+        channels: discord.clone(),
         mail: registry.mail.clone().unwrap_or_else(|| Arc::new(NotSetUp)),
         roles: discord.clone(),
         officers: discord.clone(),

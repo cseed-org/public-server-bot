@@ -3,8 +3,8 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing, RoleAction, RoleChange,
-        RoleChanges, Sent, ServerMembers,
+        ChannelMessages, DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing,
+        RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
         CHANNEL, Effect, Fakes, GUILD, PERSON, TOKEN,
@@ -63,6 +63,10 @@ async fn practice_mode_changes_nothing_outside() {
         outbound.direct_message(person, &note()).await,
         Ok(Sent::Practice)
     );
+    assert_eq!(
+        outbound.post(Id::new(CHANNEL), None, &note()).await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
@@ -79,6 +83,11 @@ async fn outside_practice_mode_everything_is_sent() {
         outbound.direct_message(person, &note()).await,
         Ok(Sent::Yes)
     );
+    let reply_to = Some(Id::new(500));
+    assert_eq!(
+        outbound.post(Id::new(CHANNEL), reply_to, &note()).await,
+        Ok(Sent::Yes)
+    );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Yes));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Yes));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Yes));
@@ -86,6 +95,11 @@ async fn outside_practice_mode_everything_is_sent() {
         fakes.world.effects(),
         [
             Effect::DirectMessage(person, note()),
+            Effect::ChannelMessage {
+                channel: Id::new(CHANNEL),
+                reply_to,
+                message: note(),
+            },
             Effect::Mail {
                 to: "person@example.com".into(),
                 subject: "subject".into(),
@@ -140,6 +154,33 @@ async fn messages_go_out_without_pings() {
     for request in &requests[1..] {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["allowed_mentions"]["parse"], json!([]), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_channel_message_can_reply_without_a_ping() {
+    let server = FakeHttp::start(vec![("/channels/300/", 200, message("", &[]))]).await;
+    let rest = rest(&server);
+    let channel = Id::new(CHANNEL);
+    rest.post(channel, None, &note()).await.unwrap();
+    rest.post(channel, Some(Id::new(500)), &note())
+        .await
+        .unwrap();
+    let bodies: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert!(bodies[0].get("message_reference").is_none());
+    let reference = &bodies[1]["message_reference"];
+    assert_eq!(reference["message_id"], "500");
+    // The person may have deleted the message by now.
+    assert_eq!(reference["fail_if_not_exists"], false);
+    for body in bodies {
+        let allowed = &body["allowed_mentions"];
+        assert_eq!(allowed["parse"], json!([]), "{body}");
+        // Without this, a reply pings its author.
+        assert_ne!(allowed["replied_user"], true, "{body}");
     }
 }
 

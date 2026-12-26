@@ -34,7 +34,7 @@ Discord ──> discord::run ──bounded queue──> feature handlers ──>
 
 ## Rules the shared code keeps
 
-- **Practice mode** is on unless `PRACTICE_MODE=false`. `Outbound` enforces it, and `Context` has no other way to send. In practice mode, DMs, emails, role changes and officer notices are logged but not sent, and `Sent::Practice` tells the feature so. Answers to the person who pressed a button still go out. Add any new kind of outside change to `Outbound` through its `send` method.
+- **Practice mode** is on unless `PRACTICE_MODE=false`. `Outbound` enforces it, and `Context` has no other way to send. In practice mode, DMs, channel messages, emails, role changes and officer notices are logged but not sent, and `Sent::Practice` tells the feature so. Answers to the person who pressed a button still go out. Add any new kind of outside change to `Outbound` through its `send` method.
 - **Role changes** are written to `role_log` before and after they are sent. The bot refuses to give out a role that has admin or moderation powers. The feature must fetch the member and check them again just before a change.
 - **No pings.** Every message is sent with all mentions turned off.
 - **Privacy.** A message reaches a feature only if a person in the server typed an @mention of the bot itself. All others are dropped before anything can log or store them.

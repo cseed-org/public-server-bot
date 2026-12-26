@@ -13,8 +13,8 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup, OfficerNotices,
-        Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        ChannelMessages, DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup,
+        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
     },
     store::Store,
 };
@@ -31,7 +31,10 @@ use twilight_model::{
     application::interaction::Interaction,
     guild::Member,
     http::interaction::InteractionResponse,
-    id::{Id, marker::UserMarker},
+    id::{
+        Id,
+        marker::{ChannelMarker, MessageMarker, UserMarker},
+    },
 };
 
 pub const BOT: u64 = 100;
@@ -77,6 +80,11 @@ impl Clock for FakeClock {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     DirectMessage(Id<UserMarker>, Outgoing),
+    ChannelMessage {
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: Outgoing,
+    },
     Mail {
         to: String,
         subject: String,
@@ -136,6 +144,21 @@ impl DirectMessages for FakeWorld {
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
         self.record(Effect::DirectMessage(to, message.clone()))
+    }
+}
+
+impl ChannelMessages for FakeWorld {
+    fn post<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::ChannelMessage {
+            channel,
+            reply_to,
+            message: message.clone(),
+        })
     }
 }
 
@@ -234,6 +257,7 @@ impl Fakes {
         let world = Arc::new(FakeWorld::default());
         let senders = Senders {
             direct_messages: world.clone(),
+            channels: world.clone(),
             mail: world.clone(),
             roles: world.clone(),
             officers: world.clone(),
