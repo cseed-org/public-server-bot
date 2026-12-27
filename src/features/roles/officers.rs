@@ -107,6 +107,7 @@ impl Roles {
                 alerts.answered(service(list), &context.store).await?;
             }
             Some(Action::Forget(person)) => {
+                let _turn = self.deletions.lock().await;
                 let forgotten = state::forget(&context.store, person).await;
                 let forgotten = told(press, forgotten, context).await?;
                 self.waiting().retain(|(waiting, _), _| *waiting != person);

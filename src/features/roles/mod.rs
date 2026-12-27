@@ -167,6 +167,9 @@ struct Roles {
     alerts: tokio::sync::Mutex<Alerts>,
     last_runs: Mutex<LastRuns>,
     waiting: Mutex<Waiting>,
+    /// Held while deleted people are taken out of messages, so that officers hear only once about
+    /// what they have to delete by hand.
+    deletions: tokio::sync::Mutex<()>,
 }
 
 /// Launchpad roles that the bot does not try to give again before this time: Discord refused, or
@@ -248,6 +251,7 @@ impl Roles {
             alerts: tokio::sync::Mutex::default(),
             last_runs: Mutex::default(),
             waiting: Mutex::default(),
+            deletions: tokio::sync::Mutex::default(),
         }
     }
 
@@ -398,6 +402,7 @@ impl Roles {
 
     /// Does what an earlier deletion could not finish.
     async fn finish_deletions(&self, context: &Context) -> Result<(), Failure> {
+        let _turn = self.deletions.lock().await;
         let by_hand = self.redact(context).await?;
         if by_hand.is_empty() {
             return Ok(());

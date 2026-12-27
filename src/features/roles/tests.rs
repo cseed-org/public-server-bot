@@ -2823,6 +2823,27 @@ async fn a_full_disk_is_never_taken_for_success() {
     assert_eq!(store.problem().await, full);
 }
 
+#[tokio::test]
+async fn officers_hear_once_about_messages_to_delete_by_hand() {
+    let mut rig = Rig::new(builders([])).await;
+    quirks(&mut rig, Fault::EditRefused);
+    rig.join(PERSON, &[]);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    // The job that finishes deletions runs at the same time.
+    let job = async {
+        for _ in 0..30 {
+            let context = &rig.fakes.context;
+            rig.roles.finish_deletions(context).await.unwrap();
+        }
+    };
+    let press = officer(&format!("forget:{PERSON}"));
+    let (pressed, ()) = tokio::join!(rig.press(&press), job);
+    pressed.unwrap();
+    assert!(rig.last_edit().text.contains("by hand"));
+    assert_eq!(rig.notices_with("by hand"), 0);
+}
+
 // Registration.
 
 const GOOD: [(&str, &str); 5] = [

@@ -36,6 +36,9 @@ fn everyone(roles: &[u64]) -> Route {
     ("GET /api/v10/guilds/200/members?limit=1000", 200, people)
 }
 
+/// The bot has saved that officers were shown a request.
+const POSTED: &str = "SELECT 1 FROM roles_requests WHERE posted_at IS NOT NULL";
+
 const VIEW: u64 = 1 << 10;
 const CHANNEL_LINE: &str = "GET /api/v10/channels/300";
 
@@ -131,15 +134,17 @@ async fn a_builder_gets_the_role_and_loses_it_only_when_an_officer_says_so() {
     let request = dashboard.wait_for("launchpad-roles", 1).await;
     assert!(request.headers.contains("synthetic-access-secret"));
     notice(&app, "got").await;
+    let shown = "SELECT 1 FROM roles_state WHERE name = 'role-log-shown' AND value > 0";
+    app.saved(shown).await;
 
     // A day later they are not on the list, which still has someone else.
     app.discord.answer(person(&[BUILDER]));
     app.discord.answer(everyone(&[BUILDER]));
     let other = json!({"roles": [{"discordId": "7", "kind": "builder"}]});
     dashboard.answer(("launchpad-roles", 200, other));
-    app.clock.advance(DAY);
-    app.restart().await;
+    app.restart_after(DAY).await;
     notice(&app, "Role review 1").await;
+    app.saved(POSTED).await;
     assert_eq!(app.discord.matching(CHANGE_LINE).len(), 1);
 
     // A restart repeats neither the question nor the log.
@@ -162,6 +167,7 @@ async fn a_help_request_survives_a_restart_and_is_answered_once() {
     let ask = button_json("roles:help:lapsed", false);
     app.event("INTERACTION_CREATE", ask).await;
     notice(&app, "Help request 1").await;
+    app.saved(POSTED).await;
     app.restart().await;
 
     // Someone else tries first, and then the officer presses twice.
@@ -192,6 +198,8 @@ async fn an_expired_dashboard_token_is_reported_and_changes_nothing() {
     ));
     let mut app = TestApp::start(setup(&dashboard)).await;
     notice(&app, "expired or was revoked").await;
+    app.saved("SELECT 1 FROM roles_alerts WHERE alerted_at IS NOT NULL")
+        .await;
     app.restart().await;
     dashboard.wait_for("launchpad-roles", 3).await;
     app.stop().await;
@@ -230,6 +238,7 @@ async fn deletion_takes_the_person_out_of_the_database_and_the_question() {
     let ask = button_json("roles:help:asked", false);
     app.event("INTERACTION_CREATE", ask).await;
     notice(&app, "Help request 1").await;
+    app.saved(POSTED).await;
     app.event(
         "INTERACTION_CREATE",
         officer_presses(&format!("forget:{PERSON}")),
@@ -258,6 +267,7 @@ async fn an_officer_learns_which_message_to_delete_by_hand() {
     let ask = button_json("roles:help:asked", false);
     app.event("INTERACTION_CREATE", ask).await;
     notice(&app, "Help request 1").await;
+    app.saved(POSTED).await;
     let forget = officer_presses(&format!("forget:{PERSON}"));
     app.event("INTERACTION_CREATE", forget).await;
     // The first change answers the person who asked for help.
@@ -290,6 +300,7 @@ async fn nothing_is_posted_while_everyone_can_see_the_officer_channel() {
         .answer((CHANNEL_LINE, 200, officer_channel(false)));
     app.event("CHANNEL_UPDATE", officer_channel(false)).await;
     notice(&app, "Help request 1").await;
+    app.saved(POSTED).await;
     until(|| app.is_healthy()).await;
 
     // Now through a role, which everyone has.

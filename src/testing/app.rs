@@ -183,9 +183,22 @@ impl TestApp {
 
     /// Stops the bot and starts it again a minute later, with the same database.
     pub async fn restart(&mut self) {
+        self.restart_after(60).await;
+    }
+
+    /// The same, after this many seconds. Do not move the clock before a restart: the bot could
+    /// begin what is then due, and be stopped in the middle.
+    pub async fn restart_after(&mut self, seconds: i64) {
         self.stop().await;
-        self.clock.advance(60);
+        self.clock.advance(seconds);
         self.run().await;
+    }
+
+    /// Waits until this query on the bot's database finds something. Before a restart, wait for what
+    /// the bot saves after sending: a stop in between makes it send again.
+    pub async fn saved(&self, query: &str) {
+        let database = rusqlite::Connection::open(self.dir.path().join("bot.sqlite3")).unwrap();
+        until(|| database.prepare(query).unwrap().exists([]).unwrap()).await;
     }
 
     /// What the container's health check would say.
