@@ -57,7 +57,10 @@ use website::Website;
 
 pub const NAME: &str = "verification";
 
-pub const MIGRATIONS: &[&str] = &[include_str!("0001_verification.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("0001_verification.sql"),
+    include_str!("0002_used_up.sql"),
+];
 
 /// The slash command that posts the channel message with the Verify button.
 const BUTTON_COMMAND: &str = "verification-button";

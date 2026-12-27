@@ -526,6 +526,16 @@ async fn both_features_finish_when_the_bot_stops() {
     assert!(!logs.contains("stopping before"), "{logs}");
     // If the background job had just taken the request, officers see it after the next start.
     app.restart_stopped().await;
-    notice(&app, &["**Help request 1**", "<@401>"]).await;
+    let request = ["**Help request 1**", "<@401>"];
+    notice(&app, &request).await;
     app.stop().await;
+    // Discord shows a message with the same nonce once, so a repeat after the start is fine.
+    let mut shown = app.discord.matching(&channel_line());
+    shown.retain(|sent| request.iter().all(|text| sent.body.contains(text)));
+    let nonce = |sent: &Request| {
+        let body: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
+        body["nonce"].to_string()
+    };
+    let nonces: std::collections::BTreeSet<String> = shown.iter().map(nonce).collect();
+    assert_eq!(nonces.len(), 1, "{nonces:?}");
 }

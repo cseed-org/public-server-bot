@@ -1,8 +1,8 @@
 //! Requests for a code and tries at entering one: the limits, and what the database keeps.
 //!
 //! Nothing here depends on whether an address belongs to a member until a code is right, so
-//! nothing a person sees can depend on it either. The same goes for what others
-//! do with an address.
+//! nothing a person sees can depend on it either. The same goes for what
+//! others do with an address.
 
 use super::{
     keys::{Binding, Keys},
@@ -117,8 +117,10 @@ fn address_locked(db: &Connection, address_hash: &[u8]) -> rusqlite::Result<bool
 }
 
 /// Whether an address gets no more codes for now. One person's share is less than each limit.
+/// Requests from while it was used up do not count, so asking again cannot keep it so.
 fn address_used_up(db: &Connection, address_hash: &[u8], now: i64) -> rusqlite::Result<bool> {
-    let requests = "SELECT count(*) FROM verification_requests WHERE address_hash = ?1 AND at > ?2";
+    let requests = "SELECT count(*) FROM verification_requests
+         WHERE address_hash = ?1 AND at > ?2 AND used_up = 0";
     Ok(address_locked(db, address_hash)?
         || count(db, requests, params![address_hash, now - DAY])? >= ADDRESS_PER_DAY
         || count(db, requests, params![address_hash, now - MONTH])? >= ADDRESS_PER_MONTH)
@@ -137,9 +139,15 @@ pub(super) fn begin(
     }
     let used_up = address_used_up(&tx, &request.address_hash, now)?;
     tx.execute(
-        "INSERT INTO verification_requests (id, at, discord_id, address_hash)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![request.id, now, sql(request.person), request.address_hash],
+        "INSERT INTO verification_requests (id, at, discord_id, address_hash, used_up)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            request.id,
+            now,
+            sql(request.person),
+            request.address_hash,
+            used_up
+        ],
     )?;
     tx.execute(
         "INSERT INTO verification_codes (id, discord_id, address_hash, code_hash, expires_at)
@@ -268,7 +276,10 @@ pub(super) fn enter(
     let tx = db.transaction()?;
     let waiting = tx
         .query_row(
-            "SELECT id, address_hash, code_hash, membership_id, tries FROM verification_codes
+            "SELECT id, address_hash, code_hash, membership_id, tries,
+                 EXISTS (SELECT 1 FROM verification_requests AS request
+                         WHERE request.id = verification_codes.id AND used_up = 1)
+             FROM verification_codes
              WHERE discord_id = ?1 AND ready = 1 AND expires_at > ?2",
             [sql(who), now],
             |row| {
@@ -278,11 +289,12 @@ pub(super) fn enter(
                     row.get::<_, Vec<u8>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((request, address_hash, code_hash, membership, tries)) = waiting else {
+    let Some((request, address_hash, code_hash, membership, tries, used_up)) = waiting else {
         // Being linked is not enough: someone who left and came back needs the role again.
         let verified = "SELECT (SELECT count(*) FROM verification_roles_due WHERE discord_id = ?1)
              + (SELECT count(*) FROM role_log WHERE discord_id = ?1 AND reason = ?2
@@ -315,6 +327,8 @@ pub(super) fn enter(
         tx.execute("DELETE FROM verification_codes WHERE id = ?1", [&request])?;
         link(&tx, who, &membership, now)?
     } else {
+        // A try that could not have worked counts for the person, but not for the address.
+        let address_hash = (!used_up && !address_locked).then_some(address_hash);
         tx.execute(
             "INSERT INTO verification_failures (at, discord_id, address_hash)
              VALUES (?1, ?2, ?3)",

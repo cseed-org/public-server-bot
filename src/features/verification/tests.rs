@@ -520,9 +520,8 @@ async fn an_address_gets_four_emails_a_day_and_six_a_month() {
         let bot = Bot::new();
         let mut seen = asked_by_many(address, &bot).await;
         let emails = seen.iter().filter(|e| matches!(e, Effect::Mail { .. }));
-        // Four on the first day, one on the second, none on the third, and one a month later. The
-        // fifth request of the first day counts too.
-        let expected = if address == EMAIL { 6 } else { 0 };
+        // Four on the first day, two on the second, none on the third, and one a month later.
+        let expected = if address == EMAIL { 7 } else { 0 };
         assert_eq!(emails.count(), expected);
         seen.retain(is_answer);
         let accepted = edits(&seen)
@@ -544,7 +543,8 @@ async fn when_the_days_requests_are_used_up_known_and_unknown_addresses_look_the
         bot.fakes.context.member_lookup = lookup.clone();
         bot.run(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
-             INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00' FROM n",
+             INSERT INTO verification_requests (id, at, discord_id, address_hash)
+             SELECT 'x' || i, 1800000000, 1, x'00' FROM n",
         )
         .await;
         let mut seen = bot.email(PERSON, address).await;
@@ -745,14 +745,14 @@ async fn people_and_addresses_have_daily_and_monthly_limits() {
     assert_eq!(emails(), 4);
     bot.fakes.clock.advance(DAY);
     assert_eq!(ask(PERSON, "d@uw.edu").await, texts.code_sent);
-    // The one that got no email counts too, so only one is left.
-    for who in [506, 507] {
+    // The one that got no email does not count, so two are left.
+    for (who, sent) in [(506, 5), (507, 6), (508, 6)] {
         assert_eq!(ask(who, EMAIL).await, texts.code_sent);
-        assert_eq!(emails(), 5);
+        assert_eq!(emails(), sent);
     }
     bot.fakes.clock.advance(30 * DAY);
-    assert_eq!(ask(508, EMAIL).await, texts.code_sent);
-    assert_eq!(emails(), 6);
+    assert_eq!(ask(509, EMAIL).await, texts.code_sent);
+    assert_eq!(emails(), 7);
 }
 
 #[tokio::test]
@@ -959,7 +959,8 @@ async fn the_days_requests_are_capped_and_a_part_is_for_older_accounts() {
     let young = ((1_800_000_000_000_u64 - 1_420_070_400_000) << 22) + 1;
     bot.fakes.world.join(member(young, &[]));
     let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 19)
-         INSERT INTO verification_requests SELECT 'x' || hex(randomblob(8)), 1800000000, 1, x'00' FROM n";
+         INSERT INTO verification_requests (id, at, discord_id, address_hash)
+         SELECT 'x' || hex(randomblob(8)), 1800000000, 1, x'00' FROM n";
     bot.run(fill).await;
     let part = bot.email(PERSON, EMAIL).await;
     assert!(mailed(&part).is_some());
@@ -1020,7 +1021,8 @@ async fn an_accepted_request_keeps_its_place() {
             store: bot.fakes.context.store.clone(),
             membership: Some("m-1"),
             others: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
-                 INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00' FROM n",
+                 INSERT INTO verification_requests (id, at, discord_id, address_hash)
+                 SELECT 'x' || i, 1800000000, 1, x'00' FROM n",
         });
         assert!(mailed(&bot.email(who, EMAIL).await).is_some(), "{who}");
     }
@@ -2108,7 +2110,7 @@ async fn officers_hear_once_a_day_when_the_requests_are_used_up() {
     for address in [EMAIL, UNKNOWN] {
         let bot = Bot::new();
         let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 18)
-             INSERT INTO verification_requests
+             INSERT INTO verification_requests (id, at, discord_id, address_hash)
              SELECT 'x' || hex(randomblob(8)), 1800000000, 1, x'00' FROM n";
         bot.run(fill).await;
         bot.fakes.world.join(member(401, &[]));
@@ -2290,9 +2292,14 @@ async fn swapping_a_members_address_for_an_unknown_one_changes_no_answer() {
 }
 
 /// What one person sees in random days with this address, while others ask for codes, type wrong
-/// ones and verify with `others_use`. Also returns how often officers heard of a used-up address.
-async fn days_with_others(seed: u64, address: &str, others_use: &str) -> (Vec<Effect>, usize) {
-    let mut alerts = 0;
+/// ones and verify with `others_use`. Also returns how often officers heard of a used-up address,
+/// and how often this person had a code and entered one while the tries for its address were used up.
+async fn days_with_others(
+    seed: u64,
+    address: &str,
+    others_use: &str,
+) -> (Vec<Effect>, usize, usize) {
+    let (mut alerts, mut locked) = (0, 0);
     let mut state = seed;
     let mut next = |limit: usize| {
         state = state
@@ -2307,6 +2314,16 @@ async fn days_with_others(seed: u64, address: &str, others_use: &str) -> (Vec<Ef
     let mut others = 1000_u64;
     let mut seen = Vec::new();
     for step in 0..40 {
+        // In half of the runs, several people soon use up the tries.
+        if seed.is_multiple_of(2) && step == 5 {
+            for who in 801..=804 {
+                bot.fakes.world.join(member(who, &[]));
+                bot.email(who, others_use).await;
+                for _ in 0..5 {
+                    bot.code(who, "not it").await;
+                }
+            }
+        }
         let wait = [1, 61, 61, 300, 3600, DAY / 3][next(6)];
         bot.fakes.clock.advance(wait);
         let trouble = [
@@ -2335,6 +2352,7 @@ async fn days_with_others(seed: u64, address: &str, others_use: &str) -> (Vec<Ef
             }
             6..9 => {
                 for _ in 0..=next(5) {
+                    locked += usize::from(waits_at_a_locked_address(&bot, PERSON).await);
                     let effects = bot.code(PERSON, "not it").await;
                     seen.extend(edits(&effects).into_iter().cloned().map(Effect::Edit));
                 }
@@ -2360,7 +2378,22 @@ async fn days_with_others(seed: u64, address: &str, others_use: &str) -> (Vec<Ef
             }
         }
     }
-    (seen, alerts)
+    (seen, alerts, locked)
+}
+
+/// Whether this person has a code, may still try, and its address has too many wrong codes.
+async fn waits_at_a_locked_address(bot: &Bot, who: u64) -> bool {
+    let (who, now) = (who.cast_signed(), bot.fakes.context.clock.now());
+    let sql = "SELECT count(*) FROM verification_codes AS code
+         WHERE discord_id = ?1 AND ready = 1 AND expires_at > ?2
+         AND (SELECT count(*) FROM verification_failures
+              WHERE discord_id = ?1 AND cleared = 0) < 20
+         AND (SELECT sum(min(wrong, 6)) FROM (
+                  SELECT count(*) AS wrong FROM verification_failures
+                  WHERE address_hash = code.address_hash GROUP BY discord_id)) >= 20";
+    let look = move |db: &mut rusqlite::Connection| db.query_row(sql, [who, now], |row| row.get(0));
+    let found: i64 = bot.fakes.context.store.call(look).await.unwrap();
+    found > 0
 }
 
 /// It is the same whether the others use the address that this person uses or another one, and
@@ -2368,7 +2401,7 @@ async fn days_with_others(seed: u64, address: &str, others_use: &str) -> (Vec<Ef
 #[tokio::test]
 async fn what_others_do_changes_no_answer() {
     let mut met = std::collections::BTreeSet::new();
-    let mut alerts = 0;
+    let (mut alerts, mut locked) = (0, [0, 0]);
     for seed in 1..=6 {
         // At the same time, because each has its own database.
         let all = tokio::join!(
@@ -2382,9 +2415,15 @@ async fn what_others_do_changes_no_answer() {
         assert_eq!(all.0.0, all.3.0, "seed {seed}");
         met.extend(edits(&all.0.0).iter().map(|edit| edit.text.clone()));
         alerts += all.0.1;
+        locked[0] += all.0.2;
+        locked[1] += all.2.2;
     }
     let texts = feature().0.texts.clone();
     assert!(alerts > 0, "no address was ever used up");
+    assert!(
+        locked.iter().all(|times| *times > 0),
+        "no code was entered while its address was locked"
+    );
     for text in [
         texts.code_sent,
         texts.cooldown,
@@ -2435,6 +2474,96 @@ async fn an_address_that_others_used_up_gets_the_usual_answers() {
         assert_eq!(all[0], all[1]);
         assert_eq!(all[0], all[2]);
     }
+}
+
+/// Others used up an address for a day. Asking again on that day counts for the person who asks and
+/// for everyone's day, but does not keep the address used up for longer.
+#[tokio::test]
+async fn asking_at_a_used_up_address_does_not_use_up_more_of_it() {
+    for times in 0..=3 {
+        let bot = Bot::new();
+        let texts = &bot.feature.0.texts;
+        for who in 501..=504 {
+            bot.fakes.world.join(member(who, &[]));
+            assert!(mailed(&bot.email(who, EMAIL).await).is_some());
+        }
+        for _ in 0..times {
+            assert!(mailed(&bot.email(PERSON, EMAIL).await).is_none());
+            bot.fakes.clock.advance(61);
+        }
+        fill(&bot, 36 - times).await;
+        bot.fakes.world.join(member(505, &[]));
+        let full = bot.email(505, UNKNOWN).await;
+        assert_eq!(answer(&full).text, texts.capacity, "{times}");
+
+        bot.fakes.clock.advance(DAY);
+        let next = bot.email(PERSON, EMAIL).await;
+        if times < 3 {
+            assert!(mailed(&next).is_some(), "{times}");
+        } else {
+            assert_eq!(answer(&next).text, texts.address_limit);
+            // It is only this person's own share.
+            assert!(mailed(&bot.email(505, EMAIL).await).is_some());
+        }
+    }
+}
+
+/// Codes that cannot work do not count towards an address's lock: neither one from a request at a
+/// used-up address, nor any code while the address is locked.
+#[tokio::test]
+async fn trying_a_code_that_cannot_work_does_not_lock_the_address() {
+    // Wrong codes from before, how long ago, and how many days later the address is free again.
+    for (before, ago, free) in [(18, 0, 1), (20, 20, 11)] {
+        let bot = Bot::new();
+        let hash = {
+            let address = address::Address::parse(EMAIL).unwrap();
+            bot.feature.0.keys.address_hash(&address)
+        };
+        for who in 501..=504 {
+            bot.fakes.world.join(member(who, &[]));
+            assert!(mailed(&bot.email(who, EMAIL).await).is_some());
+        }
+        let at = bot.fakes.context.clock.now() - ago * DAY;
+        let add = move |db: &mut rusqlite::Connection| {
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO verification_failures (at, discord_id, address_hash)
+                 SELECT ?2, 601 + i % 4, ?3 FROM n",
+                rusqlite::params![before, at, hash],
+            )
+        };
+        bot.fakes.context.store.call(add).await.unwrap();
+        // The four have codes from before the lock. The others only get ones that never work.
+        let people = if before < 20 { 505..=506 } else { 501..=504 };
+        for who in people {
+            if who > 504 {
+                bot.fakes.world.join(member(who, &[]));
+                assert!(mailed(&bot.email(who, EMAIL).await).is_none());
+            }
+            for left in (1..5).rev() {
+                let expected = texts_left(&bot, left);
+                assert_eq!(answer(&bot.code(who, "not it").await).text, expected);
+            }
+            bot.code(who, "not it").await;
+            let own = "SELECT count(*) FROM verification_failures WHERE discord_id > 500
+                 AND discord_id < 600";
+            assert_eq!(bot.number(own).await % 5, 0, "each counts for the person");
+            assert!(bot.number(own).await > 0);
+        }
+        bot.fakes.clock.advance(free * DAY);
+        let now = bot.fakes.context.clock.now();
+        let clean_up = move |db: &mut rusqlite::Connection| codes::clean_up(db, now);
+        bot.fakes.context.store.call(clean_up).await.unwrap();
+        assert!(
+            mailed(&bot.email(PERSON, EMAIL).await).is_some(),
+            "{before}"
+        );
+    }
+}
+
+fn texts_left(bot: &Bot, left: i64) -> String {
+    let text = &bot.feature.0.texts.wrong_code;
+    text.replace("{left}", &left.to_string())
 }
 
 /// Resend hangs, and more emails wait for it than are sent at once. Other requests go on.
@@ -2785,7 +2914,9 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
             let db = rusqlite::Connection::open_in_memory().unwrap();
             db.execute_batch(include_str!("../../../migrations/0001_base.sql"))
                 .unwrap();
-            db.execute_batch(MIGRATIONS[0]).unwrap();
+            for migration in MIGRATIONS {
+                db.execute_batch(migration).unwrap();
+            }
             (db, membership)
         });
         let mut now = 1_800_000_000;
