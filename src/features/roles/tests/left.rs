@@ -649,6 +649,51 @@ async fn officers_still_hear_about_unsure_messages_after_the_channel_opens() {
 }
 
 #[tokio::test]
+async fn officers_hear_once_about_unsure_messages_while_the_bot_cannot_save() {
+    let mut rig = Rig::new(builders([])).await;
+    let quirks = quirks(&mut rig, Fault::None);
+    rig.sql(|db| db.execute("INSERT INTO roles_left_unsure VALUES (1)", []))
+        .await;
+    quirks.set(Fault::FullAtPost);
+    rig.minutes(60).await;
+    assert_eq!(rig.notices_with("still names them: 1"), 1);
+}
+
+/// Deleting by an index that lacks a row skips the row, without an error.
+#[tokio::test]
+async fn nobody_is_deleted_from_a_damaged_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bot.sqlite3");
+    drop(Store::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO members VALUES (400, 'm-1', 0);
+         CREATE TABLE things (discord_id INTEGER);
+         CREATE INDEX things_person ON things (discord_id) WHERE discord_id <> 400;
+         INSERT INTO things VALUES (400);
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = 'CREATE INDEX things_person ON things (discord_id)
+             WHERE discord_id IS NOT NULL'
+         WHERE name = 'things_person';",
+    )
+    .unwrap();
+    drop(db);
+    let mut rig = Rig::new(builders([])).await;
+    rig.fakes.context.store = Store::open(&path).unwrap();
+    rig.join(OTHER, &[]);
+    rig.later(0).await;
+    rig.leaves(PERSON).await;
+    rig.pass(KEEP).await;
+    let tables = rig.tables(PERSON).await;
+    assert!(tables.contains(&"members".to_owned()), "{tables:?}");
+
+    rig.sql(|db| db.execute_batch("REINDEX things_person"))
+        .await;
+    rig.later(FORGET_EVERY).await;
+    assert_eq!(rig.tables(PERSON).await, [""; 0]);
+}
+
+#[tokio::test]
 async fn many_unsure_messages_are_all_named() {
     let rig = Rig::new(builders([])).await;
     let many = i64::try_from(messages::LINKS).unwrap() + 1;
@@ -850,4 +895,237 @@ async fn a_server_that_shrinks_slowly_raises_no_question() {
     rig.tick().await;
     assert_eq!(rig.counting().await.len(), 1);
     assert_eq!(rig.notices_with("Problem: The list of people"), 0);
+}
+
+// Restarts, clocks and lists over months.
+
+#[tokio::test]
+async fn a_clock_that_is_a_little_behind_starts_nothing_again() {
+    let (logs, _guard) = Logs::collect(Level::WARN);
+    let rig = linked_person().await;
+    rig.leaves(PERSON).await;
+    let left_at = rig.fakes.clock.now();
+    rig.fakes.clock.advance(-HOUR);
+    rig.later(0).await;
+    assert_eq!(rig.counting().await, [(PERSON, left_at)]);
+    assert!(!logs.text().contains("start again"));
+    // More than that does, and the log says so.
+    rig.later(-HOUR - 1).await;
+    assert_eq!(rig.counting().await, [(PERSON, rig.fakes.clock.now())]);
+    assert!(logs.text().contains("start again"), "{}", logs.text());
+}
+
+impl Rig {
+    async fn is_stored(&self) -> bool {
+        self.tables(PERSON).await.contains(&"members".to_owned())
+    }
+
+    /// What a new start of the bot does not remember.
+    fn forget_runs(&self) {
+        *self.roles.last_runs.lock().unwrap() = LastRuns::default();
+    }
+
+    async fn summary(&self) -> String {
+        let ask = from(command_json(officers::SUMMARY), OFFICER, &[OFFICER_ROLE]);
+        self.press(&ask).await.unwrap();
+        self.last_response().1
+    }
+}
+
+/// The bot stops every day for `off` seconds, and starts with a clock that is `behind` for a few
+/// minutes. Returns after how many days the person was deleted, if that was within 120.
+async fn days_until_deleted(off: i64, behind: i64) -> (Rig, Option<i64>) {
+    const STEP: i64 = 3 * HOUR;
+    let rig = linked_person().await;
+    rig.leaves(PERSON).await;
+    let mut passed = 0;
+    for _ in 0..120 {
+        for _ in 0..(DAY - off) / STEP {
+            rig.later(STEP).await;
+            passed += STEP;
+            if !rig.is_stored().await {
+                return (rig, Some(passed / DAY));
+            }
+        }
+        rig.fakes.clock.advance(off - behind);
+        rig.forget_runs();
+        for _ in 0..3 {
+            rig.later(60).await;
+        }
+        rig.fakes.clock.advance(behind);
+        passed += off + 180;
+    }
+    rig.later(0).await;
+    (rig, None)
+}
+
+#[tokio::test]
+async fn daily_restarts_delay_nothing() {
+    for (off, behind) in [(300, 0), (300, 300), (300, HOUR), (3 * HOUR, 0)] {
+        let (_, days) = days_until_deleted(off, behind).await;
+        assert!(matches!(days, Some(30..=32)), "{off} {behind}: {days:?}");
+    }
+}
+
+/// Then nobody is deleted, and officers can see why.
+#[tokio::test]
+async fn daily_long_outages_or_wrong_clocks_are_in_the_summary() {
+    for (off, behind) in [(13 * HOUR, 0), (300, 40 * DAY)] {
+        let (rig, days) = days_until_deleted(off, behind).await;
+        assert_eq!(days, None, "{off} {behind}");
+        let summary = rig.summary().await;
+        assert!(summary.contains("bot will delete: 1\n"), "{summary}");
+        assert!(summary.contains("the 30 days started again"), "{summary}");
+    }
+}
+
+#[tokio::test]
+async fn lists_that_often_fail_delay_nothing() {
+    let mut rig = linked_person().await;
+    let members = members(&mut rig);
+    rig.leaves(PERSON).await;
+    let mut hours = 0;
+    while rig.is_stored().await {
+        members.pages(if hours % 3 == 0 {
+            Pages::Right
+        } else {
+            Pages::Fail
+        });
+        rig.later(HOUR).await;
+        hours += 1;
+        assert!(hours <= 32 * 24, "it takes too long");
+    }
+    assert!(hours >= 30 * 24, "{hours}");
+}
+
+#[tokio::test]
+async fn the_summary_says_who_waits_and_why() {
+    let reason = "The longest has been waiting";
+    for (pages, one, expected) in [
+        (Pages::Fail, None, "can't read the whole list"),
+        (Pages::Empty, None, "can't read the whole list"),
+        (Pages::Right, Some(Err(TEMPORARY)), "Discord does not say"),
+    ] {
+        let mut rig = linked_person().await;
+        let members = members(&mut rig);
+        assert!(rig.summary().await.contains("bot will delete: 0\n"));
+        rig.leaves(PERSON).await;
+        let left_at = rig.fakes.clock.now();
+        members.pages(pages);
+        members.one(one);
+        rig.pass(59 * DAY).await;
+        let summary = rig.summary().await;
+        assert!(summary.contains("bot will delete: 1\n"), "{summary}");
+        assert!(!summary.contains(reason), "{summary}");
+        rig.pass(2 * DAY).await;
+        let summary = rig.summary().await;
+        let since = format!("{reason} since <t:{left_at}:D>");
+        assert!(summary.contains(&since), "{summary}");
+        assert!(summary.contains(expected), "{summary}");
+    }
+}
+
+/// A number from 0 to `below`, the same in every run.
+fn random(state: &mut u64, below: i64) -> i64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 1).cast_signed() % below
+}
+
+/// Someone leaves and returns at random, while the bot is on or off, with failing lists and a clock
+/// that may stand still while the bot is off. Returns how often they were deleted.
+async fn random_life(seed: u64) -> usize {
+    let mut rig = linked_person().await;
+    rig.sql(|db| db.execute_batch("PRAGMA synchronous = OFF"))
+        .await;
+    let members = members(&mut rig);
+    let mut state = seed;
+    let mut random = |below| random(&mut state, below);
+    let stands_still = random(2) == 0;
+    let (mut deleted, mut hours) = (0, 0);
+    let (mut is_here, mut left, mut returned) = (true, 0, 0);
+    let (mut off, mut behind, mut wrong) = (0, 0, 0);
+    while hours < 150 * 24 {
+        hours += 1;
+        if off > 0 {
+            off -= 1;
+            if stands_still {
+                behind += HOUR;
+            } else {
+                rig.fakes.clock.advance(HOUR);
+            }
+            if off == 0 {
+                rig.forget_runs();
+                wrong = random(4);
+            }
+        } else {
+            rig.fakes.clock.advance(HOUR);
+            if wrong > 0 {
+                wrong -= 1;
+            } else {
+                rig.fakes.clock.advance(behind);
+                behind = 0;
+            }
+            if random(300) == 0 {
+                off = 1 + random(40);
+            }
+        }
+        let is_seen = off == 0 && random(10) > 0;
+        if is_here && random(60) == 0 {
+            is_here = false;
+            // The bot cannot know of a short visit that it did not see.
+            if is_seen || hours - returned > 24 {
+                left = hours;
+            }
+            if is_seen {
+                rig.leaves(PERSON).await;
+            } else {
+                rig.leave(PERSON);
+            }
+        } else if !is_here && random(900) == 0 {
+            is_here = true;
+            returned = hours;
+            if is_seen {
+                rig.rejoins(PERSON).await;
+            } else {
+                rig.join(PERSON, &[]);
+            }
+        }
+        if off > 0 {
+            continue;
+        }
+        members.pages(if random(7) == 0 {
+            Pages::Fail
+        } else {
+            Pages::Right
+        });
+        rig.later(0).await;
+        if !rig.is_stored().await {
+            assert!(!is_here, "{seed}: deleted while in the server");
+            let kept = hours - left;
+            assert!(kept >= 30 * 24, "{seed}: deleted after {kept} hours");
+            deleted += 1;
+            rig.link(PERSON, "m-1", true).await;
+        }
+    }
+    deleted
+}
+
+async fn random_lives(seeds: [u64; 4]) {
+    let mut deleted = 0;
+    for seed in seeds {
+        deleted += random_life(seed * 0x9E37_79B9).await;
+    }
+    assert!(deleted > 0, "this shows something only if someone is deleted");
+}
+
+#[tokio::test]
+async fn nobody_is_deleted_sooner_than_30_days_whatever_happens() {
+    random_lives([1, 2, 3, 4]).await;
+}
+
+#[tokio::test]
+async fn nobody_is_deleted_sooner_than_30_days_with_other_dice() {
+    random_lives([5, 6, 7, 8]).await;
 }

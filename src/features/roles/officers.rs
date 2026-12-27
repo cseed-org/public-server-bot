@@ -194,7 +194,8 @@ impl Roles {
                     (context.clock.now() - seconds, reason)
                 });
                 let failing = self.alerts.lock().await.failing();
-                let summary = messages::summary(&counts, &failing, held_back);
+                let left = self.left_summary(context).await?;
+                let summary = messages::summary(&counts, left, &failing, held_back);
                 let response = messages::private(summary);
                 context.interactions.respond(press, &response).await?;
             }

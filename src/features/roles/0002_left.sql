@@ -2,7 +2,10 @@
 -- it deletes that, this row included.
 CREATE TABLE roles_left (
     discord_id INTEGER PRIMARY KEY,
-    left_at INTEGER NOT NULL
+    -- Later than the leave if the bot could not be sure meanwhile, and started the 30 days again.
+    left_at INTEGER NOT NULL,
+    -- When the bot first noticed. This never moves.
+    noticed_at INTEGER NOT NULL
 ) STRICT;
 
 -- Requests about people who were deleted because they left, whose messages Discord never confirmed.

@@ -914,14 +914,16 @@ pub struct Forgotten {
 
 /// Deletes every row about a person, in the base tables and every feature's: each table that is
 /// about a person calls their Discord ID `discord_id`. A table whose name ends in `_met` holds only
-/// the IDs of people the bot has met, and is kept.
+/// the IDs of people the bot has met, and is kept. If the file is damaged, it deletes nothing: rows
+/// that an index lacks would stay without an error.
 pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, Failure> {
-    let forgotten = forget_if(store, person, |_| Ok(true)).await?;
+    let intact = |db: &Connection| store::check_intact(db, true).map(|()| true);
+    let forgotten = forget_if(store, person, intact).await?;
     Ok(forgotten.unwrap_or_default())
 }
 
 /// The same, but only if `condition` holds at that moment. What `condition` writes is saved together
-/// with the deletion, or not at all.
+/// with the deletion, or not at all. Check first whether the file is intact, as [`forget`] does.
 pub async fn forget_if(
     store: &Store,
     person: Id<UserMarker>,
@@ -958,8 +960,6 @@ pub async fn clear_log(store: &Store) {
 }
 
 fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result<Forgotten> {
-    // Rows that an index lacks would stay without an error.
-    store::check_intact(transaction, true)?;
     transaction.execute(
         "INSERT OR IGNORE INTO roles_redactions (message_id, channel_id, request_id)
          SELECT message_id, channel_id, id FROM roles_requests

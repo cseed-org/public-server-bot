@@ -4,6 +4,7 @@
 use super::{
     NAME,
     alerts::{Service, Trouble},
+    left::Left,
     state::{Counts, Forgotten, Kind, LogEntry, Posted, Request},
 };
 use crate::{
@@ -211,6 +212,7 @@ pub fn role_changes(entries: &[LogEntry]) -> Outgoing {
 /// `held_back` says since when notices are held back, and why.
 pub fn summary(
     counts: &Counts,
+    left: Left,
     failing: &[Service],
     held_back: Option<(i64, &NotPrivate)>,
 ) -> Outgoing {
@@ -240,9 +242,17 @@ pub fn summary(
     }
     let _ = write!(
         message,
-        "\n\n**Waiting for officers**\nHelp requests: {}\nRole reviews: {}\n\n**Not working**",
-        counts.help, counts.reviews
+        "\n\n**Waiting for officers**\nHelp requests: {}\nRole reviews: {}\n\n\
+         **Left the server**\nPeople whose data the bot will delete: {}",
+        counts.help, counts.reviews, left.people
     );
+    if let Some((since, reason)) = left.longest {
+        let _ = write!(
+            message,
+            "\nThe longest has been waiting since <t:{since}:D>, probably because {reason}."
+        );
+    }
+    message.push_str("\n\n**Not working**");
     if failing.is_empty() {
         message.push_str("\nNothing.");
     }

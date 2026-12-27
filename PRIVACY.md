@@ -20,13 +20,13 @@ The bot has its own database. It holds no names, no email addresses and no messa
 | A notice about that to the officers, if it cannot be sent at once: your Discord ID, and that of the other account | So that officers still get it | Until it is sent, for 30 days at most, or until you leave the server |
 | Each time you @mention the bot in a channel where officers turned on its answers: your Discord ID, the ID of your message, the time, and whether the bot said that you ask too often. Not what you asked | To limit how often the bot answers | About a day. If officers turn the answers off before that, until they turn them on again or delete it, or until 30 days after you leave the server |
 | Each time you press a button under such an answer: your Discord ID, the ID of the press, the time, and whether the bot said that you press too often. Not which button | To limit how often the bot answers | The same |
-| If you leave the server while the bot stores any of this: your Discord ID and when you left | To delete your data 30 days later | Until you come back, or until your data is deleted |
+| If you leave the server while the bot stores any of this: your Discord ID, when the bot noticed, and when the 30 days started | To delete your data 30 days later | Until you come back, or until your data is deleted |
 
 "Scrambled" means that the bot stores a code made from the address with a secret key. The key is not in the database. Without it, nobody can turn the code back into your address.
 
 **If you leave the server**, the bot deletes your unused code, a reminder you asked for, and a role it still owed you. After 30 days, it deletes everything else in the table that is about you. Only the bare list of the IDs that the bot has met stays. If you come back within the 30 days, the bot keeps the rest as if you had not left.
 
-The 30 days start when the bot notices that you left. If it was off at that moment, that is later. If many people seem to have left at once, officers have to confirm it first. If the bot is off for long meanwhile, the 30 days start again, because you may have come back. Just before it deletes your data, it asks Discord whether you are really gone. If Discord does not say, the bot waits and asks again. So it can take longer than 30 days.
+The 30 days start when the bot notices that you left. If it was off at that moment, that is later. If many people seem to have left at once, officers have to confirm it first. If the bot could not check for more than 12 hours, the 30 days start again, because you may have come back. Just before it deletes your data, it asks Discord whether you are really gone. If Discord does not say, the bot waits and asks again. So it can take longer than 30 days.
 
 ## What the bot never stores or reads
 
