@@ -71,11 +71,10 @@ fn cannot_save(error: &rusqlite::Error) -> Option<&'static str> {
     }
 }
 
-/// Fails unless the database is intact and has room. It writes several pages, because a full disk
-/// can still take a single one, and leaves nothing behind.
-fn try_to_save(db: &mut Connection, damaged: bool) -> rusqlite::Result<()> {
-    // Only the slower check finds every row that an index lacks.
-    let check = if damaged {
+/// Fails if the file is damaged. Only the full check finds every row that an index lacks, and it
+/// takes longer: about a tenth of a second for 60,000 rows on a fast computer.
+pub(crate) fn check_intact(db: &Connection, full: bool) -> rusqlite::Result<()> {
+    let check = if full {
         "integrity_check"
     } else {
         "quick_check"
@@ -85,6 +84,13 @@ fn try_to_save(db: &mut Connection, damaged: bool) -> rusqlite::Result<()> {
         let damaged = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
         return Err(rusqlite::Error::SqliteFailure(damaged, None));
     }
+    Ok(())
+}
+
+/// Fails unless the database is intact and has room. It writes several pages, because a full disk
+/// can still take a single one, and leaves nothing behind.
+fn try_to_save(db: &mut Connection, damaged: bool) -> rusqlite::Result<()> {
+    check_intact(db, damaged)?;
     let transaction = db.transaction()?;
     transaction.execute_batch(
         "CREATE TABLE health_probe (x);
