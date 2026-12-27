@@ -86,7 +86,8 @@ fn request(row: &Row<'_>) -> rusqlite::Result<Request> {
     })
 }
 
-/// Ends a change of requests, for [`request`] to read.
+/// Ends a change of requests, for [`request`] to read. Commit it in a transaction: `query_row` hides
+/// it if saving fails.
 const RETURNING: &str = "RETURNING *, EXISTS (SELECT 1 FROM members
     WHERE members.discord_id = roles_requests.discord_id) AS linked";
 
@@ -144,6 +145,8 @@ pub struct Reviews {
     /// People about whom a review is open, or was answered with Keep. They are not asked about
     /// again.
     pub people: BTreeSet<Id<UserMarker>>,
+    /// How many are not decided yet.
+    pub open: i64,
     /// How many are open that no officer had confirmed the list for.
     pub unconfirmed: i64,
 }
@@ -164,8 +167,15 @@ pub async fn reviews(store: &Store, role: Id<RoleMarker>) -> Result<Reviews, Fai
                 [stored(role)],
                 |row| row.get(0),
             )?;
+            let open = db.query_row(
+                "SELECT count(*) FROM roles_requests WHERE kind = 'review' AND role_id = ?1
+                 AND status IN ('open', 'claimed')",
+                [stored(role)],
+                |row| row.get(0),
+            )?;
             Ok(Reviews {
                 people,
+                open,
                 unconfirmed,
             })
         })
@@ -238,6 +248,26 @@ pub async fn last_total(store: &Store, list: List) -> Result<Option<i64>, Failur
         })
         .await?;
     Ok(total.flatten())
+}
+
+/// Notes that the Launchpad list has people on it. If it was empty before, that no longer counts as
+/// right, and the review is due at once: it closes the reviews of people who are back.
+pub async fn launchpad_has_people(store: &Store) -> Result<(), Failure> {
+    let list = List::Launchpad;
+    store
+        .call(move |db| {
+            let transaction = db.transaction()?;
+            let was_empty = transaction.execute(
+                "UPDATE roles_lists SET total = NULL WHERE name = ?1 AND total = 0",
+                [list.name()],
+            )?;
+            if was_empty == 1 {
+                transaction.execute("DELETE FROM roles_state WHERE name = ?1", [list.checked()])?;
+            }
+            transaction.commit()
+        })
+        .await?;
+    Ok(())
 }
 
 /// Asks officers whether a list that looks wrong is right. Returns the question's number, or
@@ -410,17 +440,21 @@ pub async fn claim(
 ) -> Result<Option<Request>, Failure> {
     let claimed = store
         .call(move |db| {
-            db.query_row(
-                &format!(
+            let transaction = db.transaction()?;
+            let claimed = transaction
+                .query_row(
+                    &format!(
                     "UPDATE roles_requests SET status = 'claimed', officer_id = ?2, decided_at = ?3
                      WHERE id = ?1
                      AND (status = 'open' OR (status = 'claimed' AND decided_at <= ?3 - ?4))
                      {RETURNING}"
                 ),
-                params![id, stored(officer), now, CLAIM_SECONDS],
-                request,
-            )
-            .optional()
+                    params![id, stored(officer), now, CLAIM_SECONDS],
+                    request,
+                )
+                .optional()?;
+            transaction.commit()?;
+            Ok(claimed)
         })
         .await?;
     Ok(claimed)
@@ -488,37 +522,62 @@ pub async fn exists(store: &Store, id: i64) -> Result<bool, Failure> {
     Ok(exists)
 }
 
+/// The next request to show to officers, and the tries before this one.
+#[derive(Debug)]
+pub struct Next {
+    pub request: Request,
+    tries: i64,
+    tried_at: Option<i64>,
+}
+
 /// Takes the next request to show to officers, and notes the try. Two callers never get the same
 /// one. After a try that failed, it waits a minute, then ten, then an hour each time: the first of
 /// these is short enough for Discord to notice a repeat.
-pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Request>, Failure> {
+pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Next>, Failure> {
     let next = store
         .call(move |db| {
-            db.query_row(
+            let transaction = db.transaction()?;
+            let found: Option<(i64, i64, Option<i64>)> = transaction
+                .query_row(
+                    "SELECT id, tries, tried_at FROM roles_requests
+                     WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
+                         tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
+                     ORDER BY id LIMIT 1",
+                    [now],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((id, tries, tried_at)) = found else {
+                return Ok(None);
+            };
+            let request = transaction.query_row(
                 &format!(
-                    "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
-                        SELECT id FROM roles_requests
-                        WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
-                            tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
-                        ORDER BY id LIMIT 1
-                     ) {RETURNING}"
+                    "UPDATE roles_requests SET tries = tries + 1, tried_at = ?2 WHERE id = ?1
+                     {RETURNING}"
                 ),
-                [now],
+                [id, now],
                 request,
-            )
-            .optional()
+            )?;
+            transaction.commit()?;
+            Ok(Some(Next {
+                request,
+                tries,
+                tried_at,
+            }))
         })
         .await?;
     Ok(next)
 }
 
-/// Practice mode is on, so nothing was tried.
-pub async fn not_tried(store: &Store, id: i64) -> Result<(), Failure> {
+/// Undoes the note of this try, because nothing was sent. Earlier tries stay noted: Discord may
+/// have posted one of them.
+pub async fn not_tried(store: &Store, next: &Next) -> Result<(), Failure> {
+    let (id, tries, tried_at) = (next.request.id, next.tries, next.tried_at);
     store
         .call(move |db| {
             db.execute(
-                "UPDATE roles_requests SET tries = 0, tried_at = NULL WHERE id = ?1",
-                [id],
+                "UPDATE roles_requests SET tries = ?2, tried_at = ?3 WHERE id = ?1",
+                params![id, tries, tried_at],
             )
         })
         .await?;
@@ -601,15 +660,14 @@ pub async fn number(store: &Store, name: &'static str) -> Result<Option<i64>, Fa
     Ok(value)
 }
 
+const SET_NUMBER: &str = "INSERT OR REPLACE INTO roles_state (name, value) VALUES (?1, ?2)";
+
 pub async fn set_numbers(store: &Store, numbers: Vec<(&'static str, i64)>) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;
             for (name, value) in numbers {
-                transaction.execute(
-                    "INSERT OR REPLACE INTO roles_state (name, value) VALUES (?1, ?2)",
-                    params![name, value],
-                )?;
+                transaction.execute(SET_NUMBER, params![name, value])?;
             }
             transaction.commit()
         })
@@ -686,31 +744,95 @@ pub struct LogEntry {
     pub status: String,
 }
 
-/// Role changes that officers have not been shown yet, oldest first.
-pub async fn new_role_changes(
-    store: &Store,
-    shown: i64,
-    limit: i64,
-) -> Result<Vec<LogEntry>, Failure> {
-    let entries = store
+/// How far `role_log` was shown to officers.
+const LOG_SHOWN: &str = "role-log-shown";
+/// How far the message goes that was last tried, and when it was first tried.
+const LOG_TRIED: &str = "role-log-tried";
+const LOG_TRIED_AT: &str = "role-log-tried-at";
+/// Role changes in one message, which can hold 2000 characters.
+pub const LOG_LINES: i64 = 12;
+/// A role change that is still not finished after this long never will be.
+pub const CHANGE_SECONDS: i64 = 3 * 60;
+
+/// Role changes for one message to officers, oldest first.
+#[derive(Debug)]
+pub struct RoleLog {
+    pub entries: Vec<LogEntry>,
+    /// The same for every try at this message, and never the same for another one.
+    pub first_try: i64,
+}
+
+/// The role changes to show next, and a note of how far they go, in one transaction.
+pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, Failure> {
+    let next = store
         .call(move |db| {
-            db.prepare("SELECT * FROM role_log WHERE id > ?1 ORDER BY id LIMIT ?2")?
-                .query_map([shown, limit], |row| {
-                    let action: String = row.get("action")?;
-                    Ok(LogEntry {
-                        id: row.get("id")?,
-                        at: row.get("at")?,
-                        person: id_at(row, "discord_id")?,
-                        role: id_at(row, "role_id")?,
-                        added: action == "add",
-                        reason: row.get("reason")?,
-                        status: row.get("status")?,
-                    })
-                })?
-                .collect()
+            let transaction = db.transaction()?;
+            let number = |name: &str| {
+                let value = "SELECT coalesce(max(value), 0) FROM roles_state WHERE name = ?1";
+                transaction.query_row(value, [name], |row| row.get::<_, i64>(0))
+            };
+            let tried = number(LOG_TRIED)?;
+            let tried_at = number(LOG_TRIED_AT)?;
+            let mut entries = transaction
+                .prepare("SELECT * FROM role_log WHERE id > ?1 ORDER BY id LIMIT ?2")?
+                .query_map([number(LOG_SHOWN)?, LOG_LINES], log_entry)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // Wait for one that is still being made, so that its result can be shown.
+            let running = entries
+                .iter()
+                .position(|entry| entry.status == "started" && now - entry.at < CHANGE_SECONDS);
+            entries.truncate(running.unwrap_or(entries.len()));
+            // Discord may already have the message that was last tried. Try exactly that one
+            // again: with more in it, it would either come twice or, taken for the old one, lose
+            // the rest.
+            let again = entries.iter().filter(|entry| entry.id <= tried).count();
+            if again > 0 {
+                entries.truncate(again);
+                return Ok(Some(RoleLog {
+                    entries,
+                    first_try: tried_at,
+                }));
+            }
+            let Some(last) = entries.last() else {
+                return Ok(None);
+            };
+            let first_try = now.max(tried_at + 1);
+            for (name, value) in [(LOG_TRIED, last.id), (LOG_TRIED_AT, first_try)] {
+                transaction.execute(SET_NUMBER, params![name, value])?;
+            }
+            transaction.commit()?;
+            Ok(Some(RoleLog { entries, first_try }))
         })
         .await?;
-    Ok(entries)
+    Ok(next)
+}
+
+/// Discord has the message from [`next_role_log`]. Its place is read again here, because
+/// [`forget`] keeps it right.
+pub async fn role_log_shown(store: &Store) -> Result<(), Failure> {
+    store
+        .call(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO roles_state (name, value)
+                 SELECT ?1, value FROM roles_state WHERE name = ?2",
+                [LOG_SHOWN, LOG_TRIED],
+            )
+        })
+        .await?;
+    Ok(())
+}
+
+fn log_entry(row: &Row<'_>) -> rusqlite::Result<LogEntry> {
+    let action: String = row.get("action")?;
+    Ok(LogEntry {
+        id: row.get("id")?,
+        at: row.get("at")?,
+        person: id_at(row, "discord_id")?,
+        role: id_at(row, "role_id")?,
+        added: action == "add",
+        reason: row.get("reason")?,
+        status: row.get("status")?,
+    })
 }
 
 /// Counts for the officers' summary.
@@ -797,13 +919,24 @@ pub async fn forget_if(
             transaction.pragma_update(None, "defer_foreign_keys", true)?;
             let forgotten = delete_person(&transaction, stored(person))?;
             transaction.commit()?;
-            // Otherwise the rows stay readable in the write-ahead log for a while. This can fail
-            // while a backup runs; the log is then cleared later.
-            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             Ok(Some(forgotten))
         })
         .await?;
+    if forgotten.is_some() {
+        clear_log(store).await;
+    }
     Ok(forgotten)
+}
+
+/// Clears the write-ahead log, where deleted rows otherwise stay readable for a while. While a
+/// backup runs this does nothing, without an error, and the log is cleared later.
+pub async fn clear_log(store: &Store) {
+    let cleared = store
+        .call(|db| db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
+        .await;
+    if let Err(error) = cleared {
+        tracing::error!("deleted data may stay in the database's log for longer: {error}");
+    }
 }
 
 fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result<Forgotten> {
@@ -847,11 +980,12 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
         "UPDATE roles_requests SET officer_id = NULL WHERE officer_id = ?1",
         [person],
     )?;
-    // Ids of deleted rows at the end of role_log are used again: they must count as not shown.
+    // Ids of deleted rows at the end of role_log are used again: they must count as neither
+    // shown nor tried.
     transaction.execute(
         "UPDATE roles_state SET value = min(value, (SELECT coalesce(max(id), 0) FROM role_log))
-         WHERE name = ?1",
-        [super::ROLE_LOG_SHOWN],
+         WHERE name IN (?1, ?2)",
+        [LOG_SHOWN, LOG_TRIED],
     )?;
     Ok(forgotten)
 }

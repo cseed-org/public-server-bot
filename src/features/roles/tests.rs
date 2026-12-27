@@ -13,13 +13,14 @@ use super::{
 use crate::{
     clock::Clock as _,
     config::ConfigError,
+    officer_channel::{NotPrivate, OfficerChannel},
     outbound::{
         Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp, OfficerNotices,
         Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders, ServerMembers,
     },
     store::Store,
     testing::{
-        CHANNEL, Effect, FakeWorld, Fakes, GUILD, PERSON,
+        CHANNEL, Effect, FakeWorld, Fakes, GUILD, Logs, PERSON,
         http::{self, FakeHttp},
         payloads::{button_json, command_json, member, member_json},
     },
@@ -30,6 +31,7 @@ use proptest::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tracing::Level;
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::{Component, MessageFlags},
@@ -855,7 +857,7 @@ async fn an_officer_can_delete_a_person_from_every_table() {
     rig.press(&officer(&format!("forget:{PERSON}")))
         .await
         .unwrap();
-    let answer = rig.last_response().1;
+    let answer = rig.last_edit().text;
     for expected in [
         "Deleted 5 stored records",
         "limits, such as failed codes, start again",
@@ -917,8 +919,11 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
         "channel_id",
         "application_id",
     ];
-    // The deletion clears this one by itself.
-    const CLEARED: &str = "roles_requests.officer_id";
+    // The deletion clears the first by itself, and the second with the person's link.
+    const CLEARED: [&str; 2] = [
+        "roles_requests.officer_id",
+        "verification_notices.linked_id",
+    ];
     // The name of a feature.
     const FEATURE: &str = "migrations.owner";
     let rig = Rig::new(builders([])).await;
@@ -938,7 +943,8 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
         let suspect = column.ends_with("_id") || person.iter().any(|word| column.contains(word));
         let known = column == "discord_id"
             || NOT_A_PERSON.contains(&column.as_str())
-            || [CLEARED, FEATURE].contains(&format!("{table}.{column}").as_str());
+            || CLEARED.contains(&format!("{table}.{column}").as_str())
+            || format!("{table}.{column}") == FEATURE;
         assert!(
             !suspect || known,
             "{table}.{column}: does it hold a person's Discord ID?"
@@ -1222,6 +1228,7 @@ async fn other_features_services_are_watched() {
         Service::Email,
         Service::Membership,
         Service::MembershipCheck,
+        Service::MemberName,
     ];
     assert_eq!(alerts.failing(), failing);
     assert!(!format!("{:?}", fakes.world.effects()).contains("example.com"));
@@ -1257,7 +1264,7 @@ async fn every_role_change_is_shown_once_with_its_result() {
     }
     assert!(!text.contains("<@4>"), "still running: {text}");
     // It never finishes: show it, and what came after it.
-    rig.fakes.clock.advance(CHANGE_SECONDS);
+    rig.fakes.clock.advance(state::CHANGE_SECONDS);
     rig.tick().await;
     let text = rig.notices().pop().unwrap().text;
     assert!(
@@ -1458,7 +1465,7 @@ fn messages_fit_discords_limits() {
             reason: "Launchpad builder in the officer dashboard".into(),
             status: "started".into(),
         };
-        usize::try_from(LOG_LINES).unwrap()
+        usize::try_from(state::LOG_LINES).unwrap()
     ];
     let link = Posted {
         message: person.cast(),
@@ -1488,7 +1495,7 @@ fn messages_fit_discords_limits() {
         messages::text(format!("{forgotten}\n\n{by_hand}\n\n{}", "x".repeat(70))),
     ];
     for kind in [Kind::Help, Kind::Review] {
-        let request = Request {
+        let request = state::Request {
             id: i64::MAX,
             kind,
             person,
@@ -1529,7 +1536,7 @@ enum Fault {
     /// The role is fine, but Discord refuses to give it to these people.
     PeopleRefused,
     MembersRefused,
-    /// Discord posts the message, but the bot never hears so.
+    /// Discord posts the message or changes the role, but the bot never hears so.
     AnswerLost,
     /// Posting takes a moment.
     Slow,
@@ -1539,6 +1546,8 @@ enum Fault {
     /// An officer deletes the person while another one's decision reaches this point.
     DeletedAtResponse,
     DeletedAtFetch,
+    DeletedAtChange,
+    DeletedAtPost,
 }
 
 const TOO_HIGH: SendError = SendError::Refused("the role is not below the bot's highest role");
@@ -1564,6 +1573,23 @@ impl RoleChanges for Quirks {
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         if self.has(Fault::RoleRefused) || self.has(Fault::PeopleRefused) {
             return Box::pin(async { Err(TOO_HIGH) });
+        }
+        if self.has(Fault::DeletedAtChange) {
+            return Box::pin(async move {
+                state::forget(&self.store, change.member).await.unwrap();
+                // The next change gets the number of the deleted entry.
+                let next = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                            VALUES (0, 3, 801, 'add', 'synthetic', 'started')";
+                let added = self.store.call(move |db| db.execute(next, [])).await;
+                assert_eq!(added.unwrap(), 1);
+                self.world.change(change).await
+            });
+        }
+        if self.has(Fault::AnswerLost) {
+            return Box::pin(async move {
+                self.world.change(change).await?;
+                Err(SendError::Temporary("Discord could not be reached"))
+            });
         }
         self.world.change(change)
     }
@@ -1603,6 +1629,14 @@ impl OfficerNotices for Quirks {
                     id
                 }
             };
+            if self.has(Fault::DeletedAtPost) {
+                self.set(Fault::None);
+                state::forget(&self.store, Id::new(2)).await.unwrap();
+                let next = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                            VALUES (?1, 3, 801, 'add', 'synthetic', 'done')";
+                let added = self.store.call(move |db| db.execute(next, [now])).await;
+                assert_eq!(added.unwrap(), 1);
+            }
             if self.has(Fault::AnswerLost) {
                 return Err(SendError::Temporary("Discord could not be reached"));
             }
@@ -2118,7 +2152,7 @@ async fn a_lost_answer_does_not_repeat_the_question() {
     rig.press(&officer(&format!("forget:{PERSON}")))
         .await
         .unwrap();
-    let text = rig.last_response().1;
+    let text = rig.last_edit().text;
     assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
     assert!(text.ends_with(": 1"), "{text}");
 }
@@ -2351,7 +2385,8 @@ async fn an_empty_membership_list_has_no_button() {
 
 #[tokio::test]
 async fn a_help_request_says_whether_the_account_is_linked() {
-    const LINKED: &str = "This account is linked to a membership.";
+    const LINKED: &str = "This account was linked to a membership earlier. The bot has \
+                          not checked whether it is still valid.";
     const NO_PROOF: &str = "This request does not prove a membership.";
     for (linked, said, unsaid) in [(true, LINKED, NO_PROOF), (false, NO_PROOF, LINKED)] {
         let rig = Rig::new(builders([])).await;
@@ -2371,7 +2406,7 @@ async fn a_help_request_says_whether_the_account_is_linked() {
     }
 }
 
-/// The website answers everything except which memberships still exist.
+/// The website answers only who has an email address.
 struct HalfDown(Arc<FakeWorld>);
 
 impl MemberLookup for HalfDown {
@@ -2386,9 +2421,28 @@ impl MemberLookup for HalfDown {
         Box::pin(async { Err(SendError::Refused("synthetic")) })
     }
 
-    fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
-        self.0.display_name(id)
+    fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(SendError::Refused("synthetic")) })
     }
+}
+
+#[tokio::test]
+async fn a_verification_does_not_solve_the_failing_name_lookup() {
+    let mut rig = Rig::new(builders([])).await;
+    let lookup = Watched::<dyn MemberLookup> {
+        inner: Arc::new(HalfDown(rig.fakes.world.clone())),
+        signals: rig.roles.signals.clone(),
+    };
+    rig.fakes.context.member_lookup = Arc::new(lookup);
+    for _ in 0..12 {
+        let lookup = rig.fakes.context.member_lookup.clone();
+        lookup.find(&"someone@example.com".into()).await.unwrap();
+        rig.minutes(5).await;
+        lookup.display_name("m-1").await.unwrap_err();
+        rig.minutes(55).await;
+    }
+    assert_eq!(rig.notices_with("Problem: The website"), 1);
+    assert_eq!(rig.notices_with("Solved"), 0);
 }
 
 #[tokio::test]
@@ -2419,7 +2473,7 @@ async fn a_deletion_names_what_stays() {
     rig.press(&command).await.unwrap();
     let question = rig.last_edit().text;
     rig.press(&officer("forget:1")).await.unwrap();
-    let answer = rig.last_response().1;
+    let answer = rig.last_edit().text;
     for text in [&question, &answer] {
         let advice = "the Member role or a Launchpad role that they should no longer have";
         assert!(text.contains(advice), "{text}");
@@ -2582,6 +2636,557 @@ async fn a_much_shorter_membership_list_is_questioned_whoever_has_the_role() {
     assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
 }
 
+#[tokio::test]
+async fn an_empty_list_is_questioned_while_confirmed_reviews_are_open() {
+    let rig = Rig::new(builders(1..=3)).await;
+    rig.give(1..=3, BUILDER).await;
+    rig.join(1, &[]);
+    rig.list(builders([1]));
+    rig.next_day().await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, ["review 2 open", "review 3 open"]);
+    // A fault, and nobody new is missing.
+    rig.list(builders([]));
+    rig.next_day().await;
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes().len(), 3, "nobody loses a role");
+    // If it is right, one yes is enough.
+    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.minutes(1).await;
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes()[3..], [(2, BUILDER, RoleAction::Remove)]);
+    let asked = rig.notices_with("It is empty");
+    for _ in 0..3 {
+        rig.next_day().await;
+    }
+    assert_eq!(rig.notices_with("It is empty"), asked);
+}
+
+/// Three builders are up for review, because an officer confirmed that the list is empty.
+async fn confirmed_empty_list() -> Rig {
+    let rig = Rig::new(builders(1..=3)).await;
+    rig.give(1..=3, BUILDER).await;
+    rig.list(builders([]));
+    rig.next_day().await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 3);
+    rig
+}
+
+#[tokio::test]
+async fn reviews_close_soon_after_the_list_is_back() {
+    let rig = confirmed_empty_list().await;
+    rig.list(builders([1, 2]));
+    rig.minutes(11).await;
+    let now = ["review 1 closed", "review 2 closed", "review 3 open"];
+    assert_eq!(rig.requests().await, now);
+}
+
+#[tokio::test]
+async fn an_empty_list_is_not_trusted_after_the_list_was_back() {
+    let rig = confirmed_empty_list().await;
+    rig.list(builders(1..=3));
+    // Only the job that gives roles. The review may not get through.
+    let context = &rig.fakes.context;
+    rig.roles.give_launchpad_roles(context).await.unwrap();
+    rig.list(builders([]));
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes().len(), 3, "nobody loses a role");
+}
+
+#[tokio::test]
+async fn a_confirmation_does_not_cover_a_shorter_list() {
+    let rig = eight_missing().await;
+    rig.press(&officer("accept:members:1")).await.unwrap();
+    // The same people are missing, and one who never linked an account.
+    rig.lapse("m-100");
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+}
+
+/// Says that the officer channel is private, or why not.
+struct Privacy(Mutex<Result<(), NotPrivate>>);
+
+impl crate::officer_channel::ChannelPrivacy for Privacy {
+    fn check<'a>(&'a self, _: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>> {
+        let answer = self.0.lock().unwrap().clone();
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_lost_while_notices_are_held_back() {
+    let mut rig = Rig::with(Fakes::new(), 401, refusal()).await;
+    rig.join(PERSON, &[]);
+    let privacy = Arc::new(Privacy(Mutex::new(Err(
+        SendError::Refused("synthetic").into()
+    ))));
+    let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+    let channel = Arc::new(channel);
+    let outbound = rig.fakes.context.outbound.clone();
+    rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+
+    // Before the first check, and after one that failed.
+    for _ in 0..2 {
+        rig.press(&press_by(PERSON, &[], "help:asked"))
+            .await
+            .unwrap();
+        rig.minutes(90).await;
+        assert_eq!(rig.notices().len(), 0);
+        channel.check_when_due().await;
+    }
+    let change = RoleChange {
+        member: Id::new(PERSON),
+        role: Id::new(MEMBER),
+        action: RoleAction::Add,
+        reason: "synthetic",
+    };
+    let outbound = &rig.fakes.context.outbound;
+    assert_eq!(outbound.change_role(change).await, Ok(Sent::Yes));
+    rig.minutes(5).await;
+    assert_eq!(rig.notices().len(), 0);
+
+    *privacy.0.lock().unwrap() = Ok(());
+    channel.note_change();
+    channel.check_when_due().await;
+    // One look is enough, although the dashboard is not asked again now.
+    rig.tick().await;
+    for text in ["Help request 1", "**Role log**", "expired or was revoked"] {
+        assert_eq!(rig.notices_with(text), 1, "{text}");
+    }
+    rig.minutes(30).await;
+    assert_eq!(rig.notices().len(), 3, "nothing twice, and no false alert");
+}
+
+/// A disk that is really full. Use it in one test only, because tests run at the same time. A limit inside `SQLite` would not do: it fails earlier than a disk.
+struct SmallDisk(tempfile::TempDir);
+
+impl SmallDisk {
+    /// `None` without `SMALL_DISK`, which names a small file system. See `docs/testing.md`.
+    fn new() -> Option<Self> {
+        let place = std::env::var_os("SMALL_DISK")?;
+        Some(Self(tempfile::tempdir_in(place).unwrap()))
+    }
+
+    fn fill(&self) {
+        let mut file = std::fs::File::create(self.0.path().join("ballast")).unwrap();
+        for size in [4096, 1] {
+            let mut written = 0;
+            while std::io::Write::write_all(&mut file, &vec![1; size]).is_ok() {
+                written += size;
+                assert!(written < 16 << 20, "SMALL_DISK is not small");
+            }
+        }
+    }
+
+    fn free(&self) {
+        std::fs::remove_file(self.0.path().join("ballast")).unwrap();
+    }
+
+    /// Lets the bot use this disk from now on. The disk is full from the next role change on.
+    fn hold(self: &Arc<Self>, rig: &mut Rig) {
+        let world = rig.fakes.world.clone();
+        let senders = Senders {
+            direct_messages: world.clone(),
+            channels: world.clone(),
+            mail: world.clone(),
+            roles: self.clone(),
+            nicknames: world.clone(),
+            officers: world,
+        };
+        let context = &mut rig.fakes.context;
+        context.store = Store::open(&self.0.path().join("bot.sqlite3")).unwrap();
+        let (store, clock) = (context.store.clone(), context.clock.clone());
+        context.outbound = Outbound::new(senders, false, store, clock);
+    }
+}
+
+impl RoleChanges for SmallDisk {
+    fn change(&self, _: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        self.fill();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_is_never_taken_for_success() {
+    let Some(disk) = SmallDisk::new().map(Arc::new) else {
+        return;
+    };
+    let mut rig = Rig::new(builders([])).await;
+    disk.hold(&mut rig);
+    let store = rig.fakes.context.store.clone();
+    let now = rig.fakes.clock.now();
+    rig.join(PERSON, &[]);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    let role = Id::new(MEMBER);
+    let asked = state::ask_for_help(&store, Id::new(7), role, "asked", now).await;
+    asked.unwrap();
+    let shape = state::Shape {
+        total: 1,
+        missing: vec![],
+    };
+    let list = state::question_list(&store, List::Launchpad, shape, now).await;
+    assert_eq!(list.unwrap(), Some(1));
+
+    // Without room for the next change.
+    state::clear_log(&store).await;
+    disk.fill();
+    state::next_unposted(&store, now).await.unwrap_err();
+    for action in ["yes:1", "no:1", "accept:launchpad:1"] {
+        rig.press(&officer(action)).await.unwrap_err();
+        let (_, text, private) = rig.last_response();
+        assert_eq!((text.as_str(), private), (messages::FAILED, true));
+    }
+    // This press was answered before, so the question that only the officer sees changes.
+    rig.press(&officer("forget:400")).await.unwrap_err();
+    assert_eq!(rig.last_edit().text, messages::FAILED);
+    let full = Some("the disk is full");
+    assert_eq!(store.problem().await, full);
+    disk.free();
+    assert_eq!(store.problem().await, None);
+    assert_eq!(rig.requests().await, ["help 400 open", "help 7 open"]);
+    let next = state::next_unposted(&store, now).await.unwrap();
+    assert_eq!(next.unwrap().request.person, Id::new(7));
+
+    // Full only after the role has changed.
+    state::clear_log(&store).await;
+    rig.press(&officer("yes:1")).await.unwrap_err();
+    let told = rig.last_edit();
+    assert!(told.text.contains("**Not saved.**"), "{}", told.text);
+    assert_eq!(buttons(&told), ["roles:yes:1", "roles:no:1"]);
+    disk.free();
+    rig.join(PERSON, &[MEMBER]);
+    rig.fakes.clock.advance(5 * 60);
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert!(rig.last_edit().text.contains("Nothing left to change"));
+
+    // More than the database file has room for, and only in the log so far.
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    state::clear_log(&store).await;
+    assert_eq!(logs.text(), "");
+    let write = "CREATE TABLE synthetic AS SELECT zeroblob(100000) AS x";
+    store.call(|db| db.execute_batch(write)).await.unwrap();
+    disk.fill();
+    state::clear_log(&store).await;
+    assert!(logs.text().contains("may stay in the database's log"));
+    assert_eq!(store.problem().await, full);
+}
+
+#[tokio::test]
+async fn officers_hear_once_about_messages_to_delete_by_hand() {
+    let mut rig = Rig::new(builders([])).await;
+    quirks(&mut rig, Fault::EditRefused);
+    rig.join(PERSON, &[]);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    // The job that finishes deletions runs at the same time.
+    let job = async {
+        for _ in 0..30 {
+            let context = &rig.fakes.context;
+            rig.roles.finish_deletions(context).await.unwrap();
+        }
+    };
+    let press = officer(&format!("forget:{PERSON}"));
+    let (pressed, ()) = tokio::join!(rig.press(&press), job);
+    pressed.unwrap();
+    assert!(rig.last_edit().text.contains("by hand"));
+    assert_eq!(rig.notices_with("by hand"), 0);
+}
+
+/// Discord gives up on a press after 3 seconds, and taking turns can take longer.
+#[tokio::test]
+async fn a_deletion_answers_before_it_waits_for_its_turn() {
+    let rig = Rig::new(builders([])).await;
+    rig.link(PERSON, "m-1", true).await;
+    let before = rig.rows_about(PERSON).await;
+    let press = officer(&format!("forget:{PERSON}"));
+    let turn = rig.roles.deletions.lock().await;
+    let answered = async {
+        let answers = || rig.fakes.world.effects().len();
+        let answered = async {
+            while answers() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(2), answered).await;
+        assert_eq!(rig.rows_about(PERSON).await, before);
+        drop(turn);
+        answered.is_ok()
+    };
+    let (pressed, answered) = tokio::join!(rig.press(&press), answered);
+    pressed.unwrap();
+    assert!(answered);
+    assert_eq!(
+        rig.last_response().0,
+        InteractionResponseType::DeferredUpdateMessage
+    );
+    assert!(rig.last_edit().text.starts_with("Deleted "));
+    assert_eq!(rig.rows_about(PERSON).await, 0);
+
+    // If Discord did not take that answer, it told the officer that the press failed.
+    rig.link(PERSON, "m-1", true).await;
+    let refused = SendError::Refused("synthetic");
+    rig.fakes.world.fail_with(Some(refused));
+    rig.press(&press).await.unwrap_err();
+    assert!(rig.rows_about(PERSON).await > 0);
+}
+
+#[tokio::test]
+async fn holding_back_does_not_forget_earlier_tries() {
+    for posted_again in [false, true] {
+        let mut rig = Rig::new(builders([])).await;
+        rig.join(PERSON, &[]);
+        let quirks = quirks(&mut rig, Fault::AnswerLost);
+        let privacy = Arc::new(Privacy(Mutex::new(Ok(()))));
+        let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+        let channel = Arc::new(channel);
+        let outbound = rig.fakes.context.outbound.clone();
+        rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+        channel.check_when_due().await;
+        let questions = || {
+            let posted = quirks.posted.lock().unwrap();
+            let is_question = |text: &&String| text.contains("Help request");
+            posted.iter().filter(is_question).count()
+        };
+        // Discord posts it, but the bot never hears so. Then the channel cannot be checked.
+        let ask = press_by(PERSON, &[], "help:asked");
+        rig.press(&ask).await.unwrap();
+        assert_eq!(questions(), 1);
+        *privacy.0.lock().unwrap() = Err(SendError::Refused("synthetic").into());
+        channel.note_change();
+        channel.check_when_due().await;
+        rig.minutes(30).await;
+        assert_eq!(questions(), 1);
+        if posted_again {
+            quirks.set(Fault::None);
+            *privacy.0.lock().unwrap() = Ok(());
+            channel.note_change();
+            channel.check_when_due().await;
+            rig.minutes(1).await;
+            assert_eq!(questions(), 2);
+        }
+        let forget = officer(&format!("forget:{PERSON}"));
+        rig.press(&forget).await.unwrap();
+        let text = rig.last_edit().text;
+        assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
+        assert!(text.ends_with(": 1"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_unsaved_decision_claims_only_what_is_true() {
+    const MAYBE: &str = "The role may already have changed, so check it in Discord.";
+    const NO: &str = "This press changed no role.";
+    // The bot cannot note that it is about to change a role, so it does not.
+    const NO_LOG: &str = "CREATE TRIGGER no_log BEFORE INSERT ON role_log
+                          BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+    // An earlier press may have given it.
+    const HAS_ROLE: &str = "-- They have the role by now.";
+    for (action, fault, sql, problem, role) in [
+        ("no:1", Fault::None, "", "", NO),
+        ("yes:1", Fault::None, "", "", MAYBE),
+        (
+            "yes:1",
+            Fault::AnswerLost,
+            "",
+            "could not be reached",
+            MAYBE,
+        ),
+        ("yes:1", Fault::RoleRefused, "", "not below the bot's", NO),
+        ("yes:1", Fault::None, NO_LOG, "database", NO),
+        ("yes:1", Fault::None, HAS_ROLE, "", MAYBE),
+    ] {
+        let mut rig = waiting_help().await;
+        quirks(&mut rig, fault);
+        if sql == HAS_ROLE {
+            rig.join(PERSON, &[MEMBER]);
+        }
+        rig.sql(move |db| {
+            db.execute_batch(sql)?;
+            db.execute_batch(
+                "CREATE TRIGGER unsaved BEFORE UPDATE ON roles_requests
+                 WHEN OLD.status = 'claimed' BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+            )
+        })
+        .await;
+        rig.press(&officer(action)).await.unwrap_err();
+        let told = rig.last_edit();
+        let what = format!("{action} {fault:?} {sql}: {}", told.text);
+        let end = format!(
+            "**Not saved.** The bot could not record the decision by <@{OFFICER}>. {role} Press \
+             the same button again in 5 minutes."
+        );
+        assert!(told.text.ends_with(&end), "{what}");
+        assert!(told.text.contains(problem), "{what}");
+        assert_eq!(
+            told.text.contains("Not done: "),
+            !problem.is_empty(),
+            "{what}"
+        );
+        assert_eq!(buttons(&told), ["roles:yes:1", "roles:no:1"]);
+    }
+}
+
+/// How often Discord posted a role log message that names each of these people.
+fn logged<const N: usize>(quirks: &Quirks, people: [u64; N]) -> [usize; N] {
+    let posted = quirks.posted.lock().unwrap();
+    people.map(|person| {
+        let line = format!("<@{person}> got");
+        posted.iter().filter(|text| text.contains(&line)).count()
+    })
+}
+
+async fn gives_role(rig: &Rig, person: u64) {
+    let change = RoleChange {
+        member: Id::new(person),
+        role: Id::new(MEMBER),
+        action: RoleAction::Add,
+        reason: "synthetic",
+    };
+    let sent = rig.fakes.context.outbound.change_role(change).await;
+    assert_eq!(sent, Ok(Sent::Yes));
+}
+
+#[tokio::test]
+async fn the_role_log_is_posted_once_and_misses_nothing() {
+    // The bot stops, or cannot save, right after Discord posted the message.
+    const NOT_NOTED: &str = "CREATE TRIGGER stopped BEFORE INSERT ON roles_state
+        WHEN NEW.name = 'role-log-shown' BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+    for answer_lost in [true, false] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::None);
+        // The first request and the first change in the same second are not taken for one.
+        rig.join(PERSON, &[]);
+        let ask = press_by(PERSON, &[], "help:asked");
+        rig.press(&ask).await.unwrap();
+        gives_role(&rig, 1).await;
+        if answer_lost {
+            quirks.set(Fault::AnswerLost);
+        } else {
+            rig.sql(|db| db.execute_batch(NOT_NOTED)).await;
+        }
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [1]), [1]);
+
+        let rig = rig.restart(200, builders([])).await;
+        quirks.set(Fault::None);
+        rig.sql(|db| db.execute_batch("DROP TRIGGER IF EXISTS stopped"))
+            .await;
+        // Not part of the message that Discord already has.
+        gives_role(&rig, 2).await;
+        rig.minutes(2).await;
+        gives_role(&rig, 3).await;
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [1, 2, 3]), [1; 3], "{answer_lost}");
+        rig.minutes(5).await;
+        assert_eq!(logged(&quirks, [1, 2, 3]), [1; 3], "{answer_lost}");
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_between_two_tries_loses_no_role_change() {
+    let mut rig = Rig::new(builders([])).await;
+    let quirks = quirks(&mut rig, Fault::None);
+    for person in [1, 2] {
+        gives_role(&rig, person).await;
+    }
+    quirks.set(Fault::AnswerLost);
+    rig.tick().await;
+    quirks.set(Fault::None);
+    // The next change gets the number of the one that is deleted.
+    rig.press(&officer("forget:2")).await.unwrap();
+    gives_role(&rig, 3).await;
+    rig.minutes(2).await;
+    assert_eq!(logged(&quirks, [1, 2, 3]), [1; 3]);
+
+    // The same with everything that was tried.
+    gives_role(&rig, 4).await;
+    quirks.set(Fault::AnswerLost);
+    rig.minutes(1).await;
+    quirks.set(Fault::None);
+    rig.press(&officer("forget:4")).await.unwrap();
+    gives_role(&rig, 5).await;
+    rig.minutes(2).await;
+    assert_eq!(logged(&quirks, [4, 5]), [1; 2]);
+}
+
+#[tokio::test]
+async fn the_role_log_keeps_its_place() {
+    // With other changes in the message, and with nothing left of it.
+    for before in [vec![1, 2], vec![2]] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::None);
+        for person in &before {
+            gives_role(&rig, *person).await;
+        }
+        quirks.set(Fault::DeletedAtPost);
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [2, 3]), [1, 0]);
+        // Even in the same second.
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [2, 3]), [1, 1], "{before:?}");
+        rig.minutes(5).await;
+        assert_eq!(logged(&quirks, [2, 3]), [1, 1], "{before:?}");
+        assert!(logged(&quirks, [1])[0] <= 1);
+    }
+}
+
+/// Both ways of changing a role, with the officers' real deletion.
+#[tokio::test]
+async fn a_deletion_during_a_role_change_leaves_nothing_behind() {
+    let linked = |db: &rusqlite::Connection, who: Id<UserMarker>| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM members WHERE discord_id = ?1)";
+        db.query_row(sql, [who.get().cast_signed()], |row| row.get(0))
+    };
+    let change = RoleChange {
+        member: Id::new(PERSON),
+        role: Id::new(MEMBER),
+        action: RoleAction::Add,
+        reason: "synthetic",
+    };
+    for conditional in [true, false] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::DeletedAtChange);
+        rig.sql(|db| {
+            db.execute_batch("DELETE FROM members; INSERT INTO members VALUES (400, 'm-1', 0)")
+        })
+        .await;
+        let outbound = &rig.fakes.context.outbound;
+        if conditional {
+            let sent = outbound.change_role_if(change, linked).await;
+            assert_eq!(sent, Ok(Some(Sent::Yes)));
+        } else {
+            let mut touched = false;
+            let sent = outbound.try_role_change(change, &mut touched).await;
+            assert_eq!((sent, touched), (Ok(Sent::Yes), true));
+        }
+        let entries = "SELECT group_concat(discord_id || ' ' || status) FROM role_log";
+        let entries: String = rig
+            .sql(|db| db.query_row(entries, [], |row| row.get(0)))
+            .await;
+        assert_eq!(entries, "3 started", "{conditional}");
+
+        // Once the data is gone, the change is no longer due.
+        quirks.set(Fault::None);
+        if conditional {
+            let sent = rig.fakes.context.outbound.change_role_if(change, linked);
+            assert_eq!(sent.await, Ok(None));
+        }
+    }
+}
+
 // Registration.
 
 const GOOD: [(&str, &str); 5] = [
@@ -2598,7 +3203,7 @@ fn registered(settings: &[(&str, &str)]) -> (Registry, ConfigError) {
     std::fs::write(&secret, "not-a-real-secret").unwrap();
     let mut settings: HashMap<_, _> = settings.iter().copied().collect();
     if !settings.is_empty() {
-        for name in &SETTINGS[6..] {
+        for name in &SETTINGS[7..] {
             settings.insert(name, secret.to_str().unwrap());
         }
     }
@@ -2652,6 +3257,35 @@ fn the_feature_needs_all_of_its_settings_or_none() {
         assert!(url == "https://" || !problems.contains(url), "{problems}");
     }
     settings.push(("ROLES_DASHBOARD_URL", "https://dashboard.example.com"));
+    settings.push(("DISCORD_GUILD_ID", "200"));
+    let mut with_viewers = |viewers: &'static str| {
+        settings.push((VIEWERS, viewers));
+        registered(&settings)
+    };
+    for (viewers, expected) in [("", vec![804]), ("7, 806", vec![7, 806, 804])] {
+        let (registry, problems) = with_viewers(viewers);
+        assert!(problems.is_empty(), "{problems}");
+        let expected: Vec<_> = expected.into_iter().map(Id::new).collect();
+        assert_eq!(registry.officer_audience.allowed, expected);
+        assert_eq!(
+            registry.officer_audience.never,
+            [801, 802, 803].map(Id::new)
+        );
+    }
+    for (viewers, problem) in [
+        ("7,", "must be Discord IDs"),
+        ("0", "must be Discord IDs"),
+        ("officers", "must be Discord IDs"),
+        // Everyone, and each role that the bot gives out.
+        ("7,200", "must not name everyone"),
+        ("801", "must not name everyone"),
+        ("802", "must not name everyone"),
+        ("803,7", "must not name everyone"),
+    ] {
+        let problems = with_viewers(viewers).1.to_string();
+        assert!(problems.contains(problem), "{viewers}: {problems}");
+    }
+    settings.push((VIEWERS, ""));
     settings.push(("ROLES_BUILDER_ID", "804"));
     assert!(
         registered(&settings)

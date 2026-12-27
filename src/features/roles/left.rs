@@ -5,11 +5,14 @@
 //! alone never does. Being in the server ends them, and Discord is asked again before a deletion.
 
 use super::{
-    CHANGE_SECONDS, CONFIRMED_RETRY, DAY, HOUR, REVIEW_RETRY, Roles,
+    CONFIRMED_RETRY, DAY, HOUR, REVIEW_RETRY, Roles,
     alerts::{Question, Service},
     messages,
     review::{count, read_members, sharp_drop},
-    state::{self, CLAIM_SECONDS, Forgotten, List, MET, Shape, stored, tables_about_people},
+    state::{
+        self, CHANGE_SECONDS, CLAIM_SECONDS, Forgotten, List, MET, Shape, stored,
+        tables_about_people,
+    },
 };
 use crate::{
     error::{Failure, SendError},

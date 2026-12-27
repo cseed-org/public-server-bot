@@ -4,6 +4,7 @@ use crate::{
     Boxed,
     error::SendError,
     features::OFFICER_PERMISSIONS,
+    officer_channel::{Audience, ChannelPrivacy, NotPrivate, Viewer},
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
         InteractionReplies, MESSAGE_GONE, Nicknames, OfficerNotices, Outgoing, REQUEST_TIMEOUT,
@@ -234,6 +235,7 @@ impl Rest {
         self.own_id.get_or_try_init(read).await.copied()
     }
 
+    /// The server's roles as Discord sent them: the library drops permissions it does not know.
     async fn roles(&self) -> Result<Vec<Value>, SendError> {
         let roles = self
             .client
@@ -244,6 +246,103 @@ impl Rest {
             .await
             .map_err(|_| UNREADABLE)?;
         serde_json::from_str(&roles).map_err(|_| UNREADABLE)
+    }
+
+    /// Fails if anyone can see the officer channel who may not, or if that cannot be found out.
+    async fn check_officer_channel(&self, audience: &Audience) -> Result<(), NotPrivate> {
+        let id = self.officer_channel.ok_or(NO_CHANNEL)?;
+        let channel = self
+            .client
+            .channel(id)
+            .await
+            .map_err(|error| send_error(&error))?
+            .text()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        let channel: Value = serde_json::from_str(&channel).map_err(|_| UNREADABLE)?;
+        let everyone = self.guild.to_string();
+        if channel["guild_id"] != everyone.as_str() {
+            return Err(SendError::Refused("the officer channel is not in this server").into());
+        }
+        // Text and announcement channels. A thread, for example, has no settings of its own.
+        if channel["type"] != 0 && channel["type"] != 5 {
+            return Err(SendError::Refused("the officer channel is not a text channel").into());
+        }
+        let overwrites = channel["permission_overwrites"]
+            .as_array()
+            .ok_or(UNREADABLE)?;
+        let roles = self.roles().await?;
+        let can_see = |role: &str| can_view(&roles, overwrites, &everyone, role).ok_or(UNREADABLE);
+        if can_see(&everyone)? {
+            return Err(NotPrivate::Seen(vec![Viewer::Everyone]));
+        }
+        let mut seen = Vec::new();
+        let mut others = Vec::new();
+        for role in &roles {
+            let id: Id<RoleMarker> = id_of(role).ok_or(UNREADABLE)?;
+            if !can_see(&id.to_string())? {
+                continue;
+            }
+            if audience.never.contains(&id) {
+                seen.push(Viewer::Role(id));
+            } else if !audience.allowed.contains(&id.cast())
+                && !has(role, Permissions::ADMINISTRATOR).ok_or(UNREADABLE)?
+            {
+                others.push(role);
+            }
+        }
+        let mut people = Vec::new();
+        for overwrite in overwrites {
+            match overwrite["type"].as_u64() {
+                Some(0) => {}
+                Some(1) => {
+                    let id: Id<UserMarker> = id_of(overwrite).ok_or(UNREADABLE)?;
+                    let allow = bits(&overwrite["allow"]).ok_or(UNREADABLE)?;
+                    let sees = allow & u128::from(Permissions::VIEW_CHANNEL.bits()) != 0;
+                    if sees && !audience.allowed.contains(&id.cast()) {
+                        people.push(id);
+                    }
+                }
+                _ => return Err(UNREADABLE.into()),
+            }
+        }
+        // The bot itself and the owner may see it too. Ask who they are only if it matters.
+        if !others.is_empty() || !people.is_empty() {
+            let own_id = self.own_id().await?;
+            people.retain(|id| *id != own_id);
+            // Only the role that Discord made for this bot: people can have its other ones.
+            let own_id = own_id.to_string();
+            others.retain(|role| role["tags"]["bot_id"] != own_id.as_str());
+        }
+        if !people.is_empty() {
+            let owner = self.owner().await?;
+            people.retain(|id| *id != owner);
+        }
+        for role in others {
+            seen.push(Viewer::Role(id_of(role).ok_or(UNREADABLE)?));
+        }
+        seen.extend(people.into_iter().map(Viewer::Person));
+        if seen.is_empty() {
+            Ok(())
+        } else {
+            Err(NotPrivate::Seen(seen))
+        }
+    }
+
+    async fn owner(&self) -> Result<Id<UserMarker>, SendError> {
+        let server = self
+            .client
+            .guild(self.guild)
+            .await
+            .map_err(|error| send_error(&error))?
+            .text()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        let server: Value = serde_json::from_str(&server).map_err(|_| UNREADABLE)?;
+        server["owner_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .ok_or(UNREADABLE)
     }
 
     async fn channel(&self, channel: Id<ChannelMarker>) -> Result<Value, SendError> {
@@ -326,7 +425,7 @@ impl Rest {
         let bot = self
             .fetch(self.own_id().await?)
             .await?
-            .ok_or(SendError::Refused("the bot is not in the server"))?;
+            .ok_or(NOT_IN_SERVER)?;
         // Everyone has the role that shares the server's ID.
         let is_own = |id: Id<RoleMarker>| bot.roles.contains(&id) || id == self.guild.cast();
         let own: Vec<_> = roles
@@ -337,13 +436,7 @@ impl Rest {
             })
             .collect();
         let able = Permissions::ADMINISTRATOR.union(Permissions::MANAGE_ROLES);
-        let is_able = |role: &&Value| {
-            let raw = role["permissions"].as_str();
-            // Wider than today's permissions, so that a new one does not hide these two.
-            let permissions: Option<u128> = raw.and_then(|raw| raw.parse().ok());
-            permissions.is_some_and(|all| all & u128::from(able.bits()) != 0)
-        };
-        if !own.iter().any(is_able) {
+        if !own.iter().any(|role| has(role, able) == Some(true)) {
             return Err(SendError::Refused(
                 "the bot lacks the Manage Roles permission",
             ));
@@ -361,6 +454,49 @@ impl Rest {
         }
         Ok(())
     }
+}
+
+fn id_of<T>(value: &Value) -> Option<Id<T>> {
+    value["id"].as_str()?.parse().ok()
+}
+
+/// Permissions as Discord sends them. Wider than today's, so that a new one does not hide others.
+fn bits(value: &Value) -> Option<u128> {
+    value.as_str()?.parse().ok()
+}
+
+/// Whether a role has any of these permissions in the whole server.
+fn has(role: &Value, any: Permissions) -> Option<bool> {
+    Some(bits(&role["permissions"])? & u128::from(any.bits()) != 0)
+}
+
+/// Whether someone whose only role is `role` can see a channel, worked out as Discord documents it.
+/// `None` if something needed for that cannot be read. `everyone` is the role that all have.
+///
+/// This also covers people with several of the roles: if they can see it, one of the roles alone
+/// is enough. A category's settings do not count: Discord copies them to the channel if they apply.
+fn can_view(roles: &[Value], overwrites: &[Value], everyone: &str, role: &str) -> Option<bool> {
+    let find = |all: &[Value], id: &str| all.iter().find(|one| one["id"] == id).cloned();
+    let base = bits(&find(roles, everyone)?["permissions"])?;
+    let Some(own) = find(roles, role) else {
+        // Nobody has a role that does not exist.
+        return Some(false);
+    };
+    let all = base | bits(&own["permissions"])?;
+    // Administrators see every channel, whatever its settings say.
+    if all & u128::from(Permissions::ADMINISTRATOR.bits()) != 0 {
+        return Some(true);
+    }
+    let view = u128::from(Permissions::VIEW_CHANNEL.bits());
+    let mut can = all & view != 0;
+    // First what the channel says about everyone, then about the role. Allowing beats denying.
+    for id in [everyone, role] {
+        if let Some(overwrite) = find(overwrites, id) {
+            can &= bits(&overwrite["deny"])? & view == 0;
+            can |= bits(&overwrite["allow"])? & view != 0;
+        }
+    }
+    Some(can)
 }
 
 const TEXT_CHANNEL: u64 = 0;
@@ -404,6 +540,8 @@ fn allowed(channel: &Value, roles: &[Value], bot: &Member, guild: Id<GuildMarker
 }
 
 const UNREADABLE: SendError = SendError::Temporary("Discord's answer could not be read");
+
+const NOT_IN_SERVER: SendError = SendError::Refused("the bot is not in the server");
 
 const BAD_TOKEN: SendError = SendError::Refused("Discord refused the bot's token");
 
@@ -590,6 +728,12 @@ impl OfficerNotices for Rest {
                 .map(drop)
                 .map_err(|error| send_error(&error))
         })
+    }
+}
+
+impl ChannelPrivacy for Rest {
+    fn check<'a>(&'a self, audience: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>> {
+        Box::pin(self.check_officer_channel(audience))
     }
 }
 

@@ -5,13 +5,14 @@ use crate::{
     Boxed,
     error::{Failure, SendError},
     features::Context,
+    officer_channel::HELD_BACK,
     outbound::{Existing, Mail, MailSender, MemberLookup, Sent},
     store::Store,
 };
 use rusqlite::params;
 use secrecy::SecretString;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -31,6 +32,7 @@ pub enum Service {
     Database,
     Membership,
     MembershipCheck,
+    MemberName,
     Dashboard,
     MemberRole,
     BuilderRole,
@@ -42,13 +44,14 @@ pub enum Service {
 }
 
 impl Service {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Discord,
         Self::People,
         Self::Email,
         Self::Database,
         Self::Membership,
         Self::MembershipCheck,
+        Self::MemberName,
         Self::Dashboard,
         Self::MemberRole,
         Self::BuilderRole,
@@ -68,6 +71,7 @@ impl Service {
             Self::Database => "The bot's database",
             Self::Membership => "The website's membership lookup",
             Self::MembershipCheck => "The website's check for lapsed memberships",
+            Self::MemberName => "The website's name lookup",
             Self::Dashboard => "The officer dashboard",
             Self::MemberRole => "The Member role",
             Self::BuilderRole => "The Launchpad builder role",
@@ -124,6 +128,8 @@ impl Signals {
             Ok(_) => self.works(service),
             // One person's setting, not a fault.
             Err(SendError::Closed) => {}
+            // Not a fault of the service. The log and the health check report it.
+            Err(error) if *error == HELD_BACK => {}
             Err(error) => self.trouble(
                 service,
                 Trouble {
@@ -133,6 +139,15 @@ impl Signals {
                 },
             ),
         }
+    }
+
+    /// Puts back what officers could not be told yet, unless something newer is known.
+    fn put_back(&self, service: Service, trouble: Option<Trouble>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(service)
+            .or_insert(trouble);
     }
 
     fn take(&self) -> BTreeMap<Service, Option<Trouble>> {
@@ -176,7 +191,7 @@ impl MemberLookup for Watched<dyn MemberLookup> {
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async move {
             let result = self.inner.display_name(id).await;
-            self.signals.note(Service::Membership, &result);
+            self.signals.note(Service::MemberName, &result);
             result
         })
     }
@@ -214,6 +229,8 @@ impl History {
 #[derive(Debug, Default)]
 pub struct Alerts {
     known: Option<BTreeMap<Service, History>>,
+    /// Put back because notices are held back, and already logged.
+    waiting: BTreeSet<Service>,
 }
 
 impl Alerts {
@@ -231,7 +248,9 @@ impl Alerts {
             let message = match &trouble {
                 Some(trouble) => {
                     let since = *after.failing_since.get_or_insert(now);
-                    tracing::warn!(service = service.name(), "{}", trouble.text);
+                    if !self.waiting.remove(&service) {
+                        tracing::warn!(service = service.name(), "{}", trouble.text);
+                    }
                     before
                         .is_due(trouble, since, now)
                         .then(|| messages::alert(service, trouble))
@@ -249,6 +268,13 @@ impl Alerts {
                     }
                     // In practice mode, officers were not told anything.
                     (Ok(_), _) => {}
+                    (Err(HELD_BACK), _) => {
+                        signals.put_back(service, trouble.clone());
+                        if trouble.is_none() {
+                            continue;
+                        }
+                        self.waiting.insert(service);
+                    }
                     (Err(error), _) => {
                         tracing::error!("officers could not be told about a failure: {error}");
                         // Keep that they do not know, or that they were not told of the recovery.
