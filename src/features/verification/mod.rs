@@ -66,8 +66,7 @@ const RESEND_URL: &str = "https://api.resend.com";
 const KEY_LENGTH: usize = 32;
 
 /// Where people can read what the bot stores.
-const PRIVACY_URL: &str =
-    "https://github.com/cseed-org/public-server-bot/blob/main/PRIVACY.md";
+const PRIVACY_URL: &str = "https://github.com/cseed-org/public-server-bot/blob/main/PRIVACY.md";
 
 const SETTINGS: [&str; 11] = [
     "VERIFICATION_MEMBER_ROLE_ID",

@@ -485,8 +485,7 @@ async fn asked_by_many(address: &str, bot: &Bot) -> Vec<Effect> {
 
 #[tokio::test]
 async fn an_address_is_refused_under_the_same_conditions_whether_known_or_not() {
-    let is_answer =
-        |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
+    let is_answer = |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
     let mut all = Vec::new();
     for address in [EMAIL, UNKNOWN] {
         let bot = Bot::new();
@@ -1418,7 +1417,12 @@ async fn practice_mode_uses_up_no_invitation_and_no_reminder() {
     bot.act(by(402, press("remind"))).await;
     bot.act(by(403, press("decline"))).await;
     // Discord sends no event for this one to the bot.
-    bot.fakes.world.members.lock().unwrap().remove(&Id::new(404));
+    bot.fakes
+        .world
+        .members
+        .lock()
+        .unwrap()
+        .remove(&Id::new(404));
     bot.restart_with(true);
     assert_eq!(bot.days(5).await, []);
     let practiced = "SELECT count(*) FROM verification_people
