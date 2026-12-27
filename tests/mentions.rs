@@ -564,15 +564,21 @@ async fn someone_at_risk_is_only_pointed_to_help() {
     let reply = say(&feature(true), &fakes, 500, AT_RISK).await;
     assert_eq!(reply, "Help is here.");
     assert_eq!(labels(&fakes), ["I don't feel safe"]);
-    // Not even to find out what "it" is.
-    say(
-        &feature(true),
-        &fakes,
-        501,
-        "when does it start, I'm scared",
-    )
-    .await;
-    assert_eq!(history_requests(&fakes), 0);
+    // Earlier messages could say what "it" is, but they are not read for this.
+    let entry = "
+## Is alpha safe?
+Status: approved
+Topic: alpha
+Answer:
+Yes.
+";
+    let answers = approve(&format!("{ANSWERS}{entry}"));
+    let knowledge = Knowledge::parse(&answers).unwrap();
+    let reads = Mentions::new([Id::new(CHANNEL)].into(), true, knowledge);
+    assert_eq!(
+        ask(&reads, "is it safe?", &["alpha"]).await,
+        ("Help is here.".into(), 0)
+    );
 
     let without = |heading: &str| {
         let approved = format!("## {heading}\nStatus: approved");
@@ -634,9 +640,11 @@ async fn the_limits_do_not_keep_anyone_from_help() {
 #[tokio::test]
 async fn help_is_sent_once_for_one_message() {
     let (fakes, feature) = (Fakes::new(), feature(false));
-    for id in 500..500 + u64::from(PER_HOUR) {
+    // The last one is told about the limit, so nothing more is stored after it.
+    for id in 500..=500 + u64::from(PER_HOUR) {
         say(&feature, &fakes, id, "alpha").await;
     }
+    assert_eq!(replies(&fakes).last().unwrap(), "Later.");
     let before = replies(&fakes).len();
     for _ in 0..2 {
         let mention = mention(600, PERSON, AT_RISK);
