@@ -17,6 +17,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 | That the bot still owes you a role: your Discord ID, and when it tries next | So that you get the role even if Discord was down | Until you have the role, or leave the server |
 | Requests to officers about you: your Discord ID, the role, which help button you pressed, and which officer decided | So that officers can answer them | Until officers delete it |
 | That you entered the right code for a membership that is linked to another account | So that officers can help you | 30 days, or until you leave the server |
+| A notice about that to the officers, if it cannot be sent at once: your Discord ID, and that of the other account | So that officers still get it | Until it is sent, for 30 days at most, or until you leave the server |
 | Each time you @mention the bot in a channel where officers turned on its answers: your Discord ID, the ID of your message, the time, and whether the bot said that you ask too often. Not what you asked | To limit how often the bot answers | About a day. If officers turn the answers off before that, until they turn them on again or delete it |
 | Each time you press a button under such an answer: your Discord ID, the ID of the press, the time, and whether the bot said that you press too often. Not which button | To limit how often the bot answers | The same |
 

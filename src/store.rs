@@ -583,6 +583,27 @@ mod tests {
         }
     }
 
+    /// Every version of the database that a bot may have written becomes the same as a new one.
+    #[test]
+    fn older_databases_are_brought_up_to_date() {
+        let schema = |db: &Connection| -> Vec<Option<String>> {
+            let sql = "SELECT sql FROM sqlite_schema ORDER BY name";
+            let mut rows = db.prepare(sql).unwrap();
+            let rows = rows.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let new = schema(&prepare(memory(), BASE, features::MIGRATIONS).unwrap());
+        for (at, (name, migrations)) in features::MIGRATIONS.iter().enumerate() {
+            for count in 0..migrations.len() {
+                let mut older = features::MIGRATIONS.to_vec();
+                older[at].1 = &migrations[..count];
+                let older = prepare(memory(), BASE, &older).unwrap();
+                let updated = prepare(older, BASE, features::MIGRATIONS).unwrap();
+                assert_eq!(schema(&updated), new, "{name} after {count}");
+            }
+        }
+    }
+
     #[test]
     fn a_failed_update_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();

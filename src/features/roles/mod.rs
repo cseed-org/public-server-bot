@@ -14,11 +14,12 @@ use crate::{
     Boxed,
     config::Reader,
     error::{Failure, SendError},
-    outbound::Sent,
+    officer_channel::{Audience, HELD_BACK},
+    outbound::{NonceFor, Sent, nonce},
 };
 use alerts::{Alerts, Service, Signals, Watched};
 use dashboard::Dashboard;
-use state::{List, Posted, Request};
+use state::{List, Posted};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -28,16 +29,13 @@ use twilight_model::{
     application::command::{Command, CommandOption, CommandOptionType},
     id::{
         Id,
-        marker::{ChannelMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GenericMarker, RoleMarker, UserMarker},
     },
 };
 
 pub const NAME: &str = "roles";
 
 pub const MIGRATIONS: &[&str] = &[include_str!("0001_requests.sql")];
-
-/// How far `role_log` was shown to officers.
-const ROLE_LOG_SHOWN: &str = "role-log-shown";
 
 const TICK: Duration = Duration::from_secs(60);
 const LAUNCHPAD_EVERY: i64 = 10 * 60;
@@ -49,24 +47,25 @@ const REVIEW_RETRY: i64 = 60 * 60;
 const CONFIRMED_RETRY: i64 = 10 * 60;
 /// Questions to officers sent in one tick, so that a long list does not flood the channel.
 const POSTS: i64 = 5;
-/// Role changes in one message, which can hold 2000 characters.
-const LOG_LINES: i64 = 12;
-/// A role change that is still not finished after this long never will be.
-const CHANGE_SECONDS: i64 = 3 * 60;
 
-const SETTINGS: [&str; 9] = [
+const SETTINGS: [&str; 10] = [
     "ROLES_MEMBER_ID",
     "ROLES_BUILDER_ID",
     "ROLES_MENTOR_ID",
     "ROLES_OFFICER_ID",
     "ROLES_OFFICER_CHANNEL_ID",
+    VIEWERS,
     "ROLES_DASHBOARD_URL",
     "ROLES_DASHBOARD_TOKEN_FILE",
     "ROLES_ACCESS_ID_FILE",
     "ROLES_ACCESS_SECRET_FILE",
 ];
 
-/// The feature is off while none of its settings is there, and needs all of them otherwise.
+/// The only optional one: roles and people besides officers who may see the officer channel.
+const VIEWERS: &str = "ROLES_OFFICER_CHANNEL_VIEWERS";
+
+/// The feature is off while none of its settings is there, and needs all of them otherwise, except
+/// for [`VIEWERS`].
 pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     if SETTINGS.iter().all(|name| reader.text(name).is_none()) {
         return;
@@ -76,6 +75,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     let mentor = reader.id("ROLES_MENTOR_ID");
     let officer = reader.id("ROLES_OFFICER_ID");
     let channel = reader.id("ROLES_OFFICER_CHANNEL_ID");
+    let mut allowed = viewers(reader);
     let url = reader.text("ROLES_DASHBOARD_URL");
     if !url.as_ref().is_some_and(|url| is_origin(url)) {
         let problem = "must be the dashboard's address, such as https://dashboard.example.com";
@@ -93,6 +93,17 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     if BTreeSet::from([member, builder, mentor, officer]).len() < 4 {
         reader.problem("ROLES_OFFICER_ID", "and the other roles must all differ");
     }
+    let everyone = reader.text("DISCORD_GUILD_ID");
+    let is_everyone = |id: &Id<GenericMarker>| everyone.as_ref() == Some(&id.to_string());
+    let never = vec![member, builder, mentor];
+    if allowed
+        .iter()
+        .any(|id| never.contains(&id.cast()) || is_everyone(id))
+    {
+        let problem = "must not name everyone or the Member, Builder or Mentor role";
+        reader.problem(VIEWERS, problem);
+    }
+    allowed.push(officer.cast());
     let (Some(url), Some(token), Some(access_id), Some(access_secret)) =
         (url, token, access_id, access_secret)
     else {
@@ -103,6 +114,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         return;
     };
     registry.officer_channel = Some(channel);
+    registry.officer_audience = Audience { allowed, never };
     let settings = Settings {
         member,
         builder,
@@ -131,6 +143,21 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     registry
         .features
         .push(Arc::new(RolesFeature(Arc::new(roles))));
+}
+
+/// IDs with commas between them, or none.
+fn viewers(reader: &mut Reader<'_>) -> Vec<Id<GenericMarker>> {
+    let Some(list) = reader.text(VIEWERS) else {
+        return vec![];
+    };
+    let ids = list.split(',').map(|id| id.trim().parse().ok());
+    ids.collect::<Option<_>>().unwrap_or_else(|| {
+        reader.problem(
+            VIEWERS,
+            "must be Discord IDs, digits only, with commas between them",
+        );
+        vec![]
+    })
 }
 
 fn thread_alert(signals: Arc<Signals>) -> ThreadAlert {
@@ -170,6 +197,9 @@ struct Roles {
     alerts: tokio::sync::Mutex<Alerts>,
     last_runs: Mutex<LastRuns>,
     waiting: Mutex<Waiting>,
+    /// Held while deleted people are taken out of messages, so that officers hear only once about
+    /// what they have to delete by hand.
+    deletions: tokio::sync::Mutex<()>,
 }
 
 /// Launchpad roles that the bot does not try to give again before this time: Discord refused, or
@@ -233,7 +263,10 @@ impl Feature for RolesFeature {
         vec![Box::pin(async move {
             loop {
                 roles.tick(&context).await;
-                tokio::time::sleep(TICK).await;
+                tokio::select! {
+                    () = tokio::time::sleep(TICK) => {}
+                    () = context.outbound.officer_channel_opened() => {}
+                }
             }
         })]
     }
@@ -248,6 +281,7 @@ impl Roles {
             alerts: tokio::sync::Mutex::default(),
             last_runs: Mutex::default(),
             waiting: Mutex::default(),
+            deletions: tokio::sync::Mutex::default(),
         }
     }
 
@@ -336,13 +370,17 @@ impl Roles {
         let store = &context.store;
         for _ in 0..POSTS {
             let now = context.clock.now();
-            let Some(request) = state::next_unposted(store, now).await? else {
+            let Some(next) = state::next_unposted(store, now).await? else {
                 break;
             };
-            let message = messages::request(&request);
+            let request = &next.request;
+            let message = messages::request(request);
             let sent = context
                 .outbound
-                .officer_question(&message, nonce(&request))
+                .officer_question(
+                    &message,
+                    nonce(NonceFor::Request, request.created_at, request.id),
+                )
                 .await;
             self.signals.note(Service::Discord, &sent);
             match sent {
@@ -354,8 +392,9 @@ impl Roles {
                     };
                     state::mark_posted(store, posted, now).await?;
                 }
-                Ok(None) => {
-                    state::not_tried(store, request.id).await?;
+                // It was not even tried, so the next try need not wait.
+                Ok(None) | Err(HELD_BACK) => {
+                    state::not_tried(store, &next).await?;
                     break;
                 }
                 Err(_) => break,
@@ -397,6 +436,7 @@ impl Roles {
 
     /// Does what an earlier deletion could not finish.
     async fn finish_deletions(&self, context: &Context) -> Result<(), Failure> {
+        let _turn = self.deletions.lock().await;
         let by_hand = self.redact(context).await?;
         if by_hand.is_empty() {
             return Ok(());
@@ -413,29 +453,16 @@ impl Roles {
     /// Shows new role changes, those of other features included, to officers.
     async fn post_role_log(&self, context: &Context) -> Result<(), Failure> {
         let store = &context.store;
-        let shown = state::number(store, ROLE_LOG_SHOWN).await?.unwrap_or(0);
-        let now = context.clock.now();
-        let mut entries = state::new_role_changes(store, shown, LOG_LINES).await?;
-        // Wait for one that is still being made, so that its result can be shown.
-        let running = entries
-            .iter()
-            .position(|entry| entry.status == "started" && now - entry.at < CHANGE_SECONDS);
-        entries.truncate(running.unwrap_or(entries.len()));
-        let Some(last) = entries.last() else {
+        let Some(next) = state::next_role_log(store, context.clock.now()).await? else {
             return Ok(());
         };
-        let message = messages::role_changes(&entries);
-        let sent = context.outbound.officer_notice(&message).await;
+        let message = messages::role_changes(&next.entries);
+        let marker = nonce(NonceFor::RoleLog, next.first_try, 0);
+        let sent = context.outbound.officer_question(&message, marker).await;
         self.signals.note(Service::Discord, &sent);
         if sent.is_ok() {
-            state::set_numbers(store, vec![(ROLE_LOG_SHOWN, last.id)]).await?;
+            state::role_log_shown(store).await?;
         }
         Ok(())
     }
-}
-
-/// The same for every try at showing this request, and different for a request that gets the same
-/// number after the database was replaced.
-fn nonce(request: &Request) -> u64 {
-    (request.created_at.cast_unsigned() << 20) | (request.id.cast_unsigned() & 0xf_ffff)
 }

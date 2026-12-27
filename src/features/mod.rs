@@ -9,6 +9,7 @@ use crate::{
     clock::Clock,
     config::Reader,
     error::{Failure, SendError},
+    officer_channel::Audience,
     outbound::{
         ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
     },
@@ -64,6 +65,8 @@ pub struct Registry {
     pub thread_alert: Option<ThreadAlert>,
     /// Where officer notices go. Without one, a notice fails with a clear error.
     pub officer_channel: Option<Id<ChannelMarker>>,
+    /// Who may see that channel. Notices are held back while anyone else can.
+    pub officer_audience: Audience,
 }
 
 impl fmt::Debug for Registry {

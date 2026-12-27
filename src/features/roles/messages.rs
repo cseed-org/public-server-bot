@@ -84,7 +84,8 @@ fn question(request: &Request) -> String {
                 .find(|(code, _)| *code == request.reason);
             let reason = known.unwrap_or(&HELP_REASONS[0]).1;
             let membership = if request.linked {
-                "This account is linked to a membership."
+                "This account was linked to a membership earlier. The bot has not checked whether \
+                 it is still valid."
             } else {
                 "This request does not prove a membership."
             };
@@ -132,6 +133,28 @@ pub fn try_again(request: &Request, problem: &str) -> Outgoing {
     let mut message = self::request(request);
     let _ = write!(message.text, "\n\n{problem}");
     message
+}
+
+/// The question again, because the decision could not be saved. `problem` is what stopped it before
+/// that, and `touched` says whether the role may have changed.
+pub fn not_saved(
+    request: &Request,
+    officer: Id<UserMarker>,
+    problem: Option<&str>,
+    touched: bool,
+) -> Outgoing {
+    let role = if touched {
+        "The role may already have changed, so check it in Discord."
+    } else {
+        "This press changed no role."
+    };
+    let mut message = problem.map_or_else(String::new, |problem| format!("{problem}\n"));
+    let _ = write!(
+        message,
+        "**Not saved.** The bot could not record the decision by <@{officer}>. {role} Press the \
+         same button again in 5 minutes."
+    );
+    try_again(request, &message)
 }
 
 pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {
