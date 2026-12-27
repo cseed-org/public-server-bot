@@ -41,10 +41,20 @@ impl Unsaved {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set(&self, reason: Option<&'static str>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = reason;
+    /// Damage stays noted whatever fails after it, because only it calls for a full check.
+    fn note(&self, reason: &'static str) {
+        let mut noted = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *noted != Some(DAMAGED) {
+            *noted = Some(reason);
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
+
+const DAMAGED: &str = "its file is damaged";
 
 /// Why this error means that nothing can be saved, unlike a mistake in one query.
 fn cannot_save(error: &rusqlite::Error) -> Option<&'static str> {
@@ -54,15 +64,23 @@ fn cannot_save(error: &rusqlite::Error) -> Option<&'static str> {
         ErrorCode::SystemIoFailure | ErrorCode::CannotOpen => {
             Some("the disk could not be read or written")
         }
-        ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => Some("its file is damaged"),
+        ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => Some(DAMAGED),
+        // A short lock is normal. `problem` tries again itself, and so reports only a longer one.
+        ErrorCode::DatabaseBusy => Some("another program keeps it locked"),
         _ => None,
     }
 }
 
 /// Fails unless the database is intact and has room. It writes several pages, because a full disk
 /// can still take a single one, and leaves nothing behind.
-fn try_to_save(db: &mut Connection) -> rusqlite::Result<()> {
-    let state: String = db.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+fn try_to_save(db: &mut Connection, damaged: bool) -> rusqlite::Result<()> {
+    // Only the slower check finds every row that an index lacks.
+    let check = if damaged {
+        "integrity_check"
+    } else {
+        "quick_check"
+    };
+    let state: String = db.pragma_query_value(None, check, |row| row.get(0))?;
     if state != "ok" {
         let damaged = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
         return Err(rusqlite::Error::SqliteFailure(damaged, None));
@@ -147,18 +165,17 @@ impl Store {
     /// It only reads, to spare the SD card. But once saving has failed, it tries a small write
     /// each time until one works, so that the bot also recovers when nothing else writes.
     pub async fn problem(&self) -> Option<&'static str> {
-        let checked = if self.unsaved.get().is_some() {
-            let unsaved = self.unsaved.clone();
-            self.call(move |db| {
-                try_to_save(db)?;
-                unsaved.set(None);
-                Ok(())
-            })
-            .await
-        } else {
-            self.call(|db| db.query_row("SELECT max(at) FROM identifies", [], |_| Ok(())))
-                .await
-        };
+        let noted = self.unsaved.clone();
+        let check = self.call(move |db| {
+            // Read here and not before: a job that ran while this one waited may have found damage.
+            if let Some(reason) = noted.get() {
+                try_to_save(db, reason == DAMAGED)?;
+                noted.clear();
+                return Ok(());
+            }
+            db.query_row("SELECT max(at) FROM identifies", [], |_| Ok(()))
+        });
+        let checked = check.await;
         let unsaved = self.unsaved.get();
         unsaved.or_else(|| checked.err().map(|_| "it could not be read"))
     }
@@ -176,7 +193,7 @@ impl Store {
             if let Err(error) = &result
                 && let Some(reason) = cannot_save(error)
             {
-                unsaved.set(Some(reason));
+                unsaved.note(reason);
             }
             let _ = reply.send(result);
         });
@@ -412,6 +429,103 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(store.problem().await, Some("its file is damaged"));
         }
+    }
+
+    /// A database with a damaged index, which only a `delete_row` notices.
+    fn with_damaged_index(dir: &Path) -> Store {
+        let path = dir.join("bot.sqlite3");
+        drop(Store::open(&path).unwrap());
+        // The index leaves out the row, and then claims to hold it. The quick check misses this in
+        // an index that holds only some rows.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE things (x);
+             CREATE INDEX things_x ON things (x) WHERE x <> 1;
+             INSERT INTO things VALUES (1);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX things_x ON things (x) WHERE x > 0'
+             WHERE name = 'things_x';",
+        )
+        .unwrap();
+        drop(db);
+
+        Store::open(&path).unwrap()
+    }
+
+    async fn delete_row(store: &Store) -> Result<usize, StoreError> {
+        // By its number: clearing the whole table would not look at the index.
+        let delete = "DELETE FROM things WHERE rowid = 1";
+        store.call(move |db| db.execute(delete, [])).await
+    }
+
+    #[tokio::test]
+    async fn a_damaged_index_stays_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_damaged_index(dir.path());
+        let error = delete_row(&store).await.unwrap_err().to_string();
+        assert!(error.contains("DatabaseCorrupt"), "{error}");
+        for _ in 0..2 {
+            assert_eq!(store.problem().await, Some(DAMAGED));
+        }
+        // Another kind of failure does not hide the damage.
+        set(&store, "PRAGMA query_only = 1").await;
+        save(&store).await.unwrap_err();
+        set(&store, "PRAGMA query_only = 0").await;
+        assert_eq!(store.problem().await, Some(DAMAGED));
+
+        set(&store, "REINDEX things_x").await;
+        assert_eq!(store.problem().await, None);
+    }
+
+    #[tokio::test]
+    async fn damage_found_while_the_check_waits_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_damaged_index(dir.path());
+        // Another failure was noted first, and is over.
+        set(&store, "PRAGMA query_only = 1").await;
+        save(&store).await.unwrap_err();
+        set(&store, "PRAGMA query_only = 0").await;
+
+        // `join` starts these in order, so the check is asked for before the damage is found.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = store.call(move |_| {
+            let _ = released.recv();
+            Ok(())
+        });
+        let (_, deleted, problem, ()) =
+            tokio::join!(busy, delete_row(&store), store.problem(), async {
+                release.send(()).unwrap();
+            });
+        deleted.unwrap_err();
+        assert_eq!(problem, Some(DAMAGED));
+        assert_eq!(store.problem().await, Some(DAMAGED));
+    }
+
+    #[tokio::test]
+    async fn only_a_lock_that_lasts_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot.sqlite3");
+        let store = Store::open(&path).unwrap();
+        // Fail at once instead of after 5 seconds.
+        set(&store, "PRAGMA busy_timeout = 0").await;
+        let other = Connection::open(&path).unwrap();
+        for _ in 0..2 {
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let error = save(&store).await.unwrap_err().to_string();
+            assert!(error.contains("DatabaseBusy"), "{error}");
+            other.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(store.problem().await, None, "it was short");
+        }
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(store.problem().await, None, "nothing had to be saved yet");
+        save(&store).await.unwrap_err();
+        for _ in 0..2 {
+            let problem = store.problem().await;
+            assert_eq!(problem, Some("another program keeps it locked"));
+        }
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(store.problem().await, None);
     }
 
     #[tokio::test]
