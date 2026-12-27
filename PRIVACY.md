@@ -51,7 +51,7 @@ The bot answers only in channels where officers turned this on, and in their thr
 
 ## What others in the server can see
 
-Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers see requests for help, role changes and notices about a second account in their channel.
+Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers see requests for help, role changes and notices about a second account in their channel. The server's owner, its administrators, and anyone whom officers allow with a setting can see that channel too.
 
 ## How to have your data deleted
 

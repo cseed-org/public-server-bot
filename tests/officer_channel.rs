@@ -228,7 +228,7 @@ fn all_roles(changed: &[(u64, u64)]) -> Value {
 
 #[tokio::test]
 async fn only_officers_the_bot_and_who_the_setting_names_may_see_it() {
-    let others = "role 806, person 401 can see the officer channel";
+    let others = "role 806, a person can see the officer channel";
     let let_in = |id| overwrite(id, VIEW, 0);
     let let_person_in = |id| person_overwrite(id, VIEW, 0);
     for (what, overwrites, expected) in [
@@ -257,7 +257,12 @@ async fn only_officers_the_bot_and_who_the_setting_names_may_see_it() {
         (
             "another person",
             vec![let_person_in(401)],
-            "person 401 can see the officer channel",
+            "a person can see the officer channel",
+        ),
+        (
+            "other people",
+            vec![let_person_in(401), let_person_in(402)],
+            "2 people can see the officer channel",
         ),
         (
             "both, among others",

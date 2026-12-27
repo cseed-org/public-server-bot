@@ -779,7 +779,7 @@ async fn a_notice_fits_into_one_message() {
     let text = notice(*revision, refusal).text;
     assert!(text.chars().count() < 1000, "{text}");
     assert!(text.contains("role 20000000000000000,"), "{text}");
-    assert!(text.contains("and 70 others can see"), "{text}");
+    assert!(text.contains("70 other roles can see"), "{text}");
 }
 
 fn officer_notices(fakes: &Fakes) -> usize {
@@ -931,4 +931,25 @@ async fn the_roles_that_the_bot_ran_with_are_remembered() {
     assert_eq!(refused_field(&follower), "memberRoleId");
     rig.save(3, json!({"memberRoleId": two}));
     assert!(follower.check().await);
+}
+
+#[test]
+fn a_refusal_does_not_say_which_people_see_the_channel() {
+    let person = Viewer::Person(Id::new(SPARE[0]));
+    let role = Viewer::Role(Id::new(SPARE[1]));
+    for (viewers, expected) in [
+        (
+            vec![person],
+            "a person can see the officer channel".to_owned(),
+        ),
+        (
+            vec![Viewer::Everyone, person, role, person],
+            format!(
+                "everyone, role {}, 2 people can see the officer channel",
+                SPARE[1]
+            ),
+        ),
+    ] {
+        assert_eq!(can_see(&viewers), expected);
+    }
 }

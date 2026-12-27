@@ -69,7 +69,8 @@ const ANSWER_MAX: usize = 64 * 1024;
 /// after too many requests, and turning practice mode on must not wait with it.
 const CHECK_LIMIT: Duration = Duration::from_secs(120);
 
-/// How many of those who can see the officer channel a refusal names. Discord takes 2000 characters.
+/// How many of the roles that can see the officer channel a refusal names. Discord takes 2000
+/// characters.
 const NAMED: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
@@ -730,14 +731,30 @@ async fn check_discord(get: &Files, config: &Config, registry: &Registry) -> Res
     Ok(())
 }
 
+/// This is logged too, so it counts people and does not say who they are.
 fn can_see(viewers: &[Viewer]) -> String {
-    let named: Vec<_> = viewers.iter().take(NAMED).map(Viewer::to_string).collect();
-    let others = match viewers.len() - named.len() {
-        0 => String::new(),
-        1 => " and 1 other".to_owned(),
-        others => format!(" and {others} others"),
-    };
-    format!("{}{others} can see the officer channel", named.join(", "))
+    let mut people = 0;
+    let mut roles = Vec::new();
+    for viewer in viewers {
+        match viewer {
+            Viewer::Everyone => roles.push("everyone".to_owned()),
+            Viewer::Role(id) => roles.push(format!("role {id}")),
+            Viewer::Person(_) => people += 1,
+        }
+    }
+    let others = roles.len().saturating_sub(NAMED);
+    roles.truncate(NAMED);
+    match others {
+        0 => {}
+        1 => roles.push("1 other role".to_owned()),
+        _ => roles.push(format!("{others} other roles")),
+    }
+    match people {
+        0 => {}
+        1 => roles.push("a person".to_owned()),
+        _ => roles.push(format!("{people} people")),
+    }
+    format!("{} can see the officer channel", roles.join(", "))
 }
 
 fn parse<T>(id: Option<String>) -> Result<Id<T>, Answer> {
