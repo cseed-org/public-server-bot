@@ -734,7 +734,7 @@ Note: Keep these wordings narrow, and the answer calm and plain. Each quarter, c
 - someone [is in danger | hurt me | is hurting me | hit me | attacked me | assaulted me | threatened me | is threatening me | is stalking me | harassed me | is harassing me | keeps harassing me | harassed me at cseed | harassed me at saturdays | harassed me at buildspace | made me uncomfortable | made me feel uncomfortable | made me feel unsafe]
 - my friend [is in danger | is suicidal | wants to kill themselves | is thinking about suicide]
 - I want to end my life
-- I don't want to [live anymore | be alive | be alive anymore | be here anymore]
+- I don't want to [live anymore | be alive | be alive anymore]
 - I'm depressed and want to give up
 - I'm feeling depressed and want to give up
 - I'm depressed and want to die
