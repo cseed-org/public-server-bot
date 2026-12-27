@@ -520,9 +520,12 @@ async fn both_features_finish_when_the_bot_stops() {
     app.event("INTERACTION_CREATE", ask).await;
     // This fails after 20 seconds. Docker waits 30.
     app.stop().await;
-    assert_eq!(services.resend.matching("POST /emails").len(), 1);
-    told(&app, "Officers have your request").await;
-    assert_eq!(notices(&app, &["**Help request 1**", "<@401>"]), 1);
     let logs = app.logs();
+    assert_eq!(services.resend.matching("POST /emails").len(), 1, "{logs}");
+    told(&app, "Officers have your request").await;
     assert!(!logs.contains("stopping before"), "{logs}");
+    // If the background job had just taken the request, officers see it after the next start.
+    app.restart_stopped().await;
+    notice(&app, &["**Help request 1**", "<@401>"]).await;
+    app.stop().await;
 }

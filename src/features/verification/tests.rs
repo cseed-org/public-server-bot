@@ -494,7 +494,7 @@ async fn known_and_unknown_addresses_get_the_same_replies() {
     }
 }
 
-/// Several people ask for one address until it is refused, on one day and later in the month.
+/// Several people ask for one address until it is used up, on one day and later in the month.
 /// Returns everything they see.
 async fn asked_by_many(address: &str, bot: &Bot) -> Vec<Effect> {
     let mut seen = Vec::new();
@@ -513,20 +513,23 @@ async fn asked_by_many(address: &str, bot: &Bot) -> Vec<Effect> {
 }
 
 #[tokio::test]
-async fn an_address_is_refused_under_the_same_conditions_whether_known_or_not() {
+async fn an_address_gets_four_emails_a_day_and_six_a_month() {
     let is_answer = |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
     let mut all = Vec::new();
     for address in [EMAIL, UNKNOWN] {
         let bot = Bot::new();
         let mut seen = asked_by_many(address, &bot).await;
-        assert_eq!(mailed(&seen).is_some(), address == EMAIL);
+        let emails = seen.iter().filter(|e| matches!(e, Effect::Mail { .. }));
+        // Four on the first day, one on the second, none on the third, and one a month later. The
+        // fifth request of the first day counts too.
+        let expected = if address == EMAIL { 6 } else { 0 };
+        assert_eq!(emails.count(), expected);
         seen.retain(is_answer);
-        let refused = edits(&seen)
+        let accepted = edits(&seen)
             .iter()
-            .filter(|edit| edit.text == bot.feature.0.texts.address_limit)
+            .filter(|edit| edit.text == bot.feature.0.texts.code_sent)
             .count();
-        // Four a day and six a month leave one refusal, three more, and then all five.
-        assert_eq!(refused, 9, "{address}");
+        assert_eq!(accepted, 16, "{address}");
         all.push(seen);
     }
     assert_eq!(all[0], all[1]);
@@ -731,20 +734,25 @@ async fn people_and_addresses_have_daily_and_monthly_limits() {
     for who in [501, 502, 503, 504] {
         assert_eq!(ask(who, EMAIL).await, texts.code_sent);
     }
+    let emails = || {
+        let effects = bot.fakes.world.effects();
+        let mails = effects.iter().filter(|e| matches!(e, Effect::Mail { .. }));
+        mails.count()
+    };
+    assert_eq!(emails(), 4);
     // Written differently, it is still the same mailbox.
-    assert_eq!(
-        ask(505, "ADA.SYNTHETIC+x@uw.edu").await,
-        texts.address_limit
-    );
+    assert_eq!(ask(505, "ADA.SYNTHETIC+x@uw.edu").await, texts.code_sent);
+    assert_eq!(emails(), 4);
     bot.fakes.clock.advance(DAY);
     assert_eq!(ask(PERSON, "d@uw.edu").await, texts.code_sent);
-    for who in [505, 506] {
+    // The one that got no email counts too, so only one is left.
+    for who in [506, 507] {
         assert_eq!(ask(who, EMAIL).await, texts.code_sent);
+        assert_eq!(emails(), 5);
     }
-    bot.fakes.clock.advance(2 * DAY);
-    assert_eq!(ask(507, EMAIL).await, texts.address_limit);
     bot.fakes.clock.advance(30 * DAY);
-    assert_eq!(ask(507, EMAIL).await, texts.code_sent);
+    assert_eq!(ask(508, EMAIL).await, texts.code_sent);
+    assert_eq!(emails(), 6);
 }
 
 #[tokio::test]
@@ -804,13 +812,23 @@ async fn an_address_locks_after_wrong_codes_from_several_people() {
         store.call(move |db| add(db, 504, 2)).await.unwrap();
         let code = mailed(&asked).map_or_else(|| "111111".to_owned(), |(_, code)| code);
         let locked = bot.code(PERSON, &code).await;
-        assert_eq!(answer(&locked).text, bot.feature.0.texts.locked);
+        let texts = &bot.feature.0.texts;
+        assert_eq!(
+            answer(&locked).text,
+            texts.wrong_code.replace("{left}", "4")
+        );
+        assert_eq!(roles_given(&locked), 0);
         assert!(notices(&locked)[0].starts_with("Several Discord accounts"));
+        assert!(
+            matches!(locked.last(), Some(Effect::OfficerNotice(_))),
+            "{locked:?}"
+        );
         assert!(!notices(&locked)[0].contains('@'), "{locked:?}");
         bot.fakes.clock.advance(61);
-        let refused = bot.email(PERSON, address).await;
-        assert_eq!(answer(&refused).text, bot.feature.0.texts.address_limit);
-        assert_eq!(notices(&refused), [""; 0], "told a moment ago");
+        let next = bot.email(PERSON, address).await;
+        assert_eq!(answer(&next).text, texts.code_sent);
+        assert!(mailed(&next).is_none());
+        assert_eq!(notices(&next), [""; 0], "told a moment ago");
     }
 }
 
@@ -857,7 +875,7 @@ async fn verifying_changes_no_answer_to_others() {
                 seen.push(answer(&bot.code(who, "not it").await).text.clone());
             }
         }
-        assert!(seen.contains(&texts.address_limit));
+        assert!(seen.contains(&texts.out_of_tries));
         all.push(seen);
     }
     assert_eq!(all[0], all[1]);
@@ -894,7 +912,8 @@ async fn the_owners_own_wrong_code_still_counts_for_the_address() {
             texts.wrong_code.replace("{left}", "4")
         );
         let next = bot.code(401, "not it").await;
-        assert_eq!(answer(&next).text, texts.locked, "{address}");
+        assert_eq!(answer(&next).text, texts.wrong_code.replace("{left}", "3"));
+        assert!(notices(&next)[0].starts_with("Several"), "{address}");
     }
 }
 
@@ -924,7 +943,8 @@ async fn officers_hear_when_several_accounts_use_up_an_address() {
                 assert_eq!(told, [""; 0]);
                 continue;
             }
-            assert_eq!(answer(&seen).text, bot.feature.0.texts.address_limit);
+            assert_eq!(answer(&seen).text, bot.feature.0.texts.code_sent);
+            assert!(mailed(&seen).is_none());
             assert_eq!(told.len(), 1);
             assert!(told[0].starts_with("Several Discord accounts"), "{told:?}");
         }
@@ -2058,9 +2078,8 @@ async fn many_accounts_get_at_most_thirty_guesses_a_month() {
             while let Some((_, code)) = mailed(&bot.email(who, EMAIL).await) {
                 for _ in 0..5 {
                     let seen = bot.code(who, wrong(&code)).await;
-                    if answer(&seen).text != bot.feature.0.texts.locked {
-                        guesses += 1;
-                    }
+                    assert_eq!(roles_given(&seen), 0);
+                    guesses += 1;
                 }
                 bot.fakes.clock.advance(61);
             }
@@ -2263,11 +2282,158 @@ async fn swapping_a_members_address_for_an_unknown_one_changes_no_answer() {
         texts.code_sent,
         texts.cooldown,
         texts.capacity,
-        texts.address_limit,
         texts.trouble,
         texts.no_code,
     ] {
         assert!(met.contains(&text), "never seen: {text}");
+    }
+}
+
+/// What one person sees in random days with this address, while others ask for codes, type wrong
+/// ones and verify with `others_use`. Also returns how often officers heard of a used-up address.
+async fn days_with_others(seed: u64, address: &str, others_use: &str) -> (Vec<Effect>, usize) {
+    let mut alerts = 0;
+    let mut state = seed;
+    let mut next = |limit: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).unwrap() % limit
+    };
+    let mut bot = Bot::new();
+    bot.round().await;
+    let owner = 900;
+    bot.fakes.world.join(member(owner, &[]));
+    let mut others = 1000_u64;
+    let mut seen = Vec::new();
+    for step in 0..40 {
+        let wait = [1, 61, 61, 300, 3600, DAY / 3][next(6)];
+        bot.fakes.clock.advance(wait);
+        let trouble = [
+            Trouble::None,
+            Trouble::None,
+            Trouble::None,
+            Trouble::MailRefused,
+            Trouble::LookupFails,
+            Trouble::Restart,
+        ][next(6)];
+        let act = next(10);
+        match act {
+            0..3 => {
+                others += 1;
+                bot.fakes.world.join(member(others, &[]));
+                let effects = bot.email(others, others_use).await;
+                let several = |text: &&str| text.starts_with("Several");
+                alerts += notices(&effects).into_iter().filter(several).count();
+                for _ in 0..next(6) {
+                    bot.code(others, "not it").await;
+                }
+            }
+            3..6 => {
+                let typed = if act == 3 { "mine@uw.edu" } else { address };
+                seen.extend(ask_during(&mut bot, PERSON, typed, trouble).await);
+            }
+            6..9 => {
+                for _ in 0..=next(5) {
+                    let effects = bot.code(PERSON, "not it").await;
+                    seen.extend(edits(&effects).into_iter().cloned().map(Effect::Edit));
+                }
+            }
+            // An officer deletes what the bot stores about one of the others.
+            _ if step % 2 == 0 => {
+                let gone = others.cast_signed();
+                let delete = move |db: &mut rusqlite::Connection| {
+                    for table in ["requests", "failures", "codes"] {
+                        let table = format!("verification_{table}");
+                        let sql = format!("DELETE FROM {table} WHERE discord_id = ?1");
+                        db.execute(&sql, [gone])?;
+                    }
+                    Ok(())
+                };
+                bot.fakes.context.store.call(delete).await.unwrap();
+            }
+            _ => {
+                let asked = bot.email(owner, others_use).await;
+                if let Some((_, code)) = mailed(&asked) {
+                    bot.code(owner, &code).await;
+                }
+            }
+        }
+    }
+    (seen, alerts)
+}
+
+/// It is the same whether the others use the address that this person uses or another one, and
+/// whether that address belongs to a member or not.
+#[tokio::test]
+async fn what_others_do_changes_no_answer() {
+    let mut met = std::collections::BTreeSet::new();
+    let mut alerts = 0;
+    for seed in 1..=6 {
+        // At the same time, because each has its own database.
+        let all = tokio::join!(
+            days_with_others(seed, EMAIL, EMAIL),
+            days_with_others(seed, EMAIL, "elsewhere@uw.edu"),
+            days_with_others(seed, UNKNOWN, UNKNOWN),
+            days_with_others(seed, UNKNOWN, "elsewhere@uw.edu"),
+        );
+        assert_eq!(all.0.0, all.1.0, "seed {seed}");
+        assert_eq!(all.0.0, all.2.0, "seed {seed}");
+        assert_eq!(all.0.0, all.3.0, "seed {seed}");
+        met.extend(edits(&all.0.0).iter().map(|edit| edit.text.clone()));
+        alerts += all.0.1;
+    }
+    let texts = feature().0.texts.clone();
+    assert!(alerts > 0, "no address was ever used up");
+    for text in [
+        texts.code_sent,
+        texts.cooldown,
+        texts.no_code,
+        texts.trouble,
+        texts.out_of_tries,
+        texts.wrong_code.replace("{left}", "4"),
+    ] {
+        assert!(met.contains(&text), "never seen: {text}");
+    }
+}
+
+/// Others used up an address, with requests or with wrong codes. The next person gets the usual
+/// answers, no email, and no role. Only officers hear of it, after the answer.
+#[tokio::test]
+async fn an_address_that_others_used_up_gets_the_usual_answers() {
+    for address in [EMAIL, UNKNOWN] {
+        let mut all = Vec::new();
+        for (people, codes) in [(0, 0), (4, 0), (4, 5)] {
+            let bot = Bot::new();
+            for who in 501..501 + people {
+                bot.fakes.world.join(member(who, &[]));
+                bot.email(who, address).await;
+                for _ in 0..codes {
+                    bot.code(who, "not it").await;
+                }
+            }
+            // The day's limit is over, so only wrong codes can still count.
+            if codes > 0 {
+                bot.fakes.clock.advance(DAY);
+            }
+            let used_up = people > 0;
+            let mut seen = bot.email(PERSON, address).await;
+            assert_eq!(mailed(&seen).is_some(), address == EMAIL && !used_up);
+            assert_eq!(notices(&seen).len(), usize::from(used_up));
+            if used_up {
+                assert!(
+                    matches!(seen.last(), Some(Effect::OfficerNotice(_))),
+                    "{seen:?}"
+                );
+            }
+            for _ in 0..6 {
+                seen.extend(bot.code(PERSON, "not it").await);
+            }
+            seen.retain(|effect| matches!(effect, Effect::Response(_) | Effect::Edit(_)));
+            all.push(seen);
+        }
+        assert_eq!(all[0], all[1]);
+        assert_eq!(all[0], all[2]);
     }
 }
 
@@ -2623,7 +2789,7 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
             (db, membership)
         });
         let mut now = 1_800_000_000;
-        let mut asked: Vec<(i64, Person)> = Vec::new();
+        let mut asked: Vec<(i64, Person, bool)> = Vec::new();
         for step in 0..150 {
             now += [1, 30, 61, 300, 3600, DAY / 2][usize::try_from(next(6)).unwrap()];
             let person: Person = Id::new(PERSON + next(3));
@@ -2646,22 +2812,22 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
                     address_hash: address.clone(),
                 };
                 let begun = begin(db, &request, 40, now).unwrap();
-                if begun.is_ok() {
-                    let send = ready(db, &id, *membership, now).unwrap();
-                    assert_eq!(membership.is_some(), send);
+                if let Ok(begun) = &begun {
+                    let known = membership.filter(|_| !begun.used_up);
+                    assert_eq!(known.is_some(), ready(db, &id, known, now).unwrap());
                 }
                 format!("{begun:?}")
             });
             assert_eq!(results[0], results[1], "seed {seed}, step {step}");
             if asks && results[0].starts_with("Ok") {
-                asked.push((now, person));
+                asked.push((now, person, results[0].contains("used_up: false")));
             }
         }
-        for (index, (at, person)) in asked.iter().enumerate() {
+        for (index, (at, person, _)) in asked.iter().enumerate() {
             let earlier = &asked[..=index];
             let within = |period: i64| earlier.iter().filter(move |other| other.0 > at - period);
-            assert!(within(DAY).count() <= 4, "seed {seed}");
-            assert!(within(30 * DAY).count() <= 6, "seed {seed}");
+            let sent = |period: i64| within(period).filter(|other| other.2).count();
+            assert!(sent(DAY) <= 4 && sent(30 * DAY) <= 6, "seed {seed}");
             let own = within(30 * DAY).filter(|other| other.1 == *person);
             assert!(own.count() <= 3, "seed {seed}");
         }

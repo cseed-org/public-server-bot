@@ -292,10 +292,7 @@ impl Verification {
             (false, action::START) => self.open(from, context, ui::email_form()).await,
             (false, action::ENTER) => self.open(from, context, ui::code_form()).await,
             (true, action::EMAIL_FORM) => self.email_sent(from, who, context).await,
-            (true, action::CODE_FORM) => {
-                self.answer(from, context, self.code_sent(from, who, context))
-                    .await
-            }
+            (true, action::CODE_FORM) => self.code_sent(from, who, context).await,
             (false, action::REMIND) => self.answer(from, context, self.remind(who, context)).await,
             (false, action::DECLINE) => {
                 self.answer(from, context, self.decline(who, context)).await
