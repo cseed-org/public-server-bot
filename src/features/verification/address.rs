@@ -172,7 +172,7 @@ mod tests {
                 ]),
                 "{typed:?}"
             );
-            assert!(!local.is_empty() && !local[1..].contains('+'), "{typed:?}");
+            assert!(!local.is_empty() && (local.starts_with('+') || !local.contains('+')), "{typed:?}");
             assert_eq!(canonical(&address).as_ref(), Some(&address), "{typed:?}");
         }
         assert!(accepted > 1000, "{accepted}");

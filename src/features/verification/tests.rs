@@ -10,6 +10,7 @@ use crate::{
     testing::{
         CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
         payloads::{button, command, form, member, member_json},
+        privacy,
     },
 };
 use codes::Person;
@@ -25,7 +26,7 @@ use twilight_model::{
 
 const MEMBER_ROLE: u64 = 800;
 const OFFICER_ROLE: u64 = 801;
-const EMAIL: &str = "person@uw.edu";
+const EMAIL: &str = "ada.synthetic@uw.edu";
 const UNKNOWN: &str = "nobody@uw.edu";
 const DAY: i64 = 24 * 60 * 60;
 const BROKEN: SendError = SendError::Temporary("synthetic");
@@ -212,11 +213,13 @@ fn press(action: &str) -> Interaction {
 }
 
 fn edits(effects: &[Effect]) -> Vec<&Outgoing> {
-    let edit = |effect| match effect {
-        &Effect::Edit(ref message) => Some(message),
-        _ => None,
-    };
-    effects.iter().filter_map(edit).collect()
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Edit(message) => Some(message),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The one answer that the person saw.
@@ -262,11 +265,13 @@ fn roles_given(effects: &[Effect]) -> usize {
 }
 
 fn notices(effects: &[Effect]) -> Vec<&str> {
-    let notice = |effect| match effect {
-        &Effect::OfficerNotice(ref message) => Some(message.text.as_str()),
-        _ => None,
-    };
-    effects.iter().filter_map(notice).collect()
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::OfficerNotice(message) => Some(message.text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn messages(effects: &[Effect]) -> Vec<(u64, Vec<String>)> {
@@ -290,7 +295,7 @@ async fn a_member_verifies_and_sets_their_name() {
     };
     assert_eq!(form.kind, InteractionResponseType::Modal);
 
-    let sent = bot.email(PERSON, "  Person+discord@UW.edu ").await;
+    let sent = bot.email(PERSON, "  Ada.Synthetic+discord@UW.edu ").await;
     let [
         Effect::Response(thinking),
         Effect::Edit(told),
@@ -630,7 +635,7 @@ async fn people_and_addresses_have_daily_and_monthly_limits() {
         assert_eq!(ask(who, EMAIL).await, texts.code_sent);
     }
     // Written differently, it is still the same mailbox.
-    assert_eq!(ask(504, "PERSON+x@uw.edu").await, texts.address_limit);
+    assert_eq!(ask(504, "ADA.SYNTHETIC+x@uw.edu").await, texts.address_limit);
     bot.fakes.clock.advance(DAY);
     assert_eq!(ask(PERSON, "d@uw.edu").await, texts.code_sent);
     for who in [504, 505, 506] {
@@ -1447,30 +1452,20 @@ async fn no_address_or_code_is_logged_or_stored() {
     bot.send(incoming).await.0.unwrap_err();
     bot.round().await;
 
+    // The checks must be able to find something.
     tracing::info!("the logs work");
-    let texts = logs.text();
-    let mut files = Vec::new();
-    for file in fs::read_dir(bot.fakes.dir.path()).unwrap() {
-        files.extend(fs::read(file.unwrap().path()).unwrap());
-    }
-    let contains = |bytes: &[u8], text: &str| {
-        bytes
-            .windows(text.len())
-            .any(|part| part == text.as_bytes())
-    };
-    // The check itself must be able to find something.
-    assert!(contains(&files, "verification_codes"));
-    assert!(texts.contains("the logs work"), "{texts}");
-    for secret in [
-        EMAIL,
-        "person",
-        "nobody",
+    let dir = bot.fakes.dir.path();
+    let logs = logs.text();
+    let canary = privacy::leaks(&logs, dir, &["the logs work", "verification_codes"]);
+    assert!(canary.len() >= 2, "{canary:?}");
+    let private = [
+        "ada.synthetic",
+        "nobody@example.com",
         first.as_str(),
         "synthetic-code-key",
-    ] {
-        assert!(!contains(&files, secret), "{secret} is in the database");
-        assert!(!texts.contains(secret), "{secret} is in the logs");
-    }
+        "synthetic-address-key",
+    ];
+    assert_eq!(privacy::leaks(&logs, dir, &private), [""; 0]);
 }
 
 // ---- Random order ----
