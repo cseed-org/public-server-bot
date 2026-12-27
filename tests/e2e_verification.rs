@@ -147,8 +147,9 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     let mut app = TestApp::start(services.setup()).await;
     let commands = app.discord.wait_for("/guilds/200/commands", 1).await;
     assert!(commands.body.contains("verification-button"));
-    // The first round has to end first: it records who was here before the bot.
-    app.discord.wait_for("/members?", 1).await;
+    // The first round has to end first: it records who was here before the bot. It could also start
+    // to send the invitation, and the bot does not try again after a stop in the middle of that.
+    until(|| app.logs().contains("a round of verification has ended")).await;
 
     app.clock.advance(30);
     app.discord.answer((MEMBER_LINE, 200, member(30)));

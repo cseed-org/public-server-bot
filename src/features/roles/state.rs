@@ -656,15 +656,14 @@ pub async fn number(store: &Store, name: &'static str) -> Result<Option<i64>, Fa
     Ok(value)
 }
 
+const SET_NUMBER: &str = "INSERT OR REPLACE INTO roles_state (name, value) VALUES (?1, ?2)";
+
 pub async fn set_numbers(store: &Store, numbers: Vec<(&'static str, i64)>) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;
             for (name, value) in numbers {
-                transaction.execute(
-                    "INSERT OR REPLACE INTO roles_state (name, value) VALUES (?1, ?2)",
-                    params![name, value],
-                )?;
+                transaction.execute(SET_NUMBER, params![name, value])?;
             }
             transaction.commit()
         })
@@ -741,31 +740,95 @@ pub struct LogEntry {
     pub status: String,
 }
 
-/// Role changes that officers have not been shown yet, oldest first.
-pub async fn new_role_changes(
-    store: &Store,
-    shown: i64,
-    limit: i64,
-) -> Result<Vec<LogEntry>, Failure> {
-    let entries = store
+/// How far `role_log` was shown to officers.
+const LOG_SHOWN: &str = "role-log-shown";
+/// How far the message goes that was last tried, and when it was first tried.
+const LOG_TRIED: &str = "role-log-tried";
+const LOG_TRIED_AT: &str = "role-log-tried-at";
+/// Role changes in one message, which can hold 2000 characters.
+pub const LOG_LINES: i64 = 12;
+/// A role change that is still not finished after this long never will be.
+pub const CHANGE_SECONDS: i64 = 3 * 60;
+
+/// Role changes for one message to officers, oldest first.
+#[derive(Debug)]
+pub struct RoleLog {
+    pub entries: Vec<LogEntry>,
+    /// The same for every try at this message, and never the same for another one.
+    pub first_try: i64,
+}
+
+/// The role changes to show next, and a note of how far they go, in one transaction.
+pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, Failure> {
+    let next = store
         .call(move |db| {
-            db.prepare("SELECT * FROM role_log WHERE id > ?1 ORDER BY id LIMIT ?2")?
-                .query_map([shown, limit], |row| {
-                    let action: String = row.get("action")?;
-                    Ok(LogEntry {
-                        id: row.get("id")?,
-                        at: row.get("at")?,
-                        person: id_at(row, "discord_id")?,
-                        role: id_at(row, "role_id")?,
-                        added: action == "add",
-                        reason: row.get("reason")?,
-                        status: row.get("status")?,
-                    })
-                })?
-                .collect()
+            let transaction = db.transaction()?;
+            let number = |name: &str| {
+                let value = "SELECT coalesce(max(value), 0) FROM roles_state WHERE name = ?1";
+                transaction.query_row(value, [name], |row| row.get::<_, i64>(0))
+            };
+            let tried = number(LOG_TRIED)?;
+            let tried_at = number(LOG_TRIED_AT)?;
+            let mut entries = transaction
+                .prepare("SELECT * FROM role_log WHERE id > ?1 ORDER BY id LIMIT ?2")?
+                .query_map([number(LOG_SHOWN)?, LOG_LINES], log_entry)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // Wait for one that is still being made, so that its result can be shown.
+            let running = entries
+                .iter()
+                .position(|entry| entry.status == "started" && now - entry.at < CHANGE_SECONDS);
+            entries.truncate(running.unwrap_or(entries.len()));
+            // Discord may already have the message that was last tried. Try exactly that one
+            // again: with more in it, it would either come twice or, taken for the old one, lose
+            // the rest.
+            let again = entries.iter().filter(|entry| entry.id <= tried).count();
+            if again > 0 {
+                entries.truncate(again);
+                return Ok(Some(RoleLog {
+                    entries,
+                    first_try: tried_at,
+                }));
+            }
+            let Some(last) = entries.last() else {
+                return Ok(None);
+            };
+            let first_try = now.max(tried_at + 1);
+            for (name, value) in [(LOG_TRIED, last.id), (LOG_TRIED_AT, first_try)] {
+                transaction.execute(SET_NUMBER, params![name, value])?;
+            }
+            transaction.commit()?;
+            Ok(Some(RoleLog { entries, first_try }))
         })
         .await?;
-    Ok(entries)
+    Ok(next)
+}
+
+/// Discord has the message from [`next_role_log`]. Its place is read again here, because
+/// [`forget`] keeps it right.
+pub async fn role_log_shown(store: &Store) -> Result<(), Failure> {
+    store
+        .call(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO roles_state (name, value)
+                 SELECT ?1, value FROM roles_state WHERE name = ?2",
+                [LOG_SHOWN, LOG_TRIED],
+            )
+        })
+        .await?;
+    Ok(())
+}
+
+fn log_entry(row: &Row<'_>) -> rusqlite::Result<LogEntry> {
+    let action: String = row.get("action")?;
+    Ok(LogEntry {
+        id: row.get("id")?,
+        at: row.get("at")?,
+        person: id_at(row, "discord_id")?,
+        role: id_at(row, "role_id")?,
+        added: action == "add",
+        reason: row.get("reason")?,
+        status: row.get("status")?,
+    })
 }
 
 /// Counts for the officers' summary.
@@ -903,7 +966,7 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
     transaction.execute(
         "UPDATE roles_state SET value = min(value, (SELECT coalesce(max(id), 0) FROM role_log))
          WHERE name IN (?1, ?2)",
-        [super::ROLE_LOG_SHOWN, super::ROLE_LOG_TRIED],
+        [LOG_SHOWN, LOG_TRIED],
     )?;
     Ok(forgotten)
 }

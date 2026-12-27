@@ -350,6 +350,51 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     assert!(!app.tables_about(PERSON).contains(&"members".to_owned()));
 }
 
+#[tokio::test]
+async fn a_second_account_waits_for_a_private_channel_and_can_be_deleted() {
+    for deleted in [None, Some(PERSON), Some(OTHER)] {
+        let services = Services::start().await;
+        let mut app = TestApp::start(services.setup()).await;
+        let first = services.code(&mut app, OTHER, 1).await;
+        app.event("INTERACTION_CREATE", by(OTHER, form("code", &first)))
+            .await;
+        told(&app, "Welcome to cseed").await;
+        let public = officer_channel(true);
+        app.discord.answer(public.clone());
+        app.event("CHANNEL_UPDATE", public.2).await;
+        until(|| !app.is_healthy()).await;
+        let second = services.code(&mut app, PERSON, 2).await;
+        app.event("INTERACTION_CREATE", form("code", &second)).await;
+        told(&app, "can't be linked").await;
+        app.saved("SELECT 1 FROM verification_notices").await;
+        if let Some(person) = deleted {
+            let forget = officer_presses(&format!("forget:{person}"));
+            app.event("INTERACTION_CREATE", forget).await;
+            told(&app, "stored records about").await;
+            app.saved("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM verification_notices)")
+                .await;
+        }
+        app.stop().await;
+        assert_eq!(notices(&app, &["entered the right code"]), 0);
+        if deleted.is_none() {
+            app.discord.answer(officer_channel(false));
+            app.restart_stopped().await;
+            let told = ["<@400> entered the right code", "linked to <@401>"];
+            // If the first round came before the channel was checked, this takes a second one.
+            for _ in 0..30 {
+                if notices(&app, &told) > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            app.restart().await;
+            until(|| app.is_healthy()).await;
+            app.stop().await;
+            assert_eq!(notices(&app, &told), 1);
+        }
+    }
+}
+
 /// Runs until the reminder is due, and returns how many direct messages the person got.
 async fn reminders(approved: bool) -> usize {
     let services = Services::start().await;

@@ -15,11 +15,11 @@ use crate::{
     config::Reader,
     error::{Failure, SendError},
     officer_channel::{Audience, HELD_BACK},
-    outbound::Sent,
+    outbound::{NonceFor, Sent, nonce},
 };
 use alerts::{Alerts, Service, Signals, Watched};
 use dashboard::Dashboard;
-use state::{List, Posted, Request};
+use state::{List, Posted};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -37,12 +37,6 @@ pub const NAME: &str = "roles";
 
 pub const MIGRATIONS: &[&str] = &[include_str!("0001_requests.sql")];
 
-/// How far `role_log` was shown to officers.
-const ROLE_LOG_SHOWN: &str = "role-log-shown";
-/// How far the message goes that was last tried, and when it was first tried.
-const ROLE_LOG_TRIED: &str = "role-log-tried";
-const ROLE_LOG_TRIED_AT: &str = "role-log-tried-at";
-
 const TICK: Duration = Duration::from_secs(60);
 const LAUNCHPAD_EVERY: i64 = 10 * 60;
 const ROLE_CHECK_EVERY: i64 = 60 * 60;
@@ -53,10 +47,6 @@ const REVIEW_RETRY: i64 = 60 * 60;
 const CONFIRMED_RETRY: i64 = 10 * 60;
 /// Questions to officers sent in one tick, so that a long list does not flood the channel.
 const POSTS: i64 = 5;
-/// Role changes in one message, which can hold 2000 characters.
-const LOG_LINES: i64 = 12;
-/// A role change that is still not finished after this long never will be.
-const CHANGE_SECONDS: i64 = 3 * 60;
 
 const SETTINGS: [&str; 10] = [
     "ROLES_MEMBER_ID",
@@ -382,7 +372,10 @@ impl Roles {
             let message = messages::request(request);
             let sent = context
                 .outbound
-                .officer_question(&message, nonce(request))
+                .officer_question(
+                    &message,
+                    nonce(NonceFor::Request, request.created_at, request.id),
+                )
                 .await;
             self.signals.note(Service::Discord, &sent);
             match sent {
@@ -455,53 +448,16 @@ impl Roles {
     /// Shows new role changes, those of other features included, to officers.
     async fn post_role_log(&self, context: &Context) -> Result<(), Failure> {
         let store = &context.store;
-        let shown = state::number(store, ROLE_LOG_SHOWN).await?.unwrap_or(0);
-        let now = context.clock.now();
-        let mut entries = state::new_role_changes(store, shown, LOG_LINES).await?;
-        // Wait for one that is still being made, so that its result can be shown.
-        let running = entries
-            .iter()
-            .position(|entry| entry.status == "started" && now - entry.at < CHANGE_SECONDS);
-        entries.truncate(running.unwrap_or(entries.len()));
-        // Discord may already have the message that was last tried. Try exactly that one again:
-        // with more in it, it would either come twice or, taken for the old one, lose the rest.
-        let tried = state::number(store, ROLE_LOG_TRIED).await?.unwrap_or(0);
-        let again = entries.iter().filter(|entry| entry.id <= tried).count();
-        if again > 0 {
-            entries.truncate(again);
-        }
-        let Some(last) = entries.last() else {
+        let Some(next) = state::next_role_log(store, context.clock.now()).await? else {
             return Ok(());
         };
-        let first_try = match state::number(store, ROLE_LOG_TRIED_AT).await? {
-            Some(at) if again > 0 => at,
-            _ => {
-                let numbers = vec![(ROLE_LOG_TRIED, last.id), (ROLE_LOG_TRIED_AT, now)];
-                state::set_numbers(store, numbers).await?;
-                now
-            }
-        };
-        let message = messages::role_changes(&entries);
-        let marker = LOG_NONCE | number(first_try, shown);
+        let message = messages::role_changes(&next.entries);
+        let marker = nonce(NonceFor::RoleLog, next.first_try, 0);
         let sent = context.outbound.officer_question(&message, marker).await;
         self.signals.note(Service::Discord, &sent);
         if sent.is_ok() {
-            state::set_numbers(store, vec![(ROLE_LOG_SHOWN, last.id)]).await?;
+            state::role_log_shown(store).await?;
         }
         Ok(())
     }
-}
-
-/// The same for every try at showing this request, and different for a request that gets the same
-/// number after the database was replaced.
-fn nonce(request: &Request) -> u64 {
-    number(request.created_at, request.id)
-}
-
-/// Keeps the nonces of role log messages apart from those of requests.
-const LOG_NONCE: u64 = 1 << 52;
-
-/// One number, below [`LOG_NONCE`], from a time and an ID.
-fn number(at: i64, id: i64) -> u64 {
-    (at.cast_unsigned() << 20) | (id.cast_unsigned() & 0xf_ffff)
 }

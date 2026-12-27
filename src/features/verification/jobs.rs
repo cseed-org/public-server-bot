@@ -80,9 +80,14 @@ impl Verification {
         }
         report("a role could not be given", self.owed_roles(context).await);
         report(
+            "officers will be told later about a second account",
+            self.tell_officers(None, context).await,
+        );
+        report(
             "a message could not be sent",
             self.next_message(context).await,
         );
+        tracing::debug!("a round of verification has ended");
     }
 
     /// Finds people who joined, or finished join screening, without the bot noticing.

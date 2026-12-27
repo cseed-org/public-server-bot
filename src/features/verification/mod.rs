@@ -27,6 +27,7 @@ mod deliveries;
 mod jobs;
 mod journey;
 mod keys;
+mod notices;
 mod people;
 mod resend;
 #[cfg(test)]
@@ -57,7 +58,10 @@ use website::Website;
 
 pub const NAME: &str = "verification";
 
-pub const MIGRATIONS: &[&str] = &[include_str!("0001_verification.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("0001_verification.sql"),
+    include_str!("0002_second_account_notices.sql"),
+];
 
 /// The slash command that posts the channel message with the Verify button.
 const BUTTON_COMMAND: &str = "verification-button";

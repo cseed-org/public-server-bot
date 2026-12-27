@@ -315,8 +315,10 @@ impl Verification {
             }
             Entry::OutOfTries => ui::message(&texts.out_of_tries, &[ui::RESEND, ui::HELP]),
             Entry::Locked { .. } => ui::message(&texts.locked, &[ui::HELP_TOO_MANY]),
-            Entry::OtherAccount(other) => {
-                self.report_other_account(who, other, context).await;
+            Entry::OtherAccount => {
+                if let Err(error) = self.tell_officers(Some(who), context).await {
+                    tracing::error!("officers will be told later about a second account: {error}");
+                }
                 ui::message(&texts.other_account, &[ui::HELP_SECOND_ACCOUNT])
             }
             Entry::Linked => {
@@ -349,23 +351,6 @@ impl Verification {
             self.alert("failures", text, None, context).await;
         }
         Ok(())
-    }
-
-    async fn report_other_account(&self, who: Person, other: Option<Person>, context: &Context) {
-        let text = match other {
-            Some(other) => format!(
-                "<@{who}> entered the right code for a membership that is linked to <@{other}>. \
-                 Nothing was changed."
-            ),
-            None => format!(
-                "<@{who}> entered the right code for a second membership. Theirs is already \
-                 linked to another one. Nothing was changed."
-            ),
-        };
-        let notice = ui::message(text, &[]);
-        if let Err(error) = context.outbound.officer_notice(&notice).await {
-            tracing::error!("officers were not told about a second account: {error}");
-        }
     }
 
     /// Whether this person can verify now, or what to tell them instead.

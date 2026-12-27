@@ -5,7 +5,7 @@
 
 use super::{
     keys::{Binding, Keys},
-    people,
+    notices, people,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use twilight_model::id::{Id, marker::UserMarker};
@@ -51,7 +51,7 @@ pub(super) const fn sql(person: Person) -> i64 {
     person.get().cast_signed()
 }
 
-fn person(value: i64) -> Option<Person> {
+pub(super) fn person(value: i64) -> Option<Person> {
     Id::new_checked(value.cast_unsigned())
 }
 
@@ -238,7 +238,7 @@ pub(super) enum Entry {
     /// Linked, and the role is due.
     Linked,
     /// The code was right, but this person or the membership is already linked elsewhere.
-    OtherAccount(Option<Person>),
+    OtherAccount,
 }
 
 /// One try. It is counted before the code is compared, and a right code is used up, both in the
@@ -332,7 +332,8 @@ fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqli
              ON CONFLICT (discord_id) DO UPDATE SET at = excluded.at",
             [sql(who), now],
         )?;
-        return Ok(Entry::OtherAccount(person(owner)));
+        notices::add(tx, who, person(owner), now)?;
+        return Ok(Entry::OtherAccount);
     }
     if owner.is_none() {
         let added = tx.execute(
@@ -341,7 +342,8 @@ fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqli
             params![sql(who), membership, now],
         )?;
         if added == 0 {
-            return Ok(Entry::OtherAccount(None));
+            notices::add(tx, who, None, now)?;
+            return Ok(Entry::OtherAccount);
         }
         // Only now, and only for this person. For the address, every wrong code counts for 30 days,
         // whoever verifies.
@@ -354,6 +356,7 @@ fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqli
         "DELETE FROM verification_second_accounts WHERE discord_id = ?1",
         [sql(who)],
     )?;
+    notices::forget(tx, who)?;
     // The answer to this person tries at once; the background job takes over a minute later.
     tx.execute(
         "INSERT INTO verification_roles_due (discord_id, due_at) VALUES (?1, ?2)
@@ -384,6 +387,10 @@ pub(super) fn clean_up(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
         [now - MONTH],
     )?;
     tx.execute(
+        "DELETE FROM verification_notices WHERE at <= ?1",
+        [now - MONTH],
+    )?;
+    tx.execute(
         "UPDATE verification_failures SET address_hash = NULL WHERE at <= ?1",
         [now - MONTH],
     )?;
@@ -408,6 +415,7 @@ pub(super) fn left(db: &mut Connection, who: Person) -> rusqlite::Result<()> {
     ] {
         tx.execute(statement, [sql(who)])?;
     }
+    notices::forget(&tx, who)?;
     people::forget_uncontacted(&tx, who)?;
     tx.commit()
 }

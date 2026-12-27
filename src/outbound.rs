@@ -230,6 +230,25 @@ impl MemberLookup for NotSetUp {
     }
 }
 
+/// What a nonce belongs to. Discord drops a message whose nonce it saw in the last minutes, so no
+/// two kinds may share one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonceFor {
+    Request = 0,
+    SecondAccount = 1,
+    RoleLog = 2,
+}
+
+/// The same for every try at one message, and different for one that gets the same `id` after the
+/// database was replaced. `at` must stay the same too.
+#[must_use]
+pub const fn nonce(kind: NonceFor, at: i64, id: i64) -> u64 {
+    // Below 2^53, because JSON readers may lose digits above that.
+    ((kind as u64) << 51)
+        | ((at.cast_unsigned() & 0x7fff_ffff) << 20)
+        | (id.cast_unsigned() & 0xf_ffff)
+}
+
 /// Whether something was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]

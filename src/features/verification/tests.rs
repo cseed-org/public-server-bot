@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     error::SendError,
     features::custom_id,
+    officer_channel::{Audience, ChannelPrivacy, NotPrivate, OfficerChannel},
     outbound::{Existing, Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
     store::Store,
     testing::{
@@ -26,6 +27,7 @@ use twilight_model::{
     gateway::payload::incoming::{MemberAdd, MemberRemove, MemberUpdate},
     guild::Member,
     http::interaction::InteractionResponseType,
+    id::marker::MessageMarker,
     util::Timestamp,
 };
 
@@ -1110,6 +1112,173 @@ async fn one_membership_links_to_one_account() {
     assert_eq!(bot.number(proven).await, 0, "a different case");
 }
 
+/// Says that others can see the officer channel until told otherwise.
+struct Privacy(Mutex<Result<(), NotPrivate>>);
+
+impl ChannelPrivacy for Privacy {
+    fn check<'a>(&'a self, _: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>> {
+        let answer = self.0.lock().unwrap().clone();
+        Box::pin(async move { answer })
+    }
+}
+
+impl Bot {
+    /// Holds officer notices back from now on.
+    fn hold_back(&mut self) -> (Arc<OfficerChannel>, Arc<Privacy>) {
+        let seen = Err(NotPrivate::Unknown(BROKEN));
+        let privacy = Arc::new(Privacy(Mutex::new(seen)));
+        let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+        let channel = Arc::new(channel);
+        let outbound = self.fakes.context.outbound.clone();
+        self.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+        (channel, privacy)
+    }
+
+    /// Someone enters the right code for `EMAIL`.
+    async fn right_code(&self, who: u64) -> Vec<Effect> {
+        let (_, code) = mailed(&self.email(who, EMAIL).await).unwrap();
+        self.code(who, &code).await
+    }
+}
+
+#[tokio::test]
+async fn a_second_account_is_reported_once_the_officer_channel_is_private() {
+    let mut bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0), (402, 'm-9', 0)")
+        .await;
+    bot.fakes.world.join(member(402, &[]));
+    bot.hold_back();
+    for who in [PERSON, 402] {
+        let refused = bot.right_code(who).await;
+        // The person hears the same as always.
+        assert_eq!(answer(&refused).text, bot.feature.0.texts.other_account);
+        assert_eq!(notices(&refused), [""; 0]);
+    }
+    bot.round().await;
+
+    bot.restart();
+    let (channel, privacy) = bot.hold_back();
+    channel.check_when_due().await;
+    let (logs, _guard) = Logs::collect(tracing::Level::INFO);
+    for _ in 0..5 {
+        assert_eq!(notices(&bot.round().await), [""; 0]);
+        bot.fakes.clock.advance(DAY);
+    }
+    assert!(!logs.text().contains("second account"), "{}", logs.text());
+
+    *privacy.0.lock().unwrap() = Ok(());
+    channel.note_change();
+    channel.check_when_due().await;
+    let told = bot.round().await;
+    let mut told = notices(&told);
+    told.sort_unstable();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].starts_with("<@400> entered the right code"));
+    assert!(told[0].contains("linked to <@401>"), "{}", told[0]);
+    assert!(told[1].starts_with("<@402> entered the right code"));
+    for _ in 0..3 {
+        bot.fakes.clock.advance(DAY);
+        assert_eq!(notices(&bot.round().await), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn a_notice_that_waits_goes_with_the_data_of_either_person() {
+    const WAITING: &str = "SELECT count(*) FROM verification_notices";
+    let started = async || {
+        let mut bot = Bot::new();
+        bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
+        bot.round().await;
+        bot.hold_back();
+        // A second press does not make a second notice.
+        for _ in 0..2 {
+            bot.right_code(PERSON).await;
+            bot.fakes.clock.advance(61);
+        }
+        assert_eq!(bot.number(WAITING).await, 1);
+        bot
+    };
+    // The other person's data is deleted.
+    let bot = started().await;
+    bot.run("DELETE FROM members WHERE discord_id = 401").await;
+    assert_eq!(bot.number(WAITING).await, 0);
+    // This person leaves.
+    let bot = started().await;
+    bot.send(left(PERSON)).await.0.unwrap();
+    assert_eq!(bot.number(WAITING).await, 0);
+    // Nobody could be told for 30 days.
+    let mut bot = started().await;
+    bot.fakes.clock.advance(29 * DAY);
+    bot.round().await;
+    assert_eq!(bot.number(WAITING).await, 1);
+    bot.fakes.clock.advance(DAY);
+    bot.round().await;
+    assert_eq!(bot.number(WAITING).await, 0);
+}
+
+/// Posts every notice, but loses the answers until told otherwise. Keeps the nonces.
+struct Forgetful {
+    fails: Mutex<Option<SendError>>,
+    nonces: Mutex<Vec<Option<u64>>>,
+}
+
+impl crate::outbound::OfficerNotices for Forgetful {
+    fn notify<'a>(
+        &'a self,
+        _: &'a Outgoing,
+        nonce: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
+        self.nonces.lock().unwrap().push(nonce);
+        let result = self.fails.lock().unwrap().map_or(Ok(Id::new(500)), Err);
+        Box::pin(async move { result })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        _: Id<MessageMarker>,
+        _: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_does_not_repeat_the_notice_and_a_refusal_waits_longer() {
+    for (error, wait) in [(BROKEN, 60), (SendError::Refused("synthetic"), 60 * 60)] {
+        let mut bot = Bot::new();
+        bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
+        bot.round().await;
+        let officers = Arc::new(Forgetful {
+            fails: Mutex::new(Some(error)),
+            nonces: Mutex::default(),
+        });
+        let mut senders = senders(&bot.fakes.world);
+        senders.officers = officers.clone();
+        bot.use_senders(senders);
+        let tries = || officers.nonces.lock().unwrap().len();
+
+        let refused = bot.right_code(PERSON).await;
+        assert_eq!(answer(&refused).text, bot.feature.0.texts.other_account);
+        assert_eq!(tries(), 1);
+        bot.fakes.clock.advance(wait - 1);
+        bot.round().await;
+        assert_eq!(tries(), 1);
+        *officers.fails.lock().unwrap() = None;
+        bot.fakes.clock.advance(1);
+        bot.round().await;
+        assert_eq!(tries(), 2);
+        // Told now. The next one is another message.
+        bot.fakes.clock.advance(61);
+        bot.right_code(PERSON).await;
+        bot.round().await;
+        let nonces = officers.nonces.lock().unwrap().clone();
+        assert_eq!(nonces.len(), 3);
+        assert!(nonces[0].is_some());
+        assert_eq!(nonces[0], nonces[1], "Discord can tell that it is the same");
+        assert_ne!(nonces[1], nonces[2]);
+    }
+}
+
 #[tokio::test]
 async fn a_proven_second_account_is_forgotten_after_leaving_or_thirty_days() {
     let proven = "SELECT count(*) FROM verification_second_accounts";
@@ -1465,7 +1634,7 @@ async fn a_forgotten_person_is_not_contacted_again() {
         .store
         .call(move |db| {
             let tables: String = db.query_row(tables, [], |row| row.get(0))?;
-            assert_eq!(tables.split(',').count(), 6, "{tables}");
+            assert_eq!(tables.split(',').count(), 7, "{tables}");
             for table in tables.split(',') {
                 db.execute(&format!("DELETE FROM {table} WHERE discord_id = 401"), [])?;
             }

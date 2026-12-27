@@ -916,8 +916,11 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
         "channel_id",
         "application_id",
     ];
-    // The deletion clears this one by itself.
-    const CLEARED: &str = "roles_requests.officer_id";
+    // The deletion clears the first by itself, and the second with the person's link.
+    const CLEARED: [&str; 2] = [
+        "roles_requests.officer_id",
+        "verification_notices.linked_id",
+    ];
     // The name of a feature.
     const FEATURE: &str = "migrations.owner";
     let rig = Rig::new(builders([])).await;
@@ -937,7 +940,8 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
         let suspect = column.ends_with("_id") || person.iter().any(|word| column.contains(word));
         let known = column == "discord_id"
             || NOT_A_PERSON.contains(&column.as_str())
-            || [CLEARED, FEATURE].contains(&format!("{table}.{column}").as_str());
+            || CLEARED.contains(&format!("{table}.{column}").as_str())
+            || format!("{table}.{column}") == FEATURE;
         assert!(
             !suspect || known,
             "{table}.{column}: does it hold a person's Discord ID?"
@@ -1239,7 +1243,7 @@ async fn every_role_change_is_shown_once_with_its_result() {
     }
     assert!(!text.contains("<@4>"), "still running: {text}");
     // It never finishes: show it, and what came after it.
-    rig.fakes.clock.advance(CHANGE_SECONDS);
+    rig.fakes.clock.advance(state::CHANGE_SECONDS);
     rig.tick().await;
     let text = rig.notices().pop().unwrap().text;
     assert!(
@@ -1440,7 +1444,7 @@ fn messages_fit_discords_limits() {
             reason: "Launchpad builder in the officer dashboard".into(),
             status: "started".into(),
         };
-        usize::try_from(LOG_LINES).unwrap()
+        usize::try_from(state::LOG_LINES).unwrap()
     ];
     let link = Posted {
         message: person.cast(),
@@ -1470,7 +1474,7 @@ fn messages_fit_discords_limits() {
         messages::text(format!("{forgotten}\n\n{by_hand}\n\n{}", "x".repeat(70))),
     ];
     for kind in [Kind::Help, Kind::Review] {
-        let request = Request {
+        let request = state::Request {
             id: i64::MAX,
             kind,
             person,
@@ -1521,6 +1525,7 @@ enum Fault {
     /// An officer deletes the person while another one's decision reaches this point.
     DeletedAtResponse,
     DeletedAtFetch,
+    DeletedAtPost,
 }
 
 const TOO_HIGH: SendError = SendError::Refused("the role is not below the bot's highest role");
@@ -1591,6 +1596,14 @@ impl OfficerNotices for Quirks {
                     id
                 }
             };
+            if self.has(Fault::DeletedAtPost) {
+                self.set(Fault::None);
+                state::forget(&self.store, Id::new(2)).await.unwrap();
+                let next = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                            VALUES (?1, 3, 801, 'add', 'synthetic', 'done')";
+                let added = self.store.call(move |db| db.execute(next, [now])).await;
+                assert_eq!(added.unwrap(), 1);
+            }
             if self.has(Fault::AnswerLost) {
                 return Err(SendError::Temporary("Discord could not be reached"));
             }
@@ -3033,6 +3046,27 @@ async fn a_deletion_between_two_tries_loses_no_role_change() {
     gives_role(&rig, 5).await;
     rig.minutes(2).await;
     assert_eq!(logged(&quirks, [4, 5]), [1; 2]);
+}
+
+#[tokio::test]
+async fn the_role_log_keeps_its_place() {
+    // With other changes in the message, and with nothing left of it.
+    for before in [vec![1, 2], vec![2]] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::None);
+        for person in &before {
+            gives_role(&rig, *person).await;
+        }
+        quirks.set(Fault::DeletedAtPost);
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [2, 3]), [1, 0]);
+        // Even in the same second.
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [2, 3]), [1, 1], "{before:?}");
+        rig.minutes(5).await;
+        assert_eq!(logged(&quirks, [2, 3]), [1, 1], "{before:?}");
+        assert!(logged(&quirks, [1])[0] <= 1);
+    }
 }
 
 // Registration.

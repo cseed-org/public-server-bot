@@ -3,8 +3,8 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        ChannelMessages, DirectMessages, InteractionReplies, Mail, Nicknames, OfficerNotices,
-        Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
+        ChannelMessages, DirectMessages, InteractionReplies, Mail, Nicknames, NonceFor,
+        OfficerNotices, Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers, nonce,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -203,6 +203,26 @@ async fn a_channel_message_can_reply_without_a_ping() {
         assert_eq!(allowed["parse"], json!([]), "{body}");
         // Without this, a reply pings its author.
         assert_ne!(allowed["replied_user"], true, "{body}");
+    }
+}
+
+#[test]
+fn every_message_has_its_own_nonce() {
+    // The latest time that fits, and IDs from the ends of what fits.
+    let mut seen = std::collections::BTreeSet::new();
+    let kinds = [
+        NonceFor::Request,
+        NonceFor::SecondAccount,
+        NonceFor::RoleLog,
+    ];
+    for kind in kinds {
+        for at in [0, 1_800_000_000, i64::from(i32::MAX)] {
+            for id in [0, 1, 0xf_ffff] {
+                let nonce = nonce(kind, at, id);
+                assert!(nonce < 1 << 53, "{kind:?} {at} {id}");
+                assert!(seen.insert(nonce), "{kind:?} {at} {id}");
+            }
+        }
     }
 }
 
