@@ -9,7 +9,11 @@ use crate::{
 };
 use rusqlite::params;
 use secrecy::SecretString;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::{Component, MessageFlags},
@@ -17,7 +21,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
         Id,
-        marker::{RoleMarker, UserMarker},
+        marker::{MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -100,15 +104,36 @@ pub trait RoleChanges: Send + Sync {
 }
 
 pub trait OfficerNotices: Send + Sync {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
+    /// Returns the new message's ID. For a few minutes after a message with a `marker`, another
+    /// try with the same one posts nothing and returns the first message's ID.
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+        marker: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>>;
+    /// Replaces an earlier notice.
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
+}
+
+/// Which memberships still exist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Existing {
+    /// Those of the requested ones that do.
+    pub ids: Vec<String>,
+    /// How many members there are in all. A sudden drop means that the list is broken.
+    pub total: u64,
 }
 
 /// The website's membership service.
 pub trait MemberLookup: Send + Sync {
     /// The membership that an email belongs to.
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>>;
-    /// Which of these memberships still exist.
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>>;
+    /// Which of these memberships still exist. At most 100 at a time.
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>>;
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>>;
 }
 
@@ -178,7 +203,7 @@ impl MemberLookup for NotSetUp {
         Box::pin(async { Err(NO_LOOKUP) })
     }
 
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async { Err(NO_LOOKUP) })
     }
 
@@ -273,10 +298,55 @@ impl Outbound {
     }
 
     pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {
-        self.send("an officer notice", || {
-            self.senders.officers.notify(message)
+        Ok(match self.post_notice(message, None).await? {
+            Some(_) => Sent::Yes,
+            None => Sent::Practice,
+        })
+    }
+
+    /// An officer notice that may have to be changed later. Returns its ID, or `None` in
+    /// practice mode. If Discord's answer is lost, trying again within a few minutes with the same
+    /// `marker` does not post it twice.
+    pub async fn officer_question(
+        &self,
+        message: &Outgoing,
+        marker: u64,
+    ) -> Result<Option<Id<MessageMarker>>, SendError> {
+        self.post_notice(message, Some(marker)).await
+    }
+
+    async fn post_notice(
+        &self,
+        message: &Outgoing,
+        marker: Option<u64>,
+    ) -> Result<Option<Id<MessageMarker>>, SendError> {
+        let id = OnceLock::new();
+        let _ = self
+            .send("an officer notice", || {
+                Box::pin(async {
+                    let _ = id.set(self.senders.officers.notify(message, marker).await?);
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok(id.into_inner())
+    }
+
+    pub async fn edit_officer_notice(
+        &self,
+        notice: Id<MessageMarker>,
+        message: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        self.send("a change to an officer notice", || {
+            self.senders.officers.edit(notice, message)
         })
         .await
+    }
+
+    /// Whether the bot may give out this role and is able to. It only reads, so it also works in
+    /// practice mode.
+    pub async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+        self.senders.roles.check(role).await
     }
 
     /// Changes a role and records it in `role_log`, before and after.

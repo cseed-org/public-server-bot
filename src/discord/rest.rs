@@ -10,7 +10,8 @@ use crate::{
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
     application::{command::Command, interaction::Interaction},
@@ -19,7 +20,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -120,6 +121,7 @@ pub struct Rest {
     client: Client,
     guild: Id<GuildMarker>,
     officer_channel: Option<Id<ChannelMarker>>,
+    own_id: OnceCell<Id<UserMarker>>,
 }
 
 /// `fake_host` is a fake server's address in tests. `None` connects to Discord.
@@ -148,6 +150,7 @@ impl Rest {
             client: client(token, fake_host),
             guild,
             officer_channel,
+            own_id: OnceCell::new(),
         }
     }
 
@@ -175,14 +178,48 @@ impl Rest {
             .map_err(|error| send_error(&error))
     }
 
-    async fn post(&self, to: Id<ChannelMarker>, message: &Outgoing) -> Result<(), SendError> {
-        self.client
+    async fn post(
+        &self,
+        to: Id<ChannelMarker>,
+        message: &Outgoing,
+        marker: Option<u64>,
+    ) -> Result<Id<MessageMarker>, SendError> {
+        // twilight has no `enforce_nonce`, and ignores all its other fields when given a body.
+        let mut body = json!({
+            "content": message.text,
+            "components": message.components,
+            "allowed_mentions": AllowedMentions::default(),
+        });
+        if let Some(marker) = marker {
+            body["nonce"] = marker.into();
+            body["enforce_nonce"] = true.into();
+        }
+        let sent = self
+            .client
             .create_message(to)
-            .content(&message.text)
-            .components(&message.components)
+            .payload_json(body.to_string().as_bytes())
             .await
-            .map_err(|error| send_error(&error))?;
-        Ok(())
+            .map_err(|error| send_error(&error))?
+            .model()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        Ok(sent.id)
+    }
+
+    /// The bot's own ID, which never changes.
+    async fn own_id(&self) -> Result<Id<UserMarker>, SendError> {
+        let read = async || {
+            let user = self
+                .client
+                .current_user()
+                .await
+                .map_err(|error| send_error(&error))?
+                .model()
+                .await
+                .map_err(|_| UNREADABLE)?;
+            Ok(user.id)
+        };
+        self.own_id.get_or_try_init(read).await.copied()
     }
 
     async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
@@ -208,9 +245,47 @@ impl Rest {
             .as_str()
             .and_then(|raw| raw.parse().ok());
         // A number too large to read holds a permission from the future.
-        permissions
-            .map_or(Some(UNKNOWN_PERMISSION), refusal)
-            .map_or(Ok(()), |reason| Err(SendError::Refused(reason)))
+        if let Some(reason) = permissions.map_or(Some(UNKNOWN_PERMISSION), refusal) {
+            return Err(SendError::Refused(reason));
+        }
+
+        let bot = self
+            .fetch(self.own_id().await?)
+            .await?
+            .ok_or(SendError::Refused("the bot is not in the server"))?;
+        // Everyone has the role that shares the server's ID.
+        let is_own = |id: Id<RoleMarker>| bot.roles.contains(&id) || id == self.guild.cast();
+        let own: Vec<_> = roles
+            .iter()
+            .filter(|role| {
+                let id = role["id"].as_str().and_then(|id| id.parse().ok());
+                id.is_some_and(is_own)
+            })
+            .collect();
+        let able = Permissions::ADMINISTRATOR.union(Permissions::MANAGE_ROLES);
+        let is_able = |role: &&Value| {
+            let raw = role["permissions"].as_str();
+            // Wider than today's permissions, so that a new one does not hide these two.
+            let permissions: Option<u128> = raw.and_then(|raw| raw.parse().ok());
+            permissions.is_some_and(|all| all & u128::from(able.bits()) != 0)
+        };
+        if !own.iter().any(is_able) {
+            return Err(SendError::Refused(
+                "the bot lacks the Manage Roles permission",
+            ));
+        }
+        // At the same position, Discord ranks the older role higher. Treat that as too high.
+        let highest = own
+            .iter()
+            .filter_map(|role| role["position"].as_i64())
+            .max();
+        let position = role["position"].as_i64();
+        if position.is_none() || highest <= position {
+            return Err(SendError::Refused(
+                "the role is not below the bot's highest role",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -256,18 +331,39 @@ impl DirectMessages for Rest {
                 .model()
                 .await
                 .map_err(|_| UNREADABLE)?;
-            self.post(channel.id, message).await
+            self.post(channel.id, message, None).await.map(drop)
         })
     }
 }
 
+const NO_CHANNEL: SendError = SendError::Refused("the officer channel is not set up");
+
 impl OfficerNotices for Rest {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+        marker: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
-            let channel = self
-                .officer_channel
-                .ok_or(SendError::Refused("the officer channel is not set up"))?;
-            self.post(channel, message).await
+            let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
+            self.post(channel, message, marker).await
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
+            self.client
+                .update_message(channel, notice)
+                .content(Some(&message.text))
+                .components(Some(&message.components))
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
         })
     }
 }

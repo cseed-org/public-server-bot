@@ -17,8 +17,9 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup, OfficerNotices,
-        Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers, check_private,
+        DirectMessages, Existing, InteractionReplies, Mail, MailSender, MemberLookup,
+        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        check_private,
     },
     store::Store,
 };
@@ -38,7 +39,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{RoleMarker, UserMarker},
+        marker::{MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -99,6 +100,7 @@ pub enum Effect {
     },
     Role(RoleChange),
     OfficerNotice(Outgoing),
+    OfficerEdit(Id<MessageMarker>, Outgoing),
     Response(Box<InteractionResponse>),
     Edit(Outgoing),
 }
@@ -165,18 +167,33 @@ impl MailSender for FakeWorld {
 }
 
 impl RoleChanges for FakeWorld {
-    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
-        self.answer(())
-    }
-
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         self.record(Effect::Role(change))
+    }
+
+    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        self.answer(())
     }
 }
 
 impl OfficerNotices for FakeWorld {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
-        self.record(Effect::OfficerNotice(message.clone()))
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+        _: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
+        let sent = self.record(Effect::OfficerNotice(message.clone()));
+        // Its place among all effects, so that every message has its own ID.
+        let id = Id::new(self.effects.lock().unwrap().len().max(1) as u64);
+        Box::pin(async move { sent.await.map(|()| id) })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::OfficerEdit(notice, message.clone()))
     }
 }
 
@@ -207,10 +224,13 @@ impl MemberLookup for FakeWorld {
         self.answer(memberships.get(email.expose_secret()).cloned())
     }
 
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         let memberships = self.memberships.lock().unwrap();
         let exists = |id: &&String| memberships.values().any(|known| known == *id);
-        self.answer(ids.iter().filter(exists).cloned().collect())
+        self.answer(Existing {
+            ids: ids.iter().filter(exists).cloned().collect(),
+            total: memberships.len() as u64,
+        })
     }
 
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {

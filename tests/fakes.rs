@@ -4,7 +4,9 @@ use public_server_bot::{
     clock::{Clock as _, SystemClock},
     error::SendError,
     features::{custom_id, owner, parse_custom_id},
-    outbound::{InteractionReplies as _, MemberLookup as _, Outgoing, ServerMembers as _},
+    outbound::{
+        Existing, InteractionReplies as _, MemberLookup as _, Outgoing, ServerMembers as _,
+    },
     testing::{
         Effect, Fakes,
         http::{self, FakeHttp},
@@ -29,7 +31,13 @@ async fn the_membership_service_answers_and_fails() {
     assert_eq!(world.find(&email.into()).await, Ok(Some("m-1".into())));
     assert_eq!(world.find(&"other@example.com".into()).await, Ok(None));
     let ids = ["m-1".to_owned(), "m-2".to_owned()];
-    assert_eq!(world.existing(&ids).await, Ok(vec!["m-1".into()]));
+    assert_eq!(
+        world.existing(&ids).await,
+        Ok(Existing {
+            ids: vec!["m-1".into()],
+            total: 1
+        })
+    );
     assert_eq!(
         world.display_name("m-1").await,
         Ok(Some("Name of m-1".into()))
