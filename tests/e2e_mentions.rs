@@ -162,16 +162,19 @@ async fn no_outcome_leaves_a_trace_of_what_people_wrote() {
         "is gamma open?",
         "when does alpha start?",
     ];
+    // Long, like a real one: a short ID can also turn up in a time.
+    let person = "123456789012345678";
     for (id, text) in (600..).zip(texts) {
-        app.event("MESSAGE_CREATE", mention(id, text)).await;
+        let mut mention = mention(id, text);
+        mention["author"]["id"] = json!(person);
+        app.event("MESSAGE_CREATE", mention).await;
     }
     app.stop().await;
     let logs = app.logs();
     for outcome in ["found an answer", "no answer is clear", "still a draft"] {
         assert!(logs.contains(outcome), "{outcome}: {logs}");
     }
-    let person = PERSON.to_string();
-    for private in ["user-400", person.as_str()] {
+    for private in ["user-400", person] {
         assert!(!logs.contains(private), "{private}: {logs}");
     }
     app.assert_private(&[PRIVATE, "when does", "beta", "gamma"]);
@@ -260,6 +263,25 @@ async fn practice_mode_posts_nothing() {
     app.stop().await;
     assert!(app.logs().contains("would send a channel message"));
     assert_eq!(posts(&app), [] as [Value; 0]);
+}
+
+/// A reply carries the message it answers, which is someone else's.
+#[tokio::test]
+async fn the_message_that_a_mention_replies_to_is_not_used() {
+    let mut app = TestApp::start(setup(true)).await;
+    let nested = || message("beta private-words", &[]);
+    let mut reply = mention(600, "when does it start?");
+    reply["type"] = json!(19);
+    reply["referenced_message"] = nested();
+    let mut earlier = said(590, "ok", &[]);
+    earlier["type"] = json!(19);
+    earlier["referenced_message"] = nested();
+    app.discord.answer(history(&[earlier]));
+    app.event("MESSAGE_CREATE", reply).await;
+    app.stop().await;
+    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert_eq!(app.history_reads().len(), 1);
+    app.assert_private(&[PRIVATE, "when does"]);
 }
 
 /// Until officers set the channels, the shipped bot does not even ask Discord for messages.

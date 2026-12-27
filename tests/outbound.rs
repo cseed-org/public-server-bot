@@ -364,6 +364,10 @@ async fn at_most_ten_earlier_messages_are_read_and_bots_are_skipped() {
     messages[1]["author"]["bot"] = json!(true);
     messages[2]["webhook_id"] = json!("600");
     messages[3]["type"] = json!(6);
+    // Only a message's own text counts, not what it replies to or forwards.
+    messages[4]["type"] = json!(19);
+    messages[4]["referenced_message"] = message("nested", &[]);
+    messages[5]["message_snapshots"] = json!([{"message": message("nested", &[])}]);
     let server = FakeHttp::start(vec![("GET", 200, json!(messages))]).await;
     let earlier = rest(&server).before(Id::new(CHANNEL), Id::new(500)).await;
     let texts: Vec<_> = earlier.unwrap();
