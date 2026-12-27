@@ -1,5 +1,7 @@
 //! The whole feature against fakes, one journey per test.
 
+mod left;
+
 use super::{
     alerts::{Alerts, Question, Service, Signals, Trouble, Watched},
     messages,

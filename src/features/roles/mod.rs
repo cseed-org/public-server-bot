@@ -2,6 +2,7 @@
 
 mod alerts;
 mod dashboard;
+mod left;
 mod messages;
 mod officers;
 mod review;
@@ -26,6 +27,7 @@ use std::{
 };
 use twilight_model::{
     application::command::{Command, CommandOption, CommandOptionType},
+    gateway::Intents,
     id::{
         Id,
         marker::{ChannelMarker, RoleMarker, UserMarker},
@@ -34,7 +36,10 @@ use twilight_model::{
 
 pub const NAME: &str = "roles";
 
-pub const MIGRATIONS: &[&str] = &[include_str!("0001_requests.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("0001_requests.sql"),
+    include_str!("0002_left.sql"),
+];
 
 /// How far `role_log` was shown to officers.
 const ROLE_LOG_SHOWN: &str = "role-log-shown";
@@ -42,7 +47,8 @@ const ROLE_LOG_SHOWN: &str = "role-log-shown";
 const TICK: Duration = Duration::from_secs(60);
 const LAUNCHPAD_EVERY: i64 = 10 * 60;
 const ROLE_CHECK_EVERY: i64 = 60 * 60;
-const DAY: i64 = 24 * 60 * 60;
+const HOUR: i64 = 60 * 60;
+const DAY: i64 = 24 * HOUR;
 const REVIEW_EVERY: i64 = DAY;
 const REVIEW_RETRY: i64 = 60 * 60;
 /// Sooner after an officer confirmed a list, because that counts for an hour.
@@ -161,6 +167,7 @@ struct Settings {
 struct LastRuns {
     launchpad: Option<i64>,
     role_check: Option<i64>,
+    forget_left: Option<i64>,
 }
 
 struct Roles {
@@ -181,6 +188,11 @@ struct RolesFeature(Arc<Roles>);
 impl Feature for RolesFeature {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    /// Joins and leaves.
+    fn intents(&self) -> Intents {
+        Intents::GUILD_MEMBERS
     }
 
     fn commands(&self) -> Vec<Command> {
@@ -223,19 +235,34 @@ impl Feature for RolesFeature {
         Box::pin(async move {
             match incoming {
                 Incoming::Interaction(press) => self.0.interaction(&press, context).await,
-                _ => Ok(()),
+                Incoming::MemberJoined(joined) => {
+                    self.0.member_joined(joined.member.user.id, context).await
+                }
+                Incoming::MemberLeft(left) => self.0.member_left(left.user.id, context).await,
+                Incoming::MemberUpdated(_) | Incoming::Mention(_) => Ok(()),
             }
         })
     }
 
     fn tasks(&self, context: &Context) -> Vec<Boxed<'static, ()>> {
         let (roles, context) = (self.0.clone(), context.clone());
-        vec![Box::pin(async move {
+        // Apart from the rest, because asking Discord about many people can take minutes.
+        let (roles_left, context_left) = (roles.clone(), context.clone());
+        let left = async move {
             loop {
-                roles.tick(&context).await;
+                roles_left.look_after_left(&context_left).await;
                 tokio::time::sleep(TICK).await;
             }
-        })]
+        };
+        vec![
+            Box::pin(left),
+            Box::pin(async move {
+                loop {
+                    roles.tick(&context).await;
+                    tokio::time::sleep(TICK).await;
+                }
+            }),
+        ]
     }
 }
 
@@ -253,6 +280,11 @@ impl Roles {
 
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets what the bot remembers about this person outside the database.
+    fn stop_waiting(&self, person: Id<UserMarker>) {
+        self.waiting().retain(|(waiting, _), _| *waiting != person);
     }
 
     /// Whether a job is due, noting that it runs now if so.

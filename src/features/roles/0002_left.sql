@@ -1,0 +1,6 @@
+-- People who left the server and about whom the bot still stores something. 30 days after `left_at`
+-- it deletes that, this row included.
+CREATE TABLE roles_left (
+    discord_id INTEGER PRIMARY KEY,
+    left_at INTEGER NOT NULL
+) STRICT;

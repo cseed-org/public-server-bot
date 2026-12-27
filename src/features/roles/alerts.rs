@@ -37,11 +37,12 @@ pub enum Service {
     MentorRole,
     MembershipList,
     LaunchpadList,
+    ServerList,
     Threads,
 }
 
 impl Service {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Discord,
         Self::People,
         Self::Email,
@@ -54,6 +55,7 @@ impl Service {
         Self::MentorRole,
         Self::MembershipList,
         Self::LaunchpadList,
+        Self::ServerList,
         Self::Threads,
     ];
 
@@ -72,6 +74,7 @@ impl Service {
             Self::MentorRole => "The Launchpad mentor role",
             Self::MembershipList => "The membership list",
             Self::LaunchpadList => "The Launchpad list",
+            Self::ServerList => "The list of people in the server",
             Self::Threads => "Answering mentions in threads",
         }
     }
@@ -91,7 +94,7 @@ pub struct Trouble {
 pub struct Question {
     /// The action of the button that says it is right.
     pub accept: String,
-    /// How many people would then be put up for review.
+    /// How many people would then be put up for review, or count as having left the server.
     pub people: i64,
 }
 

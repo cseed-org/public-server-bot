@@ -95,7 +95,7 @@ impl Roles {
             }
             Some(Action::Forget(person)) => {
                 let forgotten = state::forget(&context.store, person).await?;
-                self.waiting().retain(|(waiting, _), _| *waiting != person);
+                self.stop_waiting(person);
                 let text = messages::forgotten(person, &forgotten, self.settings.channel);
                 reply(messages::replace(&text)).await?;
                 self.take_out_of_messages(press, text, context).await?;

@@ -141,11 +141,12 @@ pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {
         trouble.text
     ));
     if let Some(question) = &trouble.question {
-        let _ = write!(
-            message.text,
-            "\nPeople it would put up for review: {}.",
-            question.people
-        );
+        let effect = if service == Service::ServerList {
+            "People whose data would be deleted 30 days later, unless they are back by then"
+        } else {
+            "People it would put up for review"
+        };
+        let _ = write!(message.text, "\n{effect}: {}.", question.people);
         message.components = row(vec![button(
             "The new list is right",
             ButtonStyle::Danger,
@@ -270,6 +271,19 @@ pub fn forgotten(
         }
     }
     message
+}
+
+/// Asks officers to look for messages about someone whose data was deleted because they left.
+pub fn left_unsure(requests: &[i64], channel: Id<ChannelMarker>) -> Outgoing {
+    let mut message = format!(
+        "Someone left 30 days ago, so the bot deleted what it stored about them. Discord did not \
+         confirm every message about them. Search <#{channel}> for these requests, and delete by \
+         hand what still names them:"
+    );
+    for request in requests.iter().take(LINKS) {
+        let _ = write!(message, " {request}");
+    }
+    text(message)
 }
 
 /// More links would not fit in one message.

@@ -480,7 +480,14 @@ async fn members_are_read_from_discord() {
     let rest = rest(&server);
     let person = rest.fetch(Id::new(PERSON)).await.unwrap().unwrap();
     assert_eq!(person.roles, [Id::new(800)]);
-    assert_eq!(rest.fetch(Id::new(401)).await, Ok(None));
+    for code in [10_007, 10_013] {
+        server.answer(("/members/401", 404, error(code)));
+        assert_eq!(rest.fetch(Id::new(401)).await, Ok(None));
+    }
+    // An unknown server, for example, says nothing about the person.
+    server.answer(("/members/401", 404, error(10_004)));
+    let unsure = rest.fetch(Id::new(401)).await;
+    assert!(matches!(unsure, Err(SendError::Refused(_))), "{unsure:?}");
     // A failure must not look like someone who left.
     server.answer(("/members/402", 500, error(0)));
     let failed = rest.fetch(Id::new(402)).await;

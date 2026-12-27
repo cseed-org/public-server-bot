@@ -310,7 +310,7 @@ impl Roles {
         Ok(true)
     }
 
-    fn list_trouble(&self, list: Service, text: &'static str, question: Option<Question>) {
+    pub(super) fn list_trouble(&self, list: Service, text: &'static str, question: Option<Question>) {
         let trouble = Trouble {
             text,
             lasting: true,
@@ -379,10 +379,11 @@ pub const fn service(list: List) -> Service {
     match list {
         List::Members => Service::MembershipList,
         List::Launchpad => Service::LaunchpadList,
+        List::Server => Service::ServerList,
     }
 }
 
-fn count(length: usize) -> i64 {
+pub fn count(length: usize) -> i64 {
     length.try_into().unwrap_or(i64::MAX)
 }
 
@@ -391,17 +392,28 @@ async fn find_members(
     wanted: &BTreeSet<Id<UserMarker>>,
 ) -> Result<BTreeMap<Id<UserMarker>, Member>, SendError> {
     let mut found = BTreeMap::new();
+    read_members(context, |member| {
+        if wanted.contains(&member.user.id) {
+            found.insert(member.user.id, member);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+/// Reads the list of the server's members to its end, or fails.
+pub async fn read_members(
+    context: &Context,
+    mut each: impl FnMut(Member),
+) -> Result<(), SendError> {
     let mut after = None;
     loop {
         let page = context.members.page(after).await?;
         let last = page.iter().map(|member| member.user.id).max();
         if last <= after {
-            return Ok(found);
+            return Ok(());
         }
         after = last;
-        let wanted = page
-            .into_iter()
-            .filter(|member| wanted.contains(&member.user.id));
-        found.extend(wanted.map(|member| (member.user.id, member)));
+        page.into_iter().for_each(&mut each);
     }
 }

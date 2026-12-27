@@ -10,7 +10,7 @@ use twilight_model::id::{
 
 /// A press that was never finished, because the bot stopped, blocks its request for this long.
 /// Longer than the dispatcher lets a handler run.
-const CLAIM_SECONDS: i64 = 5 * 60;
+pub const CLAIM_SECONDS: i64 = 5 * 60;
 
 const HELP_WINDOW: i64 = 30 * 24 * 60 * 60;
 const HELP_REQUESTS: i64 = 3;
@@ -177,6 +177,8 @@ pub async fn reviews(store: &Store, role: Id<RoleMarker>) -> Result<Reviews, Fai
 pub enum List {
     Members,
     Launchpad,
+    /// Everyone in the Discord server.
+    Server,
 }
 
 impl List {
@@ -184,11 +186,12 @@ impl List {
         match self {
             Self::Members => "members",
             Self::Launchpad => "launchpad",
+            Self::Server => "server",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Members, Self::Launchpad]
+        [Self::Members, Self::Launchpad, Self::Server]
             .into_iter()
             .find(|list| list.name() == name)
     }
@@ -198,6 +201,7 @@ impl List {
         match self {
             Self::Members => "members-checked",
             Self::Launchpad => "launchpad-checked",
+            Self::Server => "server-checked",
         }
     }
 }
@@ -773,9 +777,22 @@ pub struct Forgotten {
 /// about a person calls their Discord ID `discord_id`. A table whose name ends in `_met` holds only
 /// the IDs of people the bot has met, and is kept.
 pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, Failure> {
+    let forgotten = forget_if(store, person, |_| Ok(true)).await?;
+    Ok(forgotten.unwrap_or_default())
+}
+
+/// The same, but only if `condition` holds at that moment.
+pub async fn forget_if(
+    store: &Store,
+    person: Id<UserMarker>,
+    condition: impl FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
+) -> Result<Option<Forgotten>, Failure> {
     let forgotten = store
         .call(move |db| {
             let transaction = db.transaction()?;
+            if !condition(&transaction)? {
+                return Ok(None);
+            }
             // Tables may refer to each other, so check that only at the end.
             transaction.pragma_update(None, "defer_foreign_keys", true)?;
             let forgotten = delete_person(&transaction, stored(person))?;
@@ -783,7 +800,7 @@ pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, 
             // Otherwise the rows stay readable in the write-ahead log for a while. This can fail
             // while a backup runs; the log is then cleared later.
             let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-            Ok(forgotten)
+            Ok(Some(forgotten))
         })
         .await?;
     Ok(forgotten)
