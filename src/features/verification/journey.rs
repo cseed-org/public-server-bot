@@ -446,7 +446,8 @@ impl Verification {
     async fn report_deleted_meanwhile(&self, context: &Context) {
         let text = "An officer deleted someone's data just as the bot was giving them the Member \
                     role, so they may have the role now. The bot no longer knows who it was. \
-                    Please check in Discord whoever was deleted last.";
+                    Please check in Discord the people whose data was deleted in the last few \
+                    minutes.";
         let notice = ui::message(text, &[]);
         if let Err(error) = context.outbound.officer_notice(&notice).await {
             tracing::error!("officers were not told to check a deleted person's role: {error}");
