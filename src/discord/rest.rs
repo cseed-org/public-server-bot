@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
@@ -180,21 +180,38 @@ impl Rest {
 
     async fn create(
         &self,
-        channel: Id<ChannelMarker>,
+        to: Id<ChannelMarker>,
         reply_to: Option<Id<MessageMarker>>,
         message: &Outgoing,
-    ) -> Result<(), SendError> {
-        let mut request = self
-            .client
-            .create_message(channel)
-            .content(&message.text)
-            .components(&message.components);
+        marker: Option<u64>,
+    ) -> Result<Id<MessageMarker>, SendError> {
+        // twilight has no `enforce_nonce`, and ignores all its other fields when given a body.
+        let mut body = json!({
+            "content": message.text,
+            "components": message.components,
+            "allowed_mentions": AllowedMentions::default(),
+        });
         if let Some(reply_to) = reply_to {
             // If that message is gone by now, this is posted without the reference.
-            request = request.reply(reply_to).fail_if_not_exists(false);
+            body["message_reference"] = json!({
+                "message_id": reply_to,
+                "fail_if_not_exists": false,
+            });
         }
-        request.await.map_err(|error| send_error(&error))?;
-        Ok(())
+        if let Some(marker) = marker {
+            body["nonce"] = marker.into();
+            body["enforce_nonce"] = true.into();
+        }
+        let sent = self
+            .client
+            .create_message(to)
+            .payload_json(body.to_string().as_bytes())
+            .await
+            .map_err(|error| send_error(&error))?
+            .model()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        Ok(sent.id)
     }
 
     /// The bot's own ID, which never changes.
@@ -322,7 +339,7 @@ impl DirectMessages for Rest {
                 .model()
                 .await
                 .map_err(|_| UNREADABLE)?;
-            self.create(channel.id, None, message).await
+            self.create(channel.id, None, message, None).await.map(drop)
         })
     }
 }
@@ -334,17 +351,42 @@ impl ChannelMessages for Rest {
         reply_to: Option<Id<MessageMarker>>,
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
-        Box::pin(self.create(channel, reply_to, message))
+        Box::pin(async move {
+            self.create(channel, reply_to, message, None)
+                .await
+                .map(drop)
+        })
     }
 }
 
+const NO_CHANNEL: SendError = SendError::Refused("the officer channel is not set up");
+
 impl OfficerNotices for Rest {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+        marker: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
-            let channel = self
-                .officer_channel
-                .ok_or(SendError::Refused("the officer channel is not set up"))?;
-            self.create(channel, None, message).await
+            let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
+            self.create(channel, None, message, marker).await
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
+            self.client
+                .update_message(channel, notice)
+                .content(Some(&message.text))
+                .components(Some(&message.components))
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
         })
     }
 }

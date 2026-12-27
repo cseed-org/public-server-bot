@@ -9,7 +9,11 @@ use crate::{
 };
 use rusqlite::params;
 use secrecy::SecretString;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::{Component, MessageFlags},
@@ -117,7 +121,19 @@ pub trait Nicknames: Send + Sync {
 }
 
 pub trait OfficerNotices: Send + Sync {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
+    /// Returns the new message's ID. For a few minutes after a message with a `marker`, another
+    /// try with the same one posts nothing and returns the first message's ID.
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+        marker: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>>;
+    /// Replaces an earlier notice.
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
 }
 
 /// Which memberships still exist.
@@ -325,8 +341,47 @@ impl Outbound {
     }
 
     pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {
-        self.send("an officer notice", || {
-            self.senders.officers.notify(message)
+        Ok(match self.post_notice(message, None).await? {
+            Some(_) => Sent::Yes,
+            None => Sent::Practice,
+        })
+    }
+
+    /// An officer notice that may have to be changed later. Returns its ID, or `None` in
+    /// practice mode. If Discord's answer is lost, trying again within a few minutes with the same
+    /// `marker` does not post it twice.
+    pub async fn officer_question(
+        &self,
+        message: &Outgoing,
+        marker: u64,
+    ) -> Result<Option<Id<MessageMarker>>, SendError> {
+        self.post_notice(message, Some(marker)).await
+    }
+
+    async fn post_notice(
+        &self,
+        message: &Outgoing,
+        marker: Option<u64>,
+    ) -> Result<Option<Id<MessageMarker>>, SendError> {
+        let id = OnceLock::new();
+        let _ = self
+            .send("an officer notice", || {
+                Box::pin(async {
+                    let _ = id.set(self.senders.officers.notify(message, marker).await?);
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok(id.into_inner())
+    }
+
+    pub async fn edit_officer_notice(
+        &self,
+        notice: Id<MessageMarker>,
+        message: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        self.send("a change to an officer notice", || {
+            self.senders.officers.edit(notice, message)
         })
         .await
     }

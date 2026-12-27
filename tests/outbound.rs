@@ -75,6 +75,11 @@ async fn practice_mode_changes_nothing_outside() {
         Ok(Sent::Practice)
     );
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
+    assert_eq!(outbound.officer_question(&note(), 7).await, Ok(None));
+    assert_eq!(
+        outbound.edit_officer_notice(Id::new(500), &note()).await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
     // Reading is allowed, so officers hear about a wrong role before practice mode ends.
     assert_eq!(outbound.check_role(CHANGE.role).await, Ok(()));
@@ -143,11 +148,15 @@ async fn messages_go_out_without_pings() {
             json!({"id": "301", "type": 1}),
         ),
         ("POST /api/v10/channels/", 200, message("", &[])),
+        ("PATCH /api/v10/channels/", 200, message("", &[])),
     ])
     .await;
     let rest = rest(&server);
     rest.send(Id::new(PERSON), &note()).await.unwrap();
-    rest.notify(&note()).await.unwrap();
+    assert_eq!(rest.notify(&note(), None).await, Ok(Id::new(500)));
+    OfficerNotices::edit(&rest, Id::new(500), &note())
+        .await
+        .unwrap();
     let requests = server.requests();
     let lines: Vec<_> = requests
         .iter()
@@ -159,6 +168,7 @@ async fn messages_go_out_without_pings() {
             "POST /api/v10/users/@me/channels",
             "POST /api/v10/channels/301/messages",
             "POST /api/v10/channels/300/messages",
+            "PATCH /api/v10/channels/300/messages/500",
         ]
     );
     for request in &requests[1..] {
@@ -187,10 +197,32 @@ async fn a_channel_message_can_reply_without_a_ping() {
     // The person may have deleted the message by now.
     assert_eq!(reference["fail_if_not_exists"], false);
     for body in bodies {
+        assert_eq!(body["content"], "hello @everyone");
+        assert!(body.get("nonce").is_none(), "{body}");
         let allowed = &body["allowed_mentions"];
         assert_eq!(allowed["parse"], json!([]), "{body}");
         // Without this, a reply pings its author.
         assert_ne!(allowed["replied_user"], true, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_nonce_asks_discord_not_to_post_twice() {
+    let server = FakeHttp::start(vec![("/messages", 200, message("", &[]))]).await;
+    let rest = rest(&server);
+    rest.notify(&note(), Some(7)).await.unwrap();
+    rest.notify(&note(), None).await.unwrap();
+    let bodies: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["nonce"], 7);
+    assert_eq!(bodies[0]["enforce_nonce"], true);
+    assert_eq!(bodies[1].get("nonce"), None);
+    for body in bodies {
+        assert_eq!(body["content"], "hello @everyone");
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
     }
 }
 
@@ -206,7 +238,7 @@ async fn failures_say_whether_to_try_again() {
     }
     let notify = async |status, body| {
         let server = FakeHttp::start(vec![("/channels/", status, body)]).await;
-        rest(&server).notify(&note()).await.unwrap_err()
+        rest(&server).notify(&note(), None).await.unwrap_err()
     };
     assert!(matches!(
         notify(403, error(50_013)).await,
@@ -226,7 +258,7 @@ async fn failures_say_whether_to_try_again() {
     );
     let nowhere = Rest::new(&TOKEN.into(), Id::new(GUILD), None, Some("127.0.0.1:9"));
     assert!(matches!(
-        nowhere.notify(&note()).await,
+        nowhere.notify(&note(), None).await,
         Err(SendError::Refused(_))
     ));
     assert!(matches!(
@@ -479,7 +511,9 @@ async fn interactions_are_answered_without_pings() {
     for response in [response(ChannelMessageWithSource, private), asks_to_ping] {
         rest.respond(&press, &response).await.unwrap();
     }
-    rest.edit(&press, &note()).await.unwrap();
+    InteractionReplies::edit(&rest, &press, &note())
+        .await
+        .unwrap();
     let requests = server.requests();
     assert!(requests[0].line.contains("/interactions/700/"));
     assert!(requests[2].line.contains("/webhooks/101/"));
