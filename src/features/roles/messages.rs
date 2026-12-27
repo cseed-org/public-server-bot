@@ -84,7 +84,8 @@ fn question(request: &Request) -> String {
                 .find(|(code, _)| *code == request.reason);
             let reason = known.unwrap_or(&HELP_REASONS[0]).1;
             let membership = if request.linked {
-                "This account is linked to a membership."
+                "This account was linked to a membership earlier. The bot has not checked whether \
+                 it is still valid."
             } else {
                 "This request does not prove a membership."
             };

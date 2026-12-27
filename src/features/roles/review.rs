@@ -105,6 +105,9 @@ impl Roles {
         let list = self.dashboard.launchpad().await;
         self.signals.note(Service::Dashboard, &list);
         let Ok(list) = list else { return Ok(()) };
+        if !list.is_empty() {
+            state::launchpad_has_people(&context.store).await?;
+        }
         let people = list.iter().map(|(person, _)| *person).collect();
         let Some(members) = self.members_among(context, people).await else {
             return Ok(());
@@ -250,8 +253,8 @@ impl Roles {
         let Some(members) = self.members_among(context, known.collect()).await else {
             return Ok(false);
         };
-        let before = state::last_total(store, list).await?.unwrap_or(total);
-        let mut doubtful = sharp_drop(before, total);
+        let last = state::last_total(store, list).await?;
+        let mut doubtful = sharp_drop(last.unwrap_or(total), total);
         let mut nobody_has_a_role = true;
         let mut gone = Vec::new();
         let all_roles: Vec<_> = roles.iter().map(|listed| listed.role).collect();
@@ -276,9 +279,14 @@ impl Roles {
                     reason: listed.reason,
                 })
                 .collect();
-            // An empty list also decides about those who are up for review without an officer's yes
-            // to a list.
-            if new.is_empty() && (total > 0 || reviews.unconfirmed == 0) {
+            // An empty list also decides about those who are up for review already: Remove trusts it
+            // from now on. An officer's yes to an earlier list does not cover that.
+            let undecided = if last == Some(0) {
+                reviews.unconfirmed
+            } else {
+                reviews.open
+            };
+            if new.is_empty() && (total > 0 || undecided == 0) {
                 continue;
             }
             // Those already up for review count too, so that a list that shrinks a little every

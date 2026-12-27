@@ -144,6 +144,8 @@ pub struct Reviews {
     /// People about whom a review is open, or was answered with Keep. They are not asked about
     /// again.
     pub people: BTreeSet<Id<UserMarker>>,
+    /// How many are not decided yet.
+    pub open: i64,
     /// How many are open that no officer had confirmed the list for.
     pub unconfirmed: i64,
 }
@@ -164,8 +166,15 @@ pub async fn reviews(store: &Store, role: Id<RoleMarker>) -> Result<Reviews, Fai
                 [stored(role)],
                 |row| row.get(0),
             )?;
+            let open = db.query_row(
+                "SELECT count(*) FROM roles_requests WHERE kind = 'review' AND role_id = ?1
+                 AND status IN ('open', 'claimed')",
+                [stored(role)],
+                |row| row.get(0),
+            )?;
             Ok(Reviews {
                 people,
+                open,
                 unconfirmed,
             })
         })
@@ -234,6 +243,26 @@ pub async fn last_total(store: &Store, list: List) -> Result<Option<i64>, Failur
         })
         .await?;
     Ok(total.flatten())
+}
+
+/// Notes that the Launchpad list has people on it. If it was empty before, that no longer counts as
+/// right, and the review is due at once: it closes the reviews of people who are back.
+pub async fn launchpad_has_people(store: &Store) -> Result<(), Failure> {
+    let list = List::Launchpad;
+    store
+        .call(move |db| {
+            let transaction = db.transaction()?;
+            let was_empty = transaction.execute(
+                "UPDATE roles_lists SET total = NULL WHERE name = ?1 AND total = 0",
+                [list.name()],
+            )?;
+            if was_empty == 1 {
+                transaction.execute("DELETE FROM roles_state WHERE name = ?1", [list.checked()])?;
+            }
+            transaction.commit()
+        })
+        .await?;
+    Ok(())
 }
 
 /// Asks officers whether a list that looks wrong is right. Returns the question's number, or

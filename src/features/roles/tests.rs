@@ -1201,6 +1201,7 @@ async fn other_features_services_are_watched() {
         Service::Email,
         Service::Membership,
         Service::MembershipCheck,
+        Service::MemberName,
     ];
     assert_eq!(alerts.failing(), failing);
     assert!(!format!("{:?}", fakes.world.effects()).contains("example.com"));
@@ -2328,7 +2329,8 @@ async fn an_empty_membership_list_has_no_button() {
 
 #[tokio::test]
 async fn a_help_request_says_whether_the_account_is_linked() {
-    const LINKED: &str = "This account is linked to a membership.";
+    const LINKED: &str = "This account was linked to a membership earlier. The bot has \
+                          not checked whether it is still valid.";
     const NO_PROOF: &str = "This request does not prove a membership.";
     for (linked, said, unsaid) in [(true, LINKED, NO_PROOF), (false, NO_PROOF, LINKED)] {
         let rig = Rig::new(builders([])).await;
@@ -2348,7 +2350,7 @@ async fn a_help_request_says_whether_the_account_is_linked() {
     }
 }
 
-/// The website answers everything except which memberships still exist.
+/// The website answers only who has an email address.
 struct HalfDown(Arc<FakeWorld>);
 
 impl MemberLookup for HalfDown {
@@ -2363,9 +2365,28 @@ impl MemberLookup for HalfDown {
         Box::pin(async { Err(SendError::Refused("synthetic")) })
     }
 
-    fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
-        self.0.display_name(id)
+    fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(SendError::Refused("synthetic")) })
     }
+}
+
+#[tokio::test]
+async fn a_verification_does_not_solve_the_failing_name_lookup() {
+    let mut rig = Rig::new(builders([])).await;
+    let lookup = Watched::<dyn MemberLookup> {
+        inner: Arc::new(HalfDown(rig.fakes.world.clone())),
+        signals: rig.roles.signals.clone(),
+    };
+    rig.fakes.context.member_lookup = Arc::new(lookup);
+    for _ in 0..12 {
+        let lookup = rig.fakes.context.member_lookup.clone();
+        lookup.find(&"someone@example.com".into()).await.unwrap();
+        rig.minutes(5).await;
+        lookup.display_name("m-1").await.unwrap_err();
+        rig.minutes(55).await;
+    }
+    assert_eq!(rig.notices_with("Problem: The website"), 1);
+    assert_eq!(rig.notices_with("Solved"), 0);
 }
 
 #[tokio::test]
@@ -2557,6 +2578,80 @@ async fn a_much_shorter_membership_list_is_questioned_whoever_has_the_role() {
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
     assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+}
+
+#[tokio::test]
+async fn an_empty_list_is_questioned_while_confirmed_reviews_are_open() {
+    let rig = Rig::new(builders(1..=3)).await;
+    rig.give(1..=3, BUILDER).await;
+    rig.join(1, &[]);
+    rig.list(builders([1]));
+    rig.next_day().await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, ["review 2 open", "review 3 open"]);
+    // A fault, and nobody new is missing.
+    rig.list(builders([]));
+    rig.next_day().await;
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes().len(), 3, "nobody loses a role");
+    // If it is right, one yes is enough.
+    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.minutes(1).await;
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes()[3..], [(2, BUILDER, RoleAction::Remove)]);
+    let asked = rig.notices_with("It is empty");
+    for _ in 0..3 {
+        rig.next_day().await;
+    }
+    assert_eq!(rig.notices_with("It is empty"), asked);
+}
+
+/// Three builders are up for review, because an officer confirmed that the list is empty.
+async fn confirmed_empty_list() -> Rig {
+    let rig = Rig::new(builders(1..=3)).await;
+    rig.give(1..=3, BUILDER).await;
+    rig.list(builders([]));
+    rig.next_day().await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 3);
+    rig
+}
+
+#[tokio::test]
+async fn reviews_close_soon_after_the_list_is_back() {
+    let rig = confirmed_empty_list().await;
+    rig.list(builders([1, 2]));
+    rig.minutes(11).await;
+    let now = ["review 1 closed", "review 2 closed", "review 3 open"];
+    assert_eq!(rig.requests().await, now);
+}
+
+#[tokio::test]
+async fn an_empty_list_is_not_trusted_after_the_list_was_back() {
+    let rig = confirmed_empty_list().await;
+    rig.list(builders(1..=3));
+    // Only the job that gives roles. The review may not get through.
+    let context = &rig.fakes.context;
+    rig.roles.give_launchpad_roles(context).await.unwrap();
+    rig.list(builders([]));
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes().len(), 3, "nobody loses a role");
+}
+
+#[tokio::test]
+async fn a_confirmation_does_not_cover_a_shorter_list() {
+    let rig = eight_missing().await;
+    rig.press(&officer("accept:members:1")).await.unwrap();
+    // The same people are missing, and one who never linked an account.
+    rig.lapse("m-100");
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
 }
 
 // Registration.
