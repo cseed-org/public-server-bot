@@ -49,6 +49,8 @@ impl Config {
             ..Registry::default()
         };
         features::register(&mut reader, &mut registry);
+        reader.same_role("VERIFICATION_MEMBER_ROLE_ID", "ROLES_MEMBER_ID");
+        reader.same_role("VERIFICATION_OFFICER_ROLE_ID", "ROLES_OFFICER_ID");
         match (discord_token, guild_id) {
             (Some(discord_token), Some(guild_id)) if reader.problems.is_empty() => {
                 let config = Self {
@@ -79,6 +81,10 @@ pub fn health_file(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
 pub struct ConfigError(Vec<(&'static str, &'static str)>);
 
 impl ConfigError {
+    pub(crate) fn problems(&self) -> &[(&'static str, &'static str)] {
+        &self.0
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -147,6 +153,16 @@ impl<'a> Reader<'a> {
                 .ok_or("must be a Discord ID, digits only"),
         };
         result.map_err(|problem| self.problem(name, problem)).ok()
+    }
+
+    /// Two features that each name a role must mean the same one, if both are set up.
+    fn same_role(&mut self, name: &'static str, other: &str) {
+        let read = |name| self.text(name)?.parse::<u64>().ok();
+        if let (Some(one), Some(two)) = (read(name), read(other))
+            && one != two
+        {
+            self.problem(name, "must be the same role as the one for the roles feature");
+        }
     }
 
     /// Only an exact `false` turns practice mode off; a typo must not.
@@ -223,6 +239,20 @@ mod tests {
         ];
         settings.extend(extra);
         load(&settings)
+    }
+
+    #[test]
+    fn features_that_share_a_role_must_agree() {
+        for (one, two) in [
+            ("VERIFICATION_MEMBER_ROLE_ID", "ROLES_MEMBER_ID"),
+            ("VERIFICATION_OFFICER_ROLE_ID", "ROLES_OFFICER_ID"),
+        ] {
+            let differs = format!("{one} must be the same role");
+            let error = load_with(&[(one, "5"), (two, "6")]).unwrap_err();
+            assert!(error.to_string().contains(&differs), "{error}");
+            let error = load_with(&[(one, "5"), (two, "5")]).unwrap_err();
+            assert!(!error.to_string().contains(&differs), "{error}");
+        }
     }
 
     #[test]

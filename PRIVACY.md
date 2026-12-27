@@ -19,6 +19,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 | That you entered the right code for a membership that is linked to another account | So that officers can help you | 30 days, or until you leave the server |
 | Each time you @mention the bot in a channel where officers turned on its answers: your Discord ID, the ID of your message, the time, and whether the bot said that you ask too often. Not what you asked | To limit how often the bot answers | About a day. If officers turn the answers off before that, until they turn them on again or delete it |
 | Each time you press a button under such an answer: your Discord ID, the ID of the press, the time, and whether the bot said that you press too often. Not which button | To limit how often the bot answers | The same |
+| If owners list you in the dashboard as someone who may see the officer channel: your Discord ID | To check that nobody else can see that channel | Until they take you off the list |
 
 "Scrambled" means that the bot stores a code made from the address with a secret key. The key is not in the database. Without it, nobody can turn the code back into your address.
 

@@ -8,11 +8,13 @@ use crate::{
     Boxed,
     clock::Clock,
     config::Reader,
+    dashboard::Dashboard,
     error::{Failure, SendError},
     outbound::{
         ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
     },
     services::Services,
+    settings,
     store::{Migrations, Store},
 };
 use std::{fmt, sync::Arc};
@@ -36,6 +38,7 @@ pub const MIGRATIONS: Migrations<'static> = &[
     (verification::NAME, verification::MIGRATIONS),
     (roles::NAME, roles::MIGRATIONS),
     (mentions::NAME, mentions::MIGRATIONS),
+    (settings::NAME, settings::MIGRATIONS),
 ];
 
 /// Lets every feature read its own settings and register itself.
@@ -64,6 +67,8 @@ pub struct Registry {
     pub thread_alert: Option<ThreadAlert>,
     /// Where officer notices go. Without one, a notice fails with a clear error.
     pub officer_channel: Option<Id<ChannelMarker>>,
+    /// The officer dashboard. If it is set up, owners can change settings there.
+    pub dashboard: Option<Dashboard>,
 }
 
 impl fmt::Debug for Registry {

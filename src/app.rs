@@ -3,11 +3,13 @@
 use crate::{
     config::{self, Config},
     discord::{self, Gateway, GatewayError, rest::Rest},
-    features::{Context, Registry},
+    features::{Context, Feature, Registry},
     health,
     outbound::{self, NotSetUp, Outbound, Senders},
+    settings::{self, Files, Follower},
     store::Store,
 };
+use futures_util::future::Either;
 use std::{
     io::{self, Write as _},
     panic,
@@ -50,12 +52,12 @@ pub(crate) fn hide_panic_text() {
 }
 
 #[allow(clippy::print_stderr)] // Logging starts only once the settings are known.
-pub async fn main(command: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
+pub async fn main(command: Option<&str>, files: Files) -> ExitCode {
     hide_panic_text();
     match command {
         None => {}
         Some("healthcheck") => {
-            return if health::is_healthy(&config::health_file(get)) {
+            return if health::is_healthy(&config::health_file(&*files)) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -66,7 +68,7 @@ pub async fn main(command: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -
             return ExitCode::from(2);
         }
     }
-    let (config, registry) = match Config::load(get) {
+    let (config, registry) = match Config::load(&*files) {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("{error}");
@@ -75,13 +77,18 @@ pub async fn main(command: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -
     };
     // Fails only when logging already runs, as in tests.
     let _ = tracing::subscriber::set_global_default(logging(config.log_level, std::io::stderr));
-    run(config, registry, shutdown()).await
+    run(config, registry, files, vec![], shutdown()).await
 }
 
-/// Runs the bot until `shutdown` resolves or it has to stop.
+/// Runs the bot until `shutdown` resolves or it has to stop. It also stops when the dashboard has
+/// new settings, and Docker then starts it with them.
+///
+/// `config` and `registry` come from `files`. `extra` are features that only tests add.
 pub async fn run(
-    config: Config,
-    registry: Registry,
+    mut config: Config,
+    mut registry: Registry,
+    files: Files,
+    extra: Vec<Arc<dyn Feature>>,
     shutdown: impl Future<Output = ()>,
 ) -> ExitCode {
     tokio::pin!(shutdown);
@@ -92,8 +99,48 @@ pub async fn run(
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(practice_mode = config.practice_mode, features = ?registry, "starting");
+    match settings::claim(&store, config.guild_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::error!(
+                "the database belongs to another server than DISCORD_GUILD_ID names; go back to \
+                 that server's ID, or start with a new database"
+            );
+            return stay_unhealthy(&config, shutdown).await;
+        }
+        Err(error) => {
+            tracing::error!("cannot read which server the database belongs to: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     outbound::install_tls();
+    let mut follower = None;
+    if let Some(dashboard) = registry.dashboard.take() {
+        let services = registry.services.clone();
+        let following = async {
+            let loaded = Follower::load(files, services, dashboard, store.clone()).await;
+            let mut following = loaded.map_err(|error| {
+                tracing::error!("cannot read the settings from the dashboard: {error}");
+            })?;
+            // Before the bot does anything with settings that may be out of date.
+            following.check().await;
+            let loaded = following.settings().map_err(|error| {
+                tracing::error!("{error}");
+            })?;
+            Ok::<_, ()>((following, loaded))
+        };
+        let following = tokio::select! {
+            () = &mut shutdown => return ExitCode::SUCCESS,
+            following = following => following,
+        };
+        let Ok((following, loaded)) = following else {
+            return ExitCode::FAILURE;
+        };
+        (config, registry) = loaded;
+        follower = Some(following);
+    }
+    registry.features.extend(extra);
+    tracing::info!(practice_mode = config.practice_mode, features = ?registry, "starting");
     let discord = Arc::new(Rest::new(
         &config.discord_token,
         config.guild_id,
@@ -112,6 +159,17 @@ pub async fn run(
             tracing::error!("the slash commands could not be set: {error}");
         }
     });
+    let new_settings = match follower {
+        Some(follower) => Either::Left(follower.follow(context.clone())),
+        None => Either::Right(std::future::pending()),
+    };
+    let shutdown = async {
+        tokio::select! {
+            () = &mut shutdown => {}
+            () = new_settings => {}
+        }
+    };
+    tokio::pin!(shutdown);
     let gateway = Gateway {
         token: config.discord_token,
         health_file: config.health_file,
@@ -134,6 +192,15 @@ pub async fn run(
             ExitCode::FAILURE
         }
     }
+}
+
+/// Docker restarts a bot that exits, which cannot help here. Waits until a person stops it.
+async fn stay_unhealthy(config: &Config, shutdown: impl Future<Output = ()>) -> ExitCode {
+    if let Err(error) = health::record(&config.health_file, false) {
+        tracing::warn!(kind = ?error.kind(), "the health file could not be updated");
+    }
+    shutdown.await;
+    ExitCode::FAILURE
 }
 
 fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest>) -> Context {
