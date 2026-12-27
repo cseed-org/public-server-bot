@@ -794,6 +794,41 @@ async fn the_days_emails_are_capped_and_half_is_for_older_accounts() {
     assert!(mailed(&bot.email(PERSON, EMAIL).await).is_some());
 }
 
+/// While it looks up an address, other people use up the day's emails.
+struct Crowded(Store);
+
+impl MemberLookup for Crowded {
+    fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
+        let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00', 1 FROM n";
+        Box::pin(async move {
+            self.0.call(move |db| db.execute_batch(fill)).await.unwrap();
+            Ok(Some("m-1".into()))
+        })
+    }
+
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
+        Box::pin(async { Ok(Existing::default()) })
+    }
+
+    fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn emails_used_up_during_the_lookup_count_too() {
+    let mut bot = Bot::new();
+    bot.fakes.context.member_lookup = Arc::new(Crowded(bot.fakes.context.store.clone()));
+    let sent = bot.email(PERSON, EMAIL).await;
+    assert_eq!(answer(&sent).text, bot.feature.0.texts.code_sent);
+    assert!(mailed(&sent).is_none());
+    assert!(notices(&sent)[0].starts_with("All of"), "{sent:?}");
+    // The code that was not sent can never link the membership.
+    let usable = "SELECT count(*) FROM verification_codes WHERE membership_id IS NOT NULL";
+    assert_eq!(bot.number(usable).await, 0);
+}
+
 #[tokio::test]
 async fn many_wrong_codes_alert_the_officers_once() {
     let bot = Bot::new();
@@ -1550,8 +1585,11 @@ fn bad_settings_are_named() {
 #[tokio::test]
 async fn no_address_or_code_is_logged_or_stored() {
     let logs = Logs::default();
-    let _guard =
-        tracing::subscriber::set_default(app::logging(tracing::Level::DEBUG, logs.clone()));
+    let logging = |logs| tracing::Dispatch::new(app::logging(tracing::Level::DEBUG, logs));
+    // With only one collector, `tracing` turns a log line off for good if another test's thread,
+    // which collects nothing, reaches it first. This check would then miss what the line says.
+    let _second = logging(Logs::default());
+    let _guard = tracing::dispatcher::set_default(&logging(logs.clone()));
     let mut bot = Bot::new();
     bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
     bot.email(PERSON, "nobody@example.com").await;

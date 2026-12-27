@@ -114,6 +114,27 @@ async fn answer(app: &TestApp, count: usize) -> String {
     answer["content"].as_str().unwrap().to_owned()
 }
 
+/// Only the person who pressed sees an answer in a server, and nothing the bot says can ping.
+/// Forms are exempt, because Discord shows them to that person only.
+fn assert_quiet(app: &TestApp) {
+    let opening = app.discord.matching("/callback");
+    let opening: Vec<_> = opening
+        .iter()
+        .map(body)
+        .filter(|r| r["type"] != 9)
+        .collect();
+    assert!(!opening.is_empty());
+    for response in &opening {
+        assert_eq!(response["data"]["flags"], 64, "{response}");
+        assert_eq!(response["data"]["allowed_mentions"]["parse"], json!([]));
+    }
+    for line in [ANSWER_LINE, "/messages"] {
+        for message in app.discord.matching(line).iter().map(body) {
+            assert_eq!(message["allowed_mentions"]["parse"], json!([]), "{message}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_new_member_is_invited_and_verifies_across_restarts() {
     let services = Services::start(json!("m-1")).await;
@@ -177,6 +198,7 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     assert_eq!(app.discord.matching(ROLE_LINE).len(), 1);
     assert_eq!(app.discord.matching(&dm_line()).len(), 1);
     assert_eq!(services.resend.requests().len(), 1);
+    assert_quiet(&app);
     app.assert_private(&[EMAIL, TYPED, "synthetic.person", &code]);
     assert!(app.history_reads().is_empty());
 }
@@ -272,6 +294,7 @@ async fn an_officer_posts_the_button() {
     );
     app.stop().await;
     assert_eq!(app.discord.matching(&channel_line()).len(), 1);
+    assert_quiet(&app);
 }
 
 #[tokio::test]
