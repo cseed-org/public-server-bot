@@ -1,8 +1,14 @@
 //! `SQLite` storage: one connection, owned by one thread, behind an async handle.
 
 use crate::{error::Failure, features};
-use rusqlite::{Connection, OptionalExtension as _, params};
-use std::{fmt, path::Path, thread, time::Duration};
+use rusqlite::{Connection, ErrorCode, OptionalExtension as _, params};
+use std::{
+    fmt,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Numbered by position. Add to the end and never edit an old one.
@@ -23,6 +29,51 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 #[derive(Clone, Debug)]
 pub struct Store {
     jobs: mpsc::Sender<Job>,
+    unsaved: Unsaved,
+}
+
+/// Why the last save failed. Empty again once one works.
+#[derive(Clone, Debug, Default)]
+struct Unsaved(Arc<Mutex<Option<&'static str>>>);
+
+impl Unsaved {
+    fn get(&self) -> Option<&'static str> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, reason: Option<&'static str>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = reason;
+    }
+}
+
+/// Why this error means that nothing can be saved, unlike a mistake in one query.
+fn cannot_save(error: &rusqlite::Error) -> Option<&'static str> {
+    match error.sqlite_error_code()? {
+        ErrorCode::DiskFull => Some("the disk is full"),
+        ErrorCode::ReadOnly => Some("it is read-only"),
+        ErrorCode::SystemIoFailure | ErrorCode::CannotOpen => {
+            Some("the disk could not be read or written")
+        }
+        ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => Some("its file is damaged"),
+        _ => None,
+    }
+}
+
+/// Fails unless the database is intact and has room. It writes several pages, because a full disk
+/// can still take a single one, and leaves nothing behind.
+fn try_to_save(db: &mut Connection) -> rusqlite::Result<()> {
+    let state: String = db.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+    if state != "ok" {
+        let damaged = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+        return Err(rusqlite::Error::SqliteFailure(damaged, None));
+    }
+    let transaction = db.transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE health_probe (x);
+         INSERT INTO health_probe VALUES (zeroblob(65536));
+         DROP TABLE health_probe",
+    )?;
+    transaction.commit()
 }
 
 #[derive(Debug)]
@@ -79,7 +130,10 @@ impl Store {
                 }
             })
             .map_err(|_| StoreError::Stopped)?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            unsaved: Unsaved::default(),
+        })
     }
 
     /// Resolves when the database thread has ended, which only a job that panics can cause.
@@ -87,15 +141,26 @@ impl Store {
         self.jobs.closed().await;
     }
 
-    /// Whether the database answers a small query. It waits for the jobs before it, so it can take
-    /// long.
-    pub async fn is_working(&self) -> bool {
-        let query = self.call(|db| {
-            db.query_row("SELECT max(at) FROM identifies", [], |row| {
-                row.get::<_, Option<i64>>(0)
+    /// What is wrong with the database, if anything. It waits for the jobs before it, so it can
+    /// take long.
+    ///
+    /// It only reads, to spare the SD card. But once saving has failed, it tries a small write
+    /// each time until one works, so that the bot also recovers when nothing else writes.
+    pub async fn problem(&self) -> Option<&'static str> {
+        let checked = if self.unsaved.get().is_some() {
+            let unsaved = self.unsaved.clone();
+            self.call(move |db| {
+                try_to_save(db)?;
+                unsaved.set(None);
+                Ok(())
             })
-        });
-        query.await.is_ok()
+            .await
+        } else {
+            self.call(|db| db.query_row("SELECT max(at) FROM identifies", [], |_| Ok(())))
+                .await
+        };
+        let unsaved = self.unsaved.get();
+        unsaved.or_else(|| checked.err().map(|_| "it could not be read"))
     }
 
     /// Runs `work` on the database thread. Keep it short, and use a transaction for several
@@ -105,8 +170,15 @@ impl Store {
         work: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
         let (reply, answer) = oneshot::channel();
+        let unsaved = self.unsaved.clone();
         let job: Job = Box::new(move |connection| {
-            let _ = reply.send(work(connection));
+            let result = work(connection);
+            if let Err(error) = &result
+                && let Some(reason) = cannot_save(error)
+            {
+                unsaved.set(Some(reason));
+            }
+            let _ = reply.send(result);
         });
         self.jobs.send(job).await.map_err(|_| StoreError::Stopped)?;
         Ok(answer.await.map_err(|_| StoreError::Stopped)??)
@@ -264,6 +336,104 @@ mod tests {
         assert!(matches!(died.await, Err(StoreError::Stopped)));
         let next = store.call(|_| Ok(())).await.unwrap_err();
         assert_eq!(next.to_string(), "the database is not running");
+    }
+
+    async fn save(store: &Store) -> Result<usize, StoreError> {
+        let row = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                   VALUES (1, 2, 3, 'add', hex(zeroblob(9000)), 'done')";
+        store.call(move |db| db.execute(row, [])).await
+    }
+
+    /// Runs statements that change how the connection behaves.
+    async fn set(store: &Store, statements: &'static str) {
+        let set = store.call(move |db| {
+            db.prepare(statements)?.query([])?.next()?;
+            Ok(())
+        });
+        set.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_that_cannot_save_is_a_problem_until_it_can() {
+        for (breaks, repairs, reason) in [
+            // No page may be added: the same error as on a full disk.
+            (
+                "PRAGMA max_page_count = 1",
+                "PRAGMA max_page_count = 100000",
+                "the disk is full",
+            ),
+            (
+                "PRAGMA query_only = 1",
+                "PRAGMA query_only = 0",
+                "it is read-only",
+            ),
+        ] {
+            let store = Store::start(prepare(memory(), BASE, &[]).unwrap()).unwrap();
+            assert_eq!(store.problem().await, None);
+            set(&store, breaks).await;
+            assert_eq!(store.problem().await, None, "nothing had to be saved yet");
+            save(&store).await.unwrap_err();
+            for _ in 0..2 {
+                assert_eq!(store.problem().await, Some(reason));
+            }
+            // Nothing else writes.
+            set(&store, repairs).await;
+            assert_eq!(store.problem().await, None, "{reason}");
+            save(&store).await.unwrap();
+            let left = store.call(|db| Ok(tables(db))).await.unwrap();
+            assert!(!left.contains(&"health_probe".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_stays_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot.sqlite3");
+        let store = Store::open(&path).unwrap();
+        for _ in 0..20 {
+            save(&store).await.unwrap();
+        }
+        set(&store, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+        drop(store);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // The last pages hold the rows.
+        let middle = bytes.len() / 2;
+        bytes[middle..].fill(0xAA);
+        std::fs::write(&path, bytes).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        let read = store.call(|db| {
+            db.query_row("SELECT sum(length(reason)) FROM role_log", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        });
+        read.await.unwrap_err();
+        // A write can still work, but that does not repair the file.
+        for _ in 0..2 {
+            assert_eq!(store.problem().await, Some("its file is damaged"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mistake_in_one_query_is_not_a_problem() {
+        let store = Store::start(prepare(memory(), BASE, &[]).unwrap()).unwrap();
+        let mistake = store.call(|db| db.execute("INSERT INTO missing VALUES (1)", []));
+        mistake.await.unwrap_err();
+        assert_eq!(store.problem().await, None);
+    }
+
+    #[tokio::test]
+    async fn checking_a_healthy_database_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("bot.sqlite3")).unwrap();
+        save(&store).await.unwrap();
+        let log = || std::fs::read(dir.path().join("bot.sqlite3-wal")).unwrap();
+        let before = log();
+        assert!(!before.is_empty());
+        for _ in 0..3 {
+            assert_eq!(store.problem().await, None);
+        }
+        assert!(log() == before);
     }
 
     /// Two branches each add a migration. Whichever merges first, both end up applied.

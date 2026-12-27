@@ -2791,7 +2791,10 @@ async fn a_full_disk_is_never_taken_for_success() {
         let (_, text, private) = rig.last_response();
         assert_eq!((text.as_str(), private), (messages::FAILED, true));
     }
+    let full = Some("the disk is full");
+    assert_eq!(store.problem().await, full);
     disk.free();
+    assert_eq!(store.problem().await, None);
     assert_eq!(rig.requests().await, ["help 400 open", "help 7 open"]);
     let next = state::next_unposted(&store, now).await.unwrap();
     assert_eq!(next.unwrap().person, Id::new(7));
@@ -2817,6 +2820,7 @@ async fn a_full_disk_is_never_taken_for_success() {
     disk.fill();
     state::clear_log(&store).await;
     assert!(logs.text().contains("may stay in the database's log"));
+    assert_eq!(store.problem().await, full);
 }
 
 // Registration.

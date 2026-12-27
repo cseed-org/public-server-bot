@@ -253,10 +253,10 @@ async fn check_officer_channel(channel: Option<&OfficerChannel>) {
     }
 }
 
-/// Waits, then asks the database whether it works.
-async fn check_database(store: &Store, wait: Duration) -> bool {
+/// Waits, then asks the database what is wrong with it.
+async fn check_database(store: &Store, wait: Duration) -> Option<&'static str> {
     time::sleep(wait).await;
-    store.is_working().await
+    store.problem().await
 }
 
 /// Runs until `shutdown` resolves or the bot has to stop. It only reads events: features handle
@@ -287,8 +287,8 @@ pub async fn run(
     // answer, and only notes when one last came.
     let checking = check_database(&store, gateway.health_interval);
     tokio::pin!(checking);
-    let mut answered = (true, Instant::now());
-    let mut database_works = true;
+    let mut answered = (None, Instant::now());
+    let mut problem = None;
     let officer_channel = context.outbound.officer_channel().cloned();
     let officer_channel = officer_channel.as_deref();
     let watching = check_officer_channel(officer_channel);
@@ -315,8 +315,8 @@ pub async fn run(
                     break Err(GatewayError::Silent);
                 }
             }
-            works = &mut checking => {
-                answered = (works, Instant::now());
+            answer = &mut checking => {
+                answered = (answer, Instant::now());
                 checking.set(check_database(&store, gateway.health_interval));
             }
             () = &mut watching => watching.set(check_officer_channel(officer_channel)),
@@ -353,15 +353,19 @@ pub async fn run(
                 Some(Err(error)) => tracing::warn!("{}", describe(&error)),
             },
         }
-        let works =
-            answered.0 && answered.1.elapsed() < gateway.health_interval * DATABASE_PATIENCE;
-        if database_works && !works {
-            tracing::error!("the database does not answer");
+        let patience = gateway.health_interval * DATABASE_PATIENCE;
+        let late = (answered.1.elapsed() >= patience).then_some("it does not answer");
+        let now_problem = late.or(answered.0);
+        if now_problem != problem {
+            problem = now_problem;
+            match problem {
+                Some(reason) => tracing::error!("the database does not work: {reason}"),
+                None => tracing::info!("the database works again"),
+            }
         }
-        database_works = works;
         let now_healthy = shard.state().is_identified()
             && session.guild_available
-            && database_works
+            && problem.is_none()
             && officer_channel.is_none_or(OfficerChannel::is_private);
         if ticked || now_healthy != healthy {
             healthy = now_healthy;
