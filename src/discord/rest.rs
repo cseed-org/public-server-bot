@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
+use serde_json::json;
 use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
@@ -109,12 +110,22 @@ impl Rest {
         &self,
         to: Id<ChannelMarker>,
         message: &Outgoing,
+        nonce: Option<u64>,
     ) -> Result<Id<MessageMarker>, SendError> {
+        // twilight has no `enforce_nonce`, and ignores all its other fields when given a body.
+        let mut body = json!({
+            "content": message.text,
+            "components": message.components,
+            "allowed_mentions": AllowedMentions::default(),
+        });
+        if let Some(nonce) = nonce {
+            body["nonce"] = nonce.into();
+            body["enforce_nonce"] = true.into();
+        }
         let sent = self
             .client
             .create_message(to)
-            .content(&message.text)
-            .components(&message.components)
+            .payload_json(body.to_string().as_bytes())
             .await
             .map_err(|error| send_error(&error))?
             .model()
@@ -224,7 +235,7 @@ impl DirectMessages for Rest {
                 .model()
                 .await
                 .map_err(|_| UNREADABLE)?;
-            self.post(channel.id, message).await.map(drop)
+            self.post(channel.id, message, None).await.map(drop)
         })
     }
 }
@@ -235,10 +246,11 @@ impl OfficerNotices for Rest {
     fn notify<'a>(
         &'a self,
         message: &'a Outgoing,
+        nonce: Option<u64>,
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
             let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
-            self.post(channel, message).await
+            self.post(channel, message, nonce).await
         })
     }
 

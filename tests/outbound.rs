@@ -65,7 +65,7 @@ async fn practice_mode_changes_nothing_outside() {
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
-    assert_eq!(outbound.officer_question(&note()).await, Ok(None));
+    assert_eq!(outbound.officer_question(&note(), 7).await, Ok(None));
     assert_eq!(
         outbound.edit_officer_notice(Id::new(500), &note()).await,
         Ok(Sent::Practice)
@@ -131,7 +131,7 @@ async fn messages_go_out_without_pings() {
     .await;
     let rest = rest(&server);
     rest.send(Id::new(PERSON), &note()).await.unwrap();
-    assert_eq!(rest.notify(&note()).await, Ok(Id::new(500)));
+    assert_eq!(rest.notify(&note(), None).await, Ok(Id::new(500)));
     OfficerNotices::edit(&rest, Id::new(500), &note())
         .await
         .unwrap();
@@ -156,6 +156,26 @@ async fn messages_go_out_without_pings() {
 }
 
 #[tokio::test]
+async fn a_nonce_asks_discord_not_to_post_twice() {
+    let server = FakeHttp::start(vec![("/messages", 200, message("", &[]))]).await;
+    let rest = rest(&server);
+    rest.notify(&note(), Some(7)).await.unwrap();
+    rest.notify(&note(), None).await.unwrap();
+    let bodies: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["nonce"], 7);
+    assert_eq!(bodies[0]["enforce_nonce"], true);
+    assert_eq!(bodies[1].get("nonce"), None);
+    for body in bodies {
+        assert_eq!(body["content"], "hello @everyone");
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+    }
+}
+
+#[tokio::test]
 async fn failures_say_whether_to_try_again() {
     for (status, code, expected) in [
         (403, 50_007, SendError::Closed),
@@ -167,7 +187,7 @@ async fn failures_say_whether_to_try_again() {
     }
     let notify = async |status, body| {
         let server = FakeHttp::start(vec![("/channels/", status, body)]).await;
-        rest(&server).notify(&note()).await.unwrap_err()
+        rest(&server).notify(&note(), None).await.unwrap_err()
     };
     assert!(matches!(
         notify(403, error(50_013)).await,
@@ -187,7 +207,7 @@ async fn failures_say_whether_to_try_again() {
     );
     let nowhere = Rest::new(&TOKEN.into(), Id::new(GUILD), None, Some("127.0.0.1:9"));
     assert!(matches!(
-        nowhere.notify(&note()).await,
+        nowhere.notify(&note(), None).await,
         Err(SendError::Refused(_))
     ));
     assert!(matches!(

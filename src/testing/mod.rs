@@ -177,6 +177,7 @@ impl OfficerNotices for FakeWorld {
     fn notify<'a>(
         &'a self,
         message: &'a Outgoing,
+        _: Option<u64>,
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         let sent = self.record(Effect::OfficerNotice(message.clone()));
         // Its place among all effects, so that every message has its own ID.

@@ -326,7 +326,10 @@ impl Roles {
         let _one_at_a_time = self.posting.lock().await;
         for request in state::unposted(&context.store, POSTS).await? {
             let message = messages::request(&request);
-            let sent = context.outbound.officer_question(&message).await;
+            let sent = context
+                .outbound
+                .officer_question(&message, request.id.cast_unsigned())
+                .await;
             self.signals.note(Service::Discord, &sent);
             let Ok(Some(message)) = sent else { break };
             let now = context.clock.now();
