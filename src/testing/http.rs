@@ -44,28 +44,9 @@ impl FakeHttp {
         let current = routes.clone();
         tokio::spawn(async move {
             loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let request = read(&mut stream).await;
-                let (status, body) = current
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(route, ..)| request.line.contains(route))
-                    .map_or((404, json!({"code": 0, "message": "synthetic"})), |route| {
-                        (route.1, route.2.clone())
-                    });
-                seen.lock().unwrap().push(request);
-                let body = if body.is_null() {
-                    String::new()
-                } else {
-                    body.to_string()
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} Synthetic\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                // By itself, because a client may keep a connection open without using it.
+                tokio::spawn(answer(stream, seen.clone(), current.clone()));
             }
         });
         Self {
@@ -101,10 +82,42 @@ impl FakeHttp {
     }
 }
 
-async fn read(stream: &mut TcpStream) -> Request {
+async fn answer(
+    mut stream: TcpStream,
+    seen: Arc<Mutex<Vec<Request>>>,
+    routes: Arc<Mutex<Vec<Route>>>,
+) {
+    // The bot gives up a request when it stops.
+    let Some(request) = read(&mut stream).await else {
+        return;
+    };
+    let (status, body) = routes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(route, ..)| request.line.contains(route))
+        .map_or((404, json!({"code": 0, "message": "synthetic"})), |route| {
+            (route.1, route.2.clone())
+        });
+    seen.lock().unwrap().push(request);
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let response = format!(
+        "HTTP/1.1 {status} Synthetic\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+/// `None` if the client closes the connection before the request is complete.
+async fn read(stream: &mut TcpStream) -> Option<Request> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await.unwrap());
+        head.push(stream.read_u8().await.ok()?);
     }
     let head = String::from_utf8(head).unwrap();
     let (line, headers) = head.split_once("\r\n").unwrap();
@@ -114,10 +127,10 @@ async fn read(stream: &mut TcpStream) -> Request {
         .find_map(|header| header.strip_prefix("content-length: "))
         .map_or(0, |length| length.parse().unwrap());
     let mut body = vec![0; length];
-    stream.read_exact(&mut body).await.unwrap();
-    Request {
+    stream.read_exact(&mut body).await.ok()?;
+    Some(Request {
         line: line.trim_end_matches(" HTTP/1.1").to_owned(),
         headers,
         body: String::from_utf8(body).unwrap(),
-    }
+    })
 }

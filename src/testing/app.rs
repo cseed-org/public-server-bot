@@ -196,16 +196,49 @@ impl TestApp {
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
     }
 
+    /// Drops the connection. The bot tries to come back, but Discord does not answer until
+    /// [`Self::reconnect`].
+    pub async fn disconnect(&mut self) {
+        let running = self.running.as_mut().unwrap();
+        running.connection.close(4000).await;
+    }
+
+    pub async fn reconnect(&mut self) {
+        let (connection, _) = within(self.gateway.accept()).await;
+        self.running.as_mut().unwrap().connection = connection;
+        self.event("RESUMED", json!({})).await;
+    }
+
     /// Stops the bot and starts it again a minute later, with the same database.
     pub async fn restart(&mut self) {
+        self.restart_after(60).await;
+    }
+
+    /// The same, after this many seconds. Do not move the clock before a restart: the bot could
+    /// begin what is then due, and be stopped in the middle.
+    pub async fn restart_after(&mut self, seconds: i64) {
         self.stop().await;
-        self.restart_stopped().await;
+        self.clock.advance(seconds);
+        self.run().await;
     }
 
     /// Starts a stopped bot again a minute later, with the same database.
     pub async fn restart_stopped(&mut self) {
         self.clock.advance(60);
         self.run().await;
+    }
+
+    /// Waits until this query on the bot's database finds something. Before a restart, wait for what
+    /// the bot saves after sending: a stop in between makes it send again.
+    pub async fn saved(&self, query: &str) {
+        let database = rusqlite::Connection::open(self.dir.path().join("bot.sqlite3")).unwrap();
+        until(|| database.prepare(query).unwrap().exists([]).unwrap()).await;
+    }
+
+    /// What the container's health check would say.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        health::is_healthy(&self.dir.path().join("health"))
     }
 
     /// Everything logged so far, at the most detailed level.

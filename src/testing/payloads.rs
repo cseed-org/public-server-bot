@@ -85,6 +85,39 @@ pub fn role(id: u64, permissions: u64) -> Value {
     })
 }
 
+/// A text channel of the server. `overwrites` come from [`overwrite`].
+#[must_use]
+pub fn channel(id: u64, overwrites: &[Value]) -> Value {
+    json!({
+        "id": id.to_string(),
+        "type": 0,
+        "guild_id": GUILD.to_string(),
+        "name": format!("channel-{id}"),
+        "position": 1,
+        "permission_overwrites": overwrites,
+        "parent_id": "350",
+    })
+}
+
+/// What a channel allows and denies one role.
+#[must_use]
+pub fn overwrite(role: u64, allow: u64, deny: u64) -> Value {
+    json!({
+        "id": role.to_string(),
+        "type": 0,
+        "allow": allow.to_string(),
+        "deny": deny.to_string(),
+    })
+}
+
+/// The same for one person.
+#[must_use]
+pub fn person_overwrite(person: u64, allow: u64, deny: u64) -> Value {
+    let mut overwrite = overwrite(person, allow, deny);
+    overwrite["type"] = json!(1);
+    overwrite
+}
+
 /// A button press: in the server when `in_server`, else in a DM, where no member is included.
 #[must_use]
 pub fn button_json(custom_id: &str, in_server: bool) -> Value {

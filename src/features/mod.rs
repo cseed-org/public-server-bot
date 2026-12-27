@@ -10,6 +10,7 @@ use crate::{
     config::Reader,
     dashboard::Dashboard,
     error::{Failure, SendError},
+    officer_channel::Audience,
     outbound::{
         ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
     },
@@ -69,6 +70,8 @@ pub struct Registry {
     pub officer_channel: Option<Id<ChannelMarker>>,
     /// The officer dashboard. If it is set up, owners can change settings there.
     pub dashboard: Option<Dashboard>,
+    /// Who may see that channel. Notices are held back while anyone else can.
+    pub officer_audience: Audience,
 }
 
 impl fmt::Debug for Registry {

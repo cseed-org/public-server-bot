@@ -81,7 +81,13 @@ jobs:
             target
           key: test-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: rustup toolchain install
+      - name: Set up a small disk for the full-disk tests
+        run: |
+          sudo mkdir /mnt/small
+          sudo mount -t tmpfs -o size=1m,mode=1777 tmpfs /mnt/small
       - run: cargo test --locked
+        env:
+          SMALL_DISK: /mnt/small
 
   coverage:
     name: test and coverage (amd64)
@@ -107,8 +113,14 @@ jobs:
           curl --fail --silent --show-error --location "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$VERSION/$archive" -o "$RUNNER_TEMP/$archive"
           echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/$archive" -C ~/.cargo/bin cargo-llvm-cov
+      - name: Set up a small disk for the full-disk tests
+        run: |
+          sudo mkdir /mnt/small
+          sudo mount -t tmpfs -o size=1m,mode=1777 tmpfs /mnt/small
       # The fakes in src/testing do not count towards the 85%.
       - run: cargo llvm-cov --locked --ignore-filename-regex 'src/testing/' --fail-under-lines 85
+        env:
+          SMALL_DISK: /mnt/small
 
   image:
     name: image (${{ matrix.arch }})

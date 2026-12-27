@@ -5,6 +5,7 @@ use crate::{
     Boxed,
     clock::Clock,
     error::{Failure, SendError},
+    officer_channel::{HELD_BACK, OfficerChannel},
     store::Store,
 };
 use rusqlite::{Connection, params};
@@ -273,6 +274,26 @@ impl MemberLookup for NotSetUp {
     }
 }
 
+/// What a nonce belongs to. Discord drops a message whose nonce it saw in the last minutes, so no
+/// two kinds may share one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonceFor {
+    Request = 0,
+    SecondAccount = 1,
+    RoleLog = 2,
+    DeletedMeanwhile = 3,
+}
+
+/// The same for every try at one message, and different for one that gets the same `id` after the
+/// database was replaced. `at` must stay the same too.
+#[must_use]
+pub const fn nonce(kind: NonceFor, at: i64, id: i64) -> u64 {
+    // Below 2^53, because JSON readers may lose digits above that.
+    ((kind as u64) << 51)
+        | ((at.cast_unsigned() & 0x7fff_ffff) << 20)
+        | (id.cast_unsigned() & 0xf_ffff)
+}
+
 /// Whether something was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
@@ -300,6 +321,7 @@ pub struct Outbound {
     practice_mode: bool,
     store: Store,
     clock: Arc<dyn Clock>,
+    officer_channel: Option<Arc<OfficerChannel>>,
 }
 
 impl fmt::Debug for Outbound {
@@ -318,6 +340,26 @@ impl Outbound {
             practice_mode,
             store,
             clock,
+            officer_channel: None,
+        }
+    }
+
+    /// Holds officer notices back while this channel is not known to be private.
+    #[must_use]
+    pub fn with_officer_channel(mut self, channel: Arc<OfficerChannel>) -> Self {
+        self.officer_channel = Some(channel);
+        self
+    }
+
+    pub(crate) const fn officer_channel(&self) -> Option<&Arc<OfficerChannel>> {
+        self.officer_channel.as_ref()
+    }
+
+    /// Resolves when officer notices that were held back may go out. Only one job can wait for it.
+    pub async fn officer_channel_opened(&self) {
+        match &self.officer_channel {
+            Some(channel) => channel.opened().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -427,6 +469,8 @@ impl Outbound {
         .await
     }
 
+    /// Fails with [`HELD_BACK`] while others than officers may see the channel. Keep the notice then,
+    /// and try again later.
     pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {
         Ok(match self.post_notice(message, None).await? {
             Some(_) => Sent::Yes,
@@ -434,9 +478,9 @@ impl Outbound {
         })
     }
 
-    /// An officer notice that may have to be changed later. Returns its ID, or `None` in
-    /// practice mode. If Discord's answer is lost, trying again within a few minutes with the same
-    /// `marker` does not post it twice.
+    /// An officer notice that must not come twice, or may have to be changed later. Returns its ID,
+    /// or `None` in practice mode. If Discord's answer is lost, trying again within a few minutes
+    /// with the same `marker` does not post it twice.
     pub async fn officer_question(
         &self,
         message: &Outgoing,
@@ -454,6 +498,10 @@ impl Outbound {
         let _ = self
             .send("an officer notice", || {
                 Box::pin(async {
+                    let channel = self.officer_channel.as_ref();
+                    if channel.is_some_and(|channel| !channel.is_open()) {
+                        return Err(HELD_BACK);
+                    }
                     let _ = id.set(self.senders.officers.notify(message, marker).await?);
                     Ok(())
                 })
@@ -462,6 +510,7 @@ impl Outbound {
         Ok(id.into_inner())
     }
 
+    /// This is not held back: use it only to take text away, as after a deletion.
     pub async fn edit_officer_notice(
         &self,
         notice: Id<MessageMarker>,
@@ -481,13 +530,23 @@ impl Outbound {
 
     /// Changes a role and records it in `role_log`, before and after.
     pub async fn change_role(&self, change: RoleChange) -> Result<Sent, SendError> {
+        self.try_role_change(change, &mut false).await
+    }
+
+    /// The same. Also sets `touched` if the role may have changed, which an error alone does not
+    /// say: Discord's answer can get lost.
+    pub(crate) async fn try_role_change(
+        &self,
+        change: RoleChange,
+        touched: &mut bool,
+    ) -> Result<Sent, SendError> {
         let at = self.clock.now();
         let id = self
             .store
             .call(move |db| log_role_change(db, change, at))
             .await
             .map_err(Failure::from)?;
-        self.logged_role_change(change, id).await
+        self.logged_role_change(change, id, touched).await
     }
 
     /// The same, but only if the change is still `due` when its log entry is written, in one
@@ -508,16 +567,25 @@ impl Outbound {
             Ok(Some(id))
         });
         match logged.await.map_err(Failure::from)? {
-            Some(id) => self.logged_role_change(change, id).await.map(Some),
+            Some(id) => {
+                let sent = self.logged_role_change(change, id, &mut false).await;
+                sent.map(Some)
+            }
             None => Ok(None),
         }
     }
 
-    async fn logged_role_change(&self, change: RoleChange, id: i64) -> Result<Sent, SendError> {
+    async fn logged_role_change(
+        &self,
+        change: RoleChange,
+        id: i64,
+        touched: &mut bool,
+    ) -> Result<Sent, SendError> {
         self.rehearse(change).await;
         let result = self
             .send("a role change", || self.senders.roles.change(change))
             .await;
+        *touched |= !matches!(result, Ok(Sent::Practice) | Err(SendError::Refused(_)));
         let status = match result {
             Ok(Sent::Yes) => "done",
             Ok(Sent::Practice) => "practice",
