@@ -1,0 +1,329 @@
+//! What people press and type: asking for help, and everything officers decide.
+
+use super::{
+    DAY, Roles,
+    alerts::Service,
+    messages,
+    review::{Outcome, change_role, service},
+    state::{self, Decision, Filed, Kind, List, Request},
+};
+use crate::{
+    error::Failure,
+    features::{Context, parse_custom_id},
+    outbound::{Outgoing, RoleAction, RoleChange},
+};
+use twilight_model::{
+    application::interaction::{
+        Interaction, InteractionData, application_command::CommandOptionValue,
+    },
+    http::interaction::InteractionResponse,
+    id::{Id, marker::UserMarker},
+};
+
+pub const SUMMARY: &str = "roles-summary";
+pub const FORGET: &str = "roles-forget";
+
+/// A button's action, read from its `custom_id`. Treat it as something a stranger wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Help(&'static str),
+    Decide(i64, Decision),
+    /// The number of the question about this list.
+    Accept(List, i64),
+    Forget(Id<UserMarker>),
+}
+
+impl Action {
+    pub fn parse(action: &str) -> Option<Self> {
+        let (name, value) = action.split_once(':')?;
+        Some(match name {
+            "help" => Self::Help(messages::help_reason(value)),
+            "yes" => Self::Decide(value.parse().ok()?, Decision::Yes),
+            "no" => Self::Decide(value.parse().ok()?, Decision::No),
+            "accept" => {
+                let (list, question) = value.split_once(':')?;
+                Self::Accept(List::parse(list)?, question.parse().ok()?)
+            }
+            "forget" => Self::Forget(value.parse().ok()?),
+            _ => return None,
+        })
+    }
+}
+
+impl Roles {
+    pub(super) async fn interaction(
+        &self,
+        press: &Interaction,
+        context: &Context,
+    ) -> Result<(), Failure> {
+        let Some(who) = press.author_id() else {
+            return Ok(());
+        };
+        let action = parse_custom_id(press).and_then(|(_, action)| Action::parse(action));
+        if let Some(Action::Help(reason)) = action {
+            return self.help(press, who, reason, context).await;
+        }
+        let reply = async |response: InteractionResponse| {
+            context.interactions.respond(press, &response).await
+        };
+        // Discord sends the presser's current roles with every press.
+        if !self.is_officer(press, context) {
+            reply(messages::private_text(messages::OFFICERS_ONLY)).await?;
+            return Ok(());
+        }
+        match action {
+            Some(Action::Decide(id, decision)) => {
+                self.decide(press, who, id, decision, context).await?;
+            }
+            Some(Action::Accept(list, question)) => {
+                let confirmed =
+                    state::confirm_list(&context.store, list, question, context.clock.now())
+                        .await?;
+                reply(if confirmed {
+                    messages::replace(&format!(
+                        "<@{who}> confirmed the shorter list. The bot checks it again."
+                    ))
+                } else {
+                    messages::private_text(
+                        "The list has changed since this message. The bot checks it again now, \
+                         and asks again if it still looks wrong.",
+                    )
+                })
+                .await?;
+                let mut alerts = self.alerts.lock().await;
+                alerts.answered(service(list), &context.store).await?;
+            }
+            Some(Action::Forget(person)) => {
+                let forgotten = state::forget(&context.store, person).await?;
+                self.waiting().retain(|(waiting, _), _| *waiting != person);
+                let text = messages::forgotten(person, &forgotten, self.settings.channel);
+                reply(messages::replace(&text)).await?;
+                self.take_out_of_messages(press, text, context).await?;
+            }
+            Some(Action::Help(_)) => {}
+            None => self.command(press, context).await?,
+        }
+        Ok(())
+    }
+
+    /// The last part of a deletion. The database is done, so a failure here only adds to `text`,
+    /// the answer that the officer already has.
+    pub(super) async fn take_out_of_messages(
+        &self,
+        press: &Interaction,
+        mut text: String,
+        context: &Context,
+    ) -> Result<(), Failure> {
+        let store = &context.store;
+        let by_hand = self.redact(context).await?;
+        let left = state::redactions(store).await?.len();
+        if left == 0 {
+            return Ok(());
+        }
+        if !by_hand.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&messages::delete_by_hand(context.guild, &by_hand));
+        }
+        if left > by_hand.len() {
+            text.push_str("\n\nSome messages to officers still name them. The bot keeps trying.");
+        }
+        context
+            .interactions
+            .edit(press, &messages::text(text))
+            .await?;
+        for posted in by_hand {
+            state::redacted(store, posted.message).await?;
+        }
+        Ok(())
+    }
+
+    fn is_officer(&self, press: &Interaction, context: &Context) -> bool {
+        press.guild_id == Some(context.guild)
+            && press
+                .member
+                .as_ref()
+                .is_some_and(|member| member.roles.contains(&self.settings.officer))
+    }
+
+    async fn command(&self, press: &Interaction, context: &Context) -> Result<(), Failure> {
+        let Some(InteractionData::ApplicationCommand(command)) = &press.data else {
+            return Err(Failure("a button of the roles feature is not known"));
+        };
+        match command.name.as_str() {
+            SUMMARY => {
+                let since = context.clock.now() - DAY;
+                let counts = state::counts(&context.store, since).await?;
+                let summary = messages::summary(&counts, &self.alerts.lock().await.failing());
+                let response = messages::private(summary);
+                context.interactions.respond(press, &response).await?;
+            }
+            FORGET => {
+                let person = command
+                    .options
+                    .iter()
+                    .find_map(|option| match option.value {
+                        CommandOptionValue::User(person) => Some(person),
+                        _ => None,
+                    });
+                let person = person.ok_or(Failure("a command came without a person"))?;
+                // The dashboard can take longer than Discord waits for a first response.
+                let later = messages::private_later();
+                context.interactions.respond(press, &later).await?;
+                let list = self.dashboard.launchpad().await;
+                self.signals.note(Service::Dashboard, &list);
+                let on_list = list
+                    .ok()
+                    .map(|list| list.iter().any(|(one, _)| *one == person));
+                let question = messages::confirm_forget(person, on_list);
+                context.interactions.edit(press, &question).await?;
+            }
+            _ => return Err(Failure("a command of the roles feature is not known")),
+        }
+        Ok(())
+    }
+
+    /// Anyone may ask, also from a DM. Officers then decide.
+    async fn help(
+        &self,
+        press: &Interaction,
+        who: Id<UserMarker>,
+        reason: &'static str,
+        context: &Context,
+    ) -> Result<(), Failure> {
+        let later = messages::private_later();
+        context.interactions.respond(press, &later).await?;
+        let result = self.file_help(who, reason, context).await;
+        let answer = Outgoing {
+            text: result.unwrap_or(messages::FAILED).to_owned(),
+            components: vec![],
+        };
+        context.interactions.edit(press, &answer).await?;
+        result?;
+        self.post_requests(context).await
+    }
+
+    async fn file_help(
+        &self,
+        who: Id<UserMarker>,
+        reason: &'static str,
+        context: &Context,
+    ) -> Result<&'static str, Failure> {
+        let role = self.settings.member;
+        let Some(member) = context.members.fetch(who).await? else {
+            return Ok("Join the server first, then ask again.");
+        };
+        if member.roles.contains(&role) {
+            return Ok("You already have the Member role.");
+        }
+        let now = context.clock.now();
+        let filed = state::ask_for_help(&context.store, who, role, reason, now).await?;
+        Ok(match filed {
+            Filed::New => {
+                "Officers have your request. If they approve it, you get the Member role."
+            }
+            Filed::AlreadyOpen => "Officers already have your request.",
+            Filed::TooMany => {
+                "You have asked several times this month. Please message an officer instead."
+            }
+        })
+    }
+
+    async fn decide(
+        &self,
+        press: &Interaction,
+        officer: Id<UserMarker>,
+        id: i64,
+        decision: Decision,
+        context: &Context,
+    ) -> Result<(), Failure> {
+        let store = &context.store;
+        let now = context.clock.now();
+        let Some(request) = state::claim(store, id, officer, now).await? else {
+            let answer =
+                messages::private_text("Another officer already handled this, or it was closed.");
+            context.interactions.respond(press, &answer).await?;
+            return Ok(());
+        };
+        let later = messages::replace_later();
+        if let Err(error) = context.interactions.respond(press, &later).await {
+            // Discord told the officer that the press failed, so nothing may happen.
+            state::release(store, id).await?;
+            return Err(error.into());
+        }
+        let result = match decision {
+            Decision::Yes => self.carry_out(&request, context).await,
+            _ => Ok((
+                Decision::No,
+                match request.kind {
+                    Kind::Help => "Denied",
+                    Kind::Review => "Kept",
+                },
+            )),
+        };
+        let changed = matches!(result, Ok((Decision::Yes, _)));
+        let message = match result {
+            Ok((decision, outcome)) => {
+                let text = format!("**{outcome}** by <@{officer}>.");
+                let finished = state::finish(store, id, decision, now).await?;
+                finished.then(|| messages::settled(&request, &text))
+            }
+            Err(problem) => {
+                let released = state::release(store, id).await?;
+                released.then(|| messages::try_again(&request, &format!("Not done: {problem}.")))
+            }
+        };
+        if let Some(message) = message {
+            context.interactions.edit(press, &message).await?;
+            return Ok(());
+        }
+        if state::exists(store, id).await? {
+            // Another officer took it over and settled it.
+            return Ok(());
+        }
+        // The person's data was deleted meanwhile. Delete what this decision stored since, and do
+        // not name them again.
+        state::forget(store, request.person).await?;
+        let message = if changed {
+            messages::redacted_late(id)
+        } else {
+            messages::redacted(id)
+        };
+        context.interactions.edit(press, &message).await?;
+        if let Some(shown) = &press.message {
+            state::redacted(store, shown.id).await?;
+        }
+        Ok(())
+    }
+
+    /// Gives or takes the role. On an error, the request stays open.
+    async fn carry_out(
+        &self,
+        request: &Request,
+        context: &Context,
+    ) -> Result<(Decision, &'static str), Failure> {
+        let (action, reason, done) = match request.kind {
+            Kind::Help => (RoleAction::Add, "approved by an officer", "Approved"),
+            Kind::Review => (RoleAction::Remove, "removed by an officer", "Removed"),
+        };
+        let change = RoleChange {
+            member: request.person,
+            role: request.role,
+            action,
+            reason,
+        };
+        // The list is read once a day, so they may have renewed since.
+        if request.kind == Kind::Review && self.is_back(request, context).await? {
+            return Ok((Decision::Closed, "They are on the list again. Closed"));
+        }
+        if !state::is_claimed(&context.store, request.id).await? {
+            return Ok((Decision::Closed, "Closed"));
+        }
+        match change_role(context, change).await? {
+            Outcome::Changed => Ok((Decision::Yes, done)),
+            Outcome::Already => Ok((Decision::Yes, "Nothing left to change. Closed")),
+            Outcome::Left => Ok((Decision::Closed, "They left the server. Closed")),
+            Outcome::Practice => Err(Failure("practice mode is on")),
+            Outcome::Screening => Err(Failure("they have not finished join screening")),
+        }
+    }
+}

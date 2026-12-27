@@ -7,9 +7,9 @@ use public_server_bot::{
         Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
-        CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
+        BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
         http::FakeHttp,
-        payloads::{application, button, member_json, message, role},
+        payloads::{application, button, member_json, message, role, user},
     },
 };
 use secrecy::ExposeSecret;
@@ -72,7 +72,14 @@ async fn practice_mode_changes_nothing_outside() {
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
+    assert_eq!(outbound.officer_question(&note(), 7).await, Ok(None));
+    assert_eq!(
+        outbound.edit_officer_notice(Id::new(500), &note()).await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
+    // Reading is allowed, so officers hear about a wrong role before practice mode ends.
+    assert_eq!(outbound.check_role(CHANGE.role).await, Ok(()));
     assert_eq!(fakes.world.effects(), []);
     assert_eq!(log_statuses(&fakes).await, ["practice"]);
 }
@@ -136,11 +143,15 @@ async fn messages_go_out_without_pings() {
             json!({"id": "301", "type": 1}),
         ),
         ("POST /api/v10/channels/", 200, message("", &[])),
+        ("PATCH /api/v10/channels/", 200, message("", &[])),
     ])
     .await;
     let rest = rest(&server);
     rest.send(Id::new(PERSON), &note()).await.unwrap();
-    rest.notify(&note()).await.unwrap();
+    assert_eq!(rest.notify(&note(), None).await, Ok(Id::new(500)));
+    OfficerNotices::edit(&rest, Id::new(500), &note())
+        .await
+        .unwrap();
     let requests = server.requests();
     let lines: Vec<_> = requests
         .iter()
@@ -152,6 +163,7 @@ async fn messages_go_out_without_pings() {
             "POST /api/v10/users/@me/channels",
             "POST /api/v10/channels/301/messages",
             "POST /api/v10/channels/300/messages",
+            "PATCH /api/v10/channels/300/messages/500",
         ]
     );
     for request in &requests[1..] {
@@ -188,6 +200,26 @@ async fn a_channel_message_can_reply_without_a_ping() {
 }
 
 #[tokio::test]
+async fn a_nonce_asks_discord_not_to_post_twice() {
+    let server = FakeHttp::start(vec![("/messages", 200, message("", &[]))]).await;
+    let rest = rest(&server);
+    rest.notify(&note(), Some(7)).await.unwrap();
+    rest.notify(&note(), None).await.unwrap();
+    let bodies: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["nonce"], 7);
+    assert_eq!(bodies[0]["enforce_nonce"], true);
+    assert_eq!(bodies[1].get("nonce"), None);
+    for body in bodies {
+        assert_eq!(body["content"], "hello @everyone");
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+    }
+}
+
+#[tokio::test]
 async fn failures_say_whether_to_try_again() {
     for (status, code, expected) in [
         (403, 50_007, SendError::Closed),
@@ -199,7 +231,7 @@ async fn failures_say_whether_to_try_again() {
     }
     let notify = async |status, body| {
         let server = FakeHttp::start(vec![("/channels/", status, body)]).await;
-        rest(&server).notify(&note()).await.unwrap_err()
+        rest(&server).notify(&note(), None).await.unwrap_err()
     };
     assert!(matches!(
         notify(403, error(50_013)).await,
@@ -219,13 +251,47 @@ async fn failures_say_whether_to_try_again() {
     );
     let nowhere = Rest::new(&TOKEN.into(), Id::new(GUILD), None, Some("127.0.0.1:9"));
     assert!(matches!(
-        nowhere.notify(&note()).await,
+        nowhere.notify(&note(), None).await,
         Err(SendError::Refused(_))
     ));
     assert!(matches!(
         nowhere.fetch(Id::new(1)).await,
         Err(SendError::Temporary(_))
     ));
+}
+
+const BOT_ROLE: u64 = 810;
+
+/// A role at this position in the server's list. A higher one ranks above a lower one.
+fn role_at(id: u64, permissions: u64, position: i64) -> Value {
+    let mut role = role(id, permissions);
+    role["position"] = json!(position);
+    role
+}
+
+/// A server with these roles, in which the bot has `BOT_ROLE`.
+async fn server_with(roles: &[Value]) -> FakeHttp {
+    FakeHttp::start(vec![
+        ("GET /api/v10/guilds/200/roles", 200, json!(roles)),
+        ("GET /api/v10/users/@me", 200, user(BOT, true)),
+        (
+            "GET /api/v10/guilds/200/members/100",
+            200,
+            member_json(BOT, &[BOT_ROLE]),
+        ),
+        ("/members/400/roles/", 204, Value::Null),
+    ])
+    .await
+}
+
+const MANAGE_ROLES: u64 = 1 << 28;
+
+fn changes(server: &FakeHttp) -> usize {
+    let requests = server.requests();
+    let changes = requests
+        .iter()
+        .filter(|request| !request.line.starts_with("GET"));
+    changes.count()
 }
 
 /// Every permission that a role from the bot may have, by its bit.
@@ -246,11 +312,8 @@ async fn only_harmless_roles_are_given_out() {
     let ordinary = role(800, HARMLESS.iter().map(|bit| 1 << bit).sum());
     let mixed = role(804, 1 << 10 | 1 << 2);
     roles.extend([ordinary, managed, unreadable, huge, mixed]);
-    let server = FakeHttp::start(vec![
-        ("GET /api/v10/guilds/200/roles", 200, json!(roles)),
-        ("/members/400/roles/", 204, Value::Null),
-    ])
-    .await;
+    roles.push(role_at(BOT_ROLE, MANAGE_ROLES, 5));
+    let server = server_with(&roles).await;
     let rest = rest(&server);
     rest.change(CHANGE).await.unwrap();
     let change = server.wait_for("PUT", 1).await;
@@ -334,6 +397,51 @@ async fn practice_mode_says_when_a_role_would_be_refused() {
 }
 
 #[tokio::test]
+async fn a_role_must_rank_below_the_bot() {
+    let everyone = |permissions| role_at(GUILD, permissions, 0);
+    for (own, permissions, wanted, expected) in [
+        (5, MANAGE_ROLES, 4, Ok(())),
+        // Administrator includes every permission.
+        (5, 1 << 3, 4, Ok(())),
+        (
+            5,
+            MANAGE_ROLES,
+            5,
+            Err("the role is not below the bot's highest role"),
+        ),
+        (
+            5,
+            MANAGE_ROLES,
+            6,
+            Err("the role is not below the bot's highest role"),
+        ),
+        (5, 0, 4, Err("the bot lacks the Manage Roles permission")),
+    ] {
+        let server = server_with(&[
+            everyone(0),
+            role_at(800, 0, wanted),
+            role_at(BOT_ROLE, permissions, own),
+        ])
+        .await;
+        let expected = expected.map_err(SendError::Refused);
+        let rest = rest(&server);
+        assert_eq!(rest.check(CHANGE.role).await, expected);
+        assert_eq!(changes(&server), 0, "a check changes nothing");
+        // It is checked again at every change, because the order can change.
+        assert_eq!(rest.change(CHANGE).await, expected);
+        assert_eq!(changes(&server), usize::from(expected.is_ok()));
+    }
+    // The permission can also come from the role that everyone has.
+    let server = server_with(&[
+        everyone(MANAGE_ROLES),
+        role_at(800, 0, 1),
+        role_at(BOT_ROLE, 0, 5),
+    ])
+    .await;
+    assert_eq!(rest(&server).check(CHANGE.role).await, Ok(()));
+}
+
+#[tokio::test]
 async fn members_are_read_from_discord() {
     let server = FakeHttp::start(vec![
         ("/members/400", 200, member_json(PERSON, &[800])),
@@ -386,7 +494,9 @@ async fn interactions_are_answered_without_pings() {
     for response in [response(ChannelMessageWithSource, private), asks_to_ping] {
         rest.respond(&press, &response).await.unwrap();
     }
-    rest.edit(&press, &note()).await.unwrap();
+    InteractionReplies::edit(&rest, &press, &note())
+        .await
+        .unwrap();
     let requests = server.requests();
     assert!(requests[0].line.contains("/interactions/700/"));
     assert!(requests[2].line.contains("/webhooks/101/"));
