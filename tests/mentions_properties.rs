@@ -95,7 +95,8 @@ proptest! {
         prop_assert_eq!(ask(&shouted), expected);
         let decorated = format!("hey!! {}?!", words.join(" ... "));
         prop_assert_eq!(ask(&decorated), expected);
-        prop_assert_eq!(ask(&format!("{question} <@400>")), None);
+        let about_a_person = format!("{question} <@400>");
+        prop_assert_eq!(ask(&about_a_person), None);
     }
 
     /// Whatever was said before, the result is what the question gives with one program's name

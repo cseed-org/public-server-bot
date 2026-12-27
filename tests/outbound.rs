@@ -3,8 +3,8 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, Mail, MESSAGE_GONE, OfficerNotices,
-        Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
+        ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, MESSAGE_GONE, Mail,
+        OfficerNotices, Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -16,8 +16,8 @@ use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tracing::Level;
 use twilight_model::{
-    guild::Permissions,
     channel::message::{AllowedMentions, MentionType, MessageFlags},
+    guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
     id::Id,
 };
@@ -193,7 +193,10 @@ async fn a_channel_message_can_reply_without_a_ping() {
         .map(|request| serde_json::from_str(&request.body).unwrap())
         .collect();
     assert!(bodies[0].get("message_reference").is_none());
-    assert_eq!((&bodies[0]["nonce"], &bodies[0]["enforce_nonce"]), (&json!(7), &json!(true)));
+    assert_eq!(
+        (&bodies[0]["nonce"], &bodies[0]["enforce_nonce"]),
+        (&json!(7), &json!(true))
+    );
     assert_eq!(bodies[1].get("nonce"), None);
     let reference = &bodies[1]["message_reference"];
     assert_eq!(reference["message_id"], "500");
@@ -633,7 +636,10 @@ async fn at_most_ten_earlier_messages_are_read_and_bots_are_skipped() {
 async fn a_thread_is_started_from_a_message_or_found_again() {
     let server = FakeHttp::start(vec![("/threads", 201, json!({}))]).await;
     let rest = rest(&server);
-    let open = async || rest.open_thread(Id::new(CHANNEL), Id::new(500), "name").await;
+    let open = async || {
+        rest.open_thread(Id::new(CHANNEL), Id::new(500), "name")
+            .await
+    };
     assert_eq!(open().await, Ok(Id::new(500)));
     let request = server.requests().remove(0);
     let line = "POST /api/v10/channels/300/messages/500/threads";
@@ -665,11 +671,23 @@ async fn a_thread_names_its_channel() {
     let server = FakeHttp::start(vec![]).await;
     let rest = rest(&server);
     for (channel, expected) in [
-        (json!({"id": "900", "type": 10, "parent_id": "300"}), Ok(Some(Id::new(CHANNEL)))),
-        (json!({"id": "900", "type": 11, "parent_id": "300"}), Ok(Some(Id::new(CHANNEL)))),
-        (json!({"id": "900", "type": 12, "parent_id": "300"}), Ok(Some(Id::new(CHANNEL)))),
+        (
+            json!({"id": "900", "type": 10, "parent_id": "300"}),
+            Ok(Some(Id::new(CHANNEL))),
+        ),
+        (
+            json!({"id": "900", "type": 11, "parent_id": "300"}),
+            Ok(Some(Id::new(CHANNEL))),
+        ),
+        (
+            json!({"id": "900", "type": 12, "parent_id": "300"}),
+            Ok(Some(Id::new(CHANNEL))),
+        ),
         // The parent of a channel is its category.
-        (json!({"id": "900", "type": 0, "parent_id": "300"}), Ok(None)),
+        (
+            json!({"id": "900", "type": 0, "parent_id": "300"}),
+            Ok(None),
+        ),
         (json!({"id": "900", "type": 5, "parent_id": null}), Ok(None)),
     ] {
         server.answer(("GET /api/v10/channels/900", 200, channel));
@@ -702,7 +720,11 @@ async fn the_check_of_a_channel_names_the_missing_permission() {
     };
     let server = FakeHttp::start(vec![
         ("GET /api/v10/users/@me", 200, user(BOT, true)),
-        ("GET /api/v10/guilds/200/members/100", 200, member_json(BOT, &[801, 802])),
+        (
+            "GET /api/v10/guilds/200/members/100",
+            200,
+            member_json(BOT, &[801, 802]),
+        ),
     ])
     .await;
     let rest = rest(&server);
@@ -716,7 +738,7 @@ async fn the_check_of_a_channel_names_the_missing_permission() {
         ]);
         server.answer(("GET /api/v10/guilds/200/roles", 200, roles));
         server.answer(("GET /api/v10/channels/300", 200, channel));
-        match rest.check(Id::new(CHANNEL)).await {
+        match rest.check_access(Id::new(CHANNEL)).await {
             Ok(()) => "",
             Err(SendError::Refused(reason)) => reason,
             Err(other) => panic!("{other:?}"),
@@ -728,12 +750,19 @@ async fn the_check_of_a_channel_names_the_missing_permission() {
         (VIEW | CREATE, "lacks View Channel"),
         (CREATE, "lacks Create Public Threads in"),
         (IN_THREADS, "lacks Send Messages in Threads in"),
-        (CREATE | IN_THREADS, "lacks Create Public Threads and Send Messages in Threads"),
+        (
+            CREATE | IN_THREADS,
+            "lacks Create Public Threads and Send Messages in Threads",
+        ),
         (HISTORY, "lacks Read Message History"),
         (SEND, "lacks Send Messages in a channel"),
     ] {
         let as_expected = |reason: &str| {
-            assert_eq!(reason.is_empty(), expected.is_empty(), "{expected}: {reason}");
+            assert_eq!(
+                reason.is_empty(),
+                expected.is_empty(),
+                "{expected}: {reason}"
+            );
             assert!(reason.contains(expected), "{expected}: {reason}");
         };
         // Missing from the roles, or taken away in the channel, for everyone or for the bot.
@@ -761,13 +790,18 @@ async fn the_check_of_a_channel_names_the_missing_permission() {
     let admin = Permissions::ADMINISTRATOR;
     let denied = channel(vec![setting(BOT, none, all)]);
     assert_eq!(check(none, admin, denied).await, "");
-    for (kind, expected) in [(5, ""), (11, "names a thread"), (2, "no such threads"), (15, "no such")] {
+    for (kind, expected) in [
+        (5, ""),
+        (11, "names a thread"),
+        (2, "no such threads"),
+        (15, "no such"),
+    ] {
         let channel = json!({"type": kind, "permission_overwrites": []});
         let reason = check(all, none, channel).await;
         assert_eq!(reason.is_empty(), expected.is_empty(), "{kind}");
         assert!(reason.contains(expected), "{kind}: {reason}");
     }
     server.answer(("GET /api/v10/channels/300", 403, error(50_001)));
-    let hidden = rest.check(Id::new(CHANNEL)).await.unwrap_err();
+    let hidden = rest.check_access(Id::new(CHANNEL)).await.unwrap_err();
     assert!(hidden.to_string().contains("View Channel"), "{hidden}");
 }

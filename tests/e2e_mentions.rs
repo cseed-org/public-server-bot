@@ -433,17 +433,23 @@ fn thread(id: &'static str, parent: &str) -> (&'static str, u16, Value) {
 #[tokio::test]
 async fn a_conversation_stays_in_its_thread() {
     let mut app = TestApp::start(setup(true)).await;
-    app.discord.answer(thread("GET /api/v10/channels/600", "300"));
-    app.discord.answer(thread("GET /api/v10/channels/601", "302"));
+    app.discord
+        .answer(thread("GET /api/v10/channels/600", "300"));
+    app.discord
+        .answer(thread("GET /api/v10/channels/601", "302"));
     app.discord.answer((
         "GET /api/v10/channels/600/messages",
         200,
         json!([said(610, "beta private-words", &[])]),
     ));
-    app.event("MESSAGE_CREATE", mention(600, "alpha private-words")).await;
+    app.event("MESSAGE_CREATE", mention(600, "alpha private-words"))
+        .await;
     wait_for_posts(&app, 1).await;
     let opened = app.discord.matching("/threads").remove(0);
-    assert_eq!(opened.line, "POST /api/v10/channels/300/messages/600/threads");
+    assert_eq!(
+        opened.line,
+        "POST /api/v10/channels/300/messages/600/threads"
+    );
     let name = json!({"name": "Bot answers", "auto_archive_duration": 1440});
     assert_eq!(body(&opened), name);
 
@@ -519,8 +525,10 @@ async fn events_about_threads_are_dropped() {
 #[tokio::test]
 async fn a_lost_answer_leads_to_the_same_thread() {
     let mut app = TestApp::start(setup(false)).await;
-    app.discord.answer(("/messages/600/threads", 502, json!({})));
-    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?")).await;
+    app.discord
+        .answer(("/messages/600/threads", 502, json!({})));
+    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?"))
+        .await;
     app.discord.wait_for("/threads", 1).await;
     let exists = json!({"code": 160_004, "message": "synthetic"});
     app.discord.answer(("/messages/600/threads", 400, exists));
@@ -534,7 +542,8 @@ async fn without_the_permission_the_bot_replies_in_the_channel() {
     let mut app = TestApp::start(setup(false)).await;
     let refused = json!({"code": 50_013, "message": PRIVATE});
     app.discord.answer(("/messages/600/threads", 403, refused));
-    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?")).await;
+    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?"))
+        .await;
     app.stop().await;
     let [post] = posts(&app).try_into().unwrap();
     assert_eq!(places(&app), ["300"]);

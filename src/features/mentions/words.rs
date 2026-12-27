@@ -179,10 +179,7 @@ mod tests {
 
     #[test]
     fn filler_is_left_out() {
-        assert_eq!(
-            words("hey, how do I join, please?"),
-            ["how", "i", "join"]
-        );
+        assert_eq!(words("hey, how do I join, please?"), ["how", "i", "join"]);
         assert_eq!(
             words("Does anyone know what it is? Thank you!"),
             ["what", "it"]

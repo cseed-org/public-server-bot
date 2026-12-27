@@ -6,8 +6,8 @@ use crate::{
     features::OFFICER_PERMISSIONS,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, MESSAGE_GONE, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction, RoleChange,
-        RoleChanges, ServerMembers, check_private,
+        InteractionReplies, MESSAGE_GONE, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
+        RoleChange, RoleChanges, ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -287,9 +287,7 @@ impl Rest {
                  where it answers"
             }
             (true, false) => "the bot lacks Create Public Threads in a channel where it answers",
-            (false, true) => {
-                "the bot lacks Send Messages in Threads in a channel where it answers"
-            }
+            (false, true) => "the bot lacks Send Messages in Threads in a channel where it answers",
             _ if lacks(Permissions::READ_MESSAGE_HISTORY) => {
                 "the bot lacks Read Message History in a channel where it answers"
             }
@@ -502,7 +500,7 @@ impl ChannelMessages for Rest {
         })
     }
 
-    fn check(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>> {
+    fn check_access(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>> {
         Box::pin(self.check_channel(channel))
     }
 }

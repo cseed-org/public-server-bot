@@ -779,8 +779,9 @@ fn is_invisible(one: char) -> bool {
 fn without_disguise(text: &str, one: char) -> String {
     let read = |word: &str| {
         let word = word.trim_end_matches(|end: char| !end.is_alphanumeric());
-        let word = word
-            .trim_start_matches(|start: char| !start.is_alphanumeric() && !['@', '$'].contains(&start));
+        let word = word.trim_start_matches(|start: char| {
+            !start.is_alphanumeric() && !['@', '$'].contains(&start)
+        });
         if !word.contains(char::is_alphabetic) {
             return word.to_owned();
         }

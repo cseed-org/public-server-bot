@@ -224,9 +224,16 @@ fn every_wording_of_the_safety_entry_is_on_the_broad_list() {
     let wordings: Vec<_> = lines.flat_map(written_out).collect();
     assert!(wordings.len() > 100, "{}", wordings.len());
     let knowledge = knowledge();
-    for wording in wordings.iter().map(String::as_str).chain(["I don't feel safe"]) {
+    for wording in wordings
+        .iter()
+        .map(String::as_str)
+        .chain(["I don't feel safe"])
+    {
         let found = knowledge.look_up(wording);
-        assert!(matches!(found, Lookup::Clear(entry) if entry.is_safety()), "{wording}");
+        assert!(
+            matches!(found, Lookup::Clear(entry) if entry.is_safety()),
+            "{wording}"
+        );
         assert!(may_need_help(wording), "{wording}");
     }
 }
@@ -236,7 +243,11 @@ fn every_wording_of_the_safety_entry_is_on_the_broad_list() {
 #[test]
 fn the_fixed_replies_name_the_emergency_numbers() {
     let knowledge = knowledge();
-    for text in [&knowledge.no_answer, &knowledge.too_many, &knowledge.help_reply] {
+    for text in [
+        &knowledge.no_answer,
+        &knowledge.too_many,
+        &knowledge.help_reply,
+    ] {
         for number in ["call 911", "call or text 988"] {
             assert!(text.answer.contains(number), "{}: {number}", text.question);
         }

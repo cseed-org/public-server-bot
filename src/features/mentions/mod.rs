@@ -126,6 +126,8 @@ fn register_with(answers: &str, reader: &mut Reader<'_>, registry: &mut Registry
     registry.features.push(Arc::new(mentions));
 }
 
+type Parents = BTreeMap<Id<ChannelMarker>, Option<Id<ChannelMarker>>>;
+
 /// What the bot knows about answering in threads.
 #[derive(Clone, Default)]
 struct Threads {
@@ -134,7 +136,7 @@ struct Threads {
     blocked: Arc<AtomicBool>,
     /// The parent of each thread where someone mentioned the bot, and `None` for each other
     /// channel. Neither ever changes.
-    parents: Arc<Mutex<BTreeMap<Id<ChannelMarker>, Option<Id<ChannelMarker>>>>>,
+    parents: Arc<Mutex<Parents>>,
 }
 
 impl Threads {
@@ -290,12 +292,12 @@ impl Mentions {
                 return Ok(());
             }
         };
-        if mention.channel == parent {
-            self.reply_in_new_thread(mention, &reply, context).await?;
+        let _sent = if mention.channel == parent {
+            self.reply_in_new_thread(mention, &reply, context).await?
         } else {
             self.reply_in_same_thread(mention, parent, &reply, context)
-                .await?;
-        }
+                .await?
+        };
         tracing::info!("{HANDLED}");
         Ok(())
     }
@@ -357,8 +359,7 @@ impl Mentions {
     ) -> Result<Sent, SendError> {
         let outbound = &context.outbound;
         let (thread, message) = (mention.channel, mention.message);
-        let sent =
-            insist(|| outbound.post_once(thread, Some(message), reply, message.get())).await;
+        let sent = insist(|| outbound.post_once(thread, Some(message), reply, message.get())).await;
         // A locked thread is no fault, but a missing permission is.
         if matches!(sent, Err(SendError::Refused(_)))
             && let Err(problem) = outbound.check_channel(parent).await
@@ -401,13 +402,14 @@ impl Mentions {
     fn offer(&self, question: &str) -> Outgoing {
         let knowledge = &self.knowledge;
         let offers = knowledge.offers(question);
-        let text = if offers.is_empty() {
-            &knowledge.no_answer
-        } else if may_need_help(question) {
+        let text = if may_need_help(question) {
             &knowledge.help_reply
         } else {
             &knowledge.closest_reply
         };
+        if offers.is_empty() || !text.approved {
+            return message(&knowledge.no_answer, &[]);
+        }
         message(text, &offers)
     }
 
@@ -482,18 +484,24 @@ impl Feature for Mentions {
                 "this approval is for another text; it counts as a draft"
             );
         }
-        let context = context.clone();
-        let (threads, channels) = (self.threads.clone(), self.channels.clone());
-        vec![Box::pin(async move {
+        let (store, clock) = (context.store.clone(), context.clock.clone());
+        let forget = async move {
             loop {
-                let now = context.clock.now();
-                if let Err(error) = limits::forget(&context.store, now).await {
+                if let Err(error) = limits::forget(&store, clock.now()).await {
                     tracing::error!("old questions could not be deleted: {error}");
                 }
+                tokio::time::sleep(HOURLY).await;
+            }
+        };
+        let (threads, channels) = (self.threads.clone(), self.channels.clone());
+        let context = context.clone();
+        let check = async move {
+            loop {
                 threads.check(&channels, &context).await;
                 tokio::time::sleep(HOURLY).await;
             }
-        })]
+        };
+        vec![Box::pin(forget), Box::pin(check)]
     }
 }
 

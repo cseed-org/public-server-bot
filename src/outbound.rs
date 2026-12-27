@@ -115,7 +115,7 @@ pub trait ChannelMessages: Send + Sync {
     ) -> Boxed<'a, Result<Id<ChannelMarker>, SendError>>;
     /// Why the bot cannot answer in threads of this channel, if so. It only reads, so practice
     /// mode uses it too.
-    fn check(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>>;
+    fn check_access(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>>;
 }
 
 /// The message to start a thread from was deleted. Nobody has to fix that.
@@ -402,7 +402,7 @@ impl Outbound {
     /// Whether the bot can answer in threads of this channel. It only reads, so it also works in
     /// practice mode.
     pub async fn check_channel(&self, channel: Id<ChannelMarker>) -> Result<(), SendError> {
-        self.senders.channels.check(channel).await
+        self.senders.channels.check_access(channel).await
     }
 
     pub async fn mail(&self, mail: &Mail) -> Result<Sent, SendError> {

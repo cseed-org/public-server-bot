@@ -906,10 +906,11 @@ async fn an_officer_can_delete_a_person_from_every_table() {
 /// that ends in `_id` fails here until someone has decided what it holds.
 #[tokio::test]
 async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
-    const NOT_A_PERSON: [&str; 6] = [
+    const NOT_A_PERSON: [&str; 7] = [
         "membership_id",
         "role_id",
         "message_id",
+        "press_id",
         "request_id",
         "channel_id",
         "application_id",
@@ -1155,7 +1156,9 @@ async fn officers_hear_once_that_mentions_get_no_thread() {
     let rig = Rig::new(builders([])).await;
     let alert = thread_alert(rig.roles.signals.clone());
     for _ in 0..3 {
-        alert(&Err(SendError::Refused("the bot lacks a synthetic permission")));
+        alert(&Err(SendError::Refused(
+            "the bot lacks a synthetic permission",
+        )));
         rig.tick().await;
         rig.fakes.clock.advance(60);
     }

@@ -11,9 +11,10 @@ use public_server_bot::{
     },
     outbound::{MESSAGE_GONE, Outgoing},
     store::Store,
-    testing::{BOT, CHANNEL, Effect, Fakes, PERSON, payloads},
+    testing::{CHANNEL, Effect, Fakes, Logs, PERSON, payloads},
 };
 use std::sync::{Arc, Mutex};
+use tracing::Level;
 use twilight_model::{
     channel::message::{Component, MessageFlags},
     http::interaction::InteractionResponseType,
@@ -672,10 +673,15 @@ async fn help_is_sent_once_for_one_message() {
 
 const THREAD: u64 = 900;
 
+/// Someone else's thread in this channel.
+fn add_thread_in(fakes: &Fakes, thread: u64, channel: u64) {
+    let mut threads = fakes.world.threads.lock().unwrap();
+    threads.insert(Id::new(thread), Id::new(channel));
+}
+
 /// Someone else's thread in the allowed channel.
 fn add_thread(fakes: &Fakes) {
-    let mut threads = fakes.world.threads.lock().unwrap();
-    threads.insert(Id::new(THREAD), Id::new(CHANNEL));
+    add_thread_in(fakes, THREAD, CHANNEL);
 }
 
 #[tokio::test]
@@ -740,9 +746,7 @@ async fn a_follow_up_in_the_bots_own_thread_stays_there() {
 #[tokio::test(start_paused = true)]
 async fn a_thread_counts_only_if_its_channel_is_allowed() {
     let (fakes, feature) = (Fakes::new(), feature(false));
-    let mut threads = fakes.world.threads.lock().unwrap();
-    threads.insert(Id::new(901), Id::new(301));
-    drop(threads);
+    add_thread_in(&fakes, 901, 301);
     let ask = |channel, id| mention_in(channel, id, PERSON, "when does alpha start?");
     // In another channel's thread, and in another channel.
     for channel in [901, 301] {
@@ -751,14 +755,23 @@ async fn a_thread_counts_only_if_its_channel_is_allowed() {
     }
     // Where it is cannot be found out, so the bot is silent. It asks again the next time.
     add_thread(&fakes);
-    for failure in [SendError::Temporary("synthetic"), SendError::Refused("synthetic")] {
+    for failure in [
+        SendError::Temporary("synthetic"),
+        SendError::Refused("synthetic"),
+    ] {
         fakes.world.fail_with(Some(failure));
-        feature.handle(ask(THREAD, 910), &fakes.context).await.unwrap();
+        feature
+            .handle(ask(THREAD, 910), &fakes.context)
+            .await
+            .unwrap();
         fakes.world.fail_with(None);
         assert_eq!(fakes.world.effects(), []);
     }
     assert_eq!(rows(&fakes.context.store).await, 0);
-    feature.handle(ask(THREAD, 910), &fakes.context).await.unwrap();
+    feature
+        .handle(ask(THREAD, 910), &fakes.context)
+        .await
+        .unwrap();
     assert_eq!(sent(&fakes).len(), 1);
 }
 
@@ -812,7 +825,12 @@ async fn a_thread_that_takes_no_messages_is_reported() {
     add_thread(&fakes);
     for thread in [500, THREAD] {
         let closed = SendError::Refused("synthetic");
-        fakes.world.closed.lock().unwrap().insert(Id::new(thread), closed);
+        fakes
+            .world
+            .closed
+            .lock()
+            .unwrap()
+            .insert(Id::new(thread), closed);
     }
     *fakes.world.channel_problem.lock().unwrap() = Some(NO_PERMISSION);
     // The bot's new thread: it answers in the channel instead.
@@ -854,11 +872,11 @@ async fn lost_answers_never_give_two_threads_or_two_replies() {
     }
 }
 
-/// Lets the long-running job run a few times.
-async fn run_job(feature: &Mentions, fakes: &Fakes) {
+/// Lets the check of the channels run a few times. Paused time jumps ahead.
+async fn check_channels(feature: &Mentions, fakes: &Fakes) {
     let mut tasks = feature.tasks(&fakes.context);
     let hours = std::time::Duration::from_secs(2 * 60 * 60);
-    let _ = tokio::time::timeout(hours, tasks.remove(0)).await;
+    let _ = tokio::time::timeout(hours, tasks.remove(1)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -867,15 +885,15 @@ async fn the_channels_are_checked_at_the_start_and_every_hour() {
     let (feature, alerts) = feature_with_alerts();
     let take = || std::mem::take(&mut *alerts.lock().unwrap());
     *fakes.world.channel_problem.lock().unwrap() = Some(NO_PERMISSION);
-    run_job(&feature, &fakes).await;
+    check_channels(&feature, &fakes).await;
     let seen = take();
     assert!(seen.len() >= 2 && seen.iter().all(|one| *one == Err(NO_PERMISSION)));
     // Discord does not answer, which says nothing.
     *fakes.world.channel_problem.lock().unwrap() = Some(SendError::Temporary("x"));
-    run_job(&feature, &fakes).await;
+    check_channels(&feature, &fakes).await;
     assert_eq!(take(), []);
     *fakes.world.channel_problem.lock().unwrap() = None;
-    run_job(&feature, &fakes).await;
+    check_channels(&feature, &fakes).await;
     assert_eq!(take().first(), Some(&Ok(())));
 }
 
@@ -888,17 +906,20 @@ async fn a_problem_that_the_check_cannot_see_lasts_until_a_thread_opens() {
     let full = SendError::Refused("too many threads");
     *fakes.world.no_threads.lock().unwrap() = Some(full);
     say(&feature, &fakes, 500, "alpha").await;
-    run_job(&feature, &fakes).await;
+    check_channels(&feature, &fakes).await;
     assert_eq!(*alerts.lock().unwrap(), [Err(full)]);
     *fakes.world.no_threads.lock().unwrap() = None;
     say(&feature, &fakes, 501, "alpha").await;
-    run_job(&feature, &fakes).await;
+    check_channels(&feature, &fakes).await;
     assert_eq!(alerts.lock().unwrap().get(1), Some(&Ok(())));
 }
 
+/// The message, the person, the time, and whether it was refused.
+type Row = (i64, i64, i64, bool);
+
 /// What someone with the logs and the database would see of one evening.
-async fn traces(texts: [&str; 8]) -> (Vec<String>, Vec<(i64, i64, i64, bool)>) {
-    let (logs, fakes) = (Logs::collect(Level::TRACE), Fakes::new());
+async fn traces(texts: [&str; 8]) -> (Vec<String>, Vec<Row>) {
+    let ((logs, _guard), fakes) = (Logs::collect(Level::TRACE), Fakes::new());
     let feature = feature(false);
     for (id, text) in (500..).zip(texts) {
         let mention = mention(id, PERSON, text);
@@ -906,11 +927,13 @@ async fn traces(texts: [&str; 8]) -> (Vec<String>, Vec<(i64, i64, i64, bool)>) {
         fakes.clock.advance(1);
     }
     let rows = fakes.context.store.call(|db| {
-        db.prepare("SELECT message_id, discord_id, at, refused FROM mentions_questions ORDER BY at")?
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect()
+        db.prepare(
+            "SELECT message_id, discord_id, at, refused FROM mentions_questions ORDER BY at",
+        )?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect()
     });
     let rows = rows.await.unwrap();
     // Without the time of each line.
@@ -927,9 +950,18 @@ async fn traces(texts: [&str; 8]) -> (Vec<String>, Vec<(i64, i64, i64, bool)>) {
 async fn logs_and_stored_rows_say_nothing_about_the_question() {
     let expected = traces(["when does alpha start?"; 8]).await;
     assert_eq!(expected.1.len(), PER_HOUR as usize + 1);
-    let ours = expected.0.iter().filter(|line| line.contains("handled a mention"));
+    let ours = expected
+        .0
+        .iter()
+        .filter(|line| line.contains("handled a mention"));
     assert_eq!(ours.count(), 8, "{:?}", expected.0);
-    for text in [AT_RISK, "I don't feel safe", "alpha", "is gamma open?", "hello there"] {
+    for text in [
+        AT_RISK,
+        "I don't feel safe",
+        "alpha",
+        "is gamma open?",
+        "hello there",
+    ] {
         assert_eq!(traces([text; 8]).await, expected, "{text}");
     }
 }
@@ -938,7 +970,7 @@ async fn logs_and_stored_rows_say_nothing_about_the_question() {
 async fn logs_and_stored_rows_say_nothing_about_a_button() {
     let mut seen = Vec::new();
     for text in ["alpha", AT_RISK] {
-        let (logs, fakes) = (Logs::collect(Level::TRACE), Fakes::new());
+        let ((logs, _guard), fakes) = (Logs::collect(Level::TRACE), Fakes::new());
         let feature = feature(false);
         say(&feature, &fakes, 500, text).await;
         let (_, id) = buttons(&fakes).remove(0);
@@ -946,11 +978,13 @@ async fn logs_and_stored_rows_say_nothing_about_a_button() {
             press(&feature, &fakes, press_id, &id).await;
         }
         let rows = fakes.context.store.call(|db| {
-            db.prepare("SELECT press_id, discord_id, at, refused FROM mentions_presses ORDER BY press_id")?
-                .query_map([], |row| {
-                    Ok::<(i64, i64, i64, bool), _>((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()
+            db.prepare(
+                "SELECT press_id, discord_id, at, refused FROM mentions_presses ORDER BY press_id",
+            )?
+            .query_map([], |row| {
+                Ok::<Row, _>((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
         });
         let text = logs.text();
         let presses = text.matches("handled a button press").count();

@@ -19,7 +19,7 @@ testing = ["dep:tempfile", "dep:tokio-tungstenite", "tokio/io-util", "tokio/net"
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Already built for `reqwest`. Reads disguised letters in the list of safety words.
-icu_normalizer = "2"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "rustls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }

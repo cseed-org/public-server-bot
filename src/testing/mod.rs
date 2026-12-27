@@ -226,7 +226,14 @@ impl ChannelMessages for FakeWorld {
         }
         let thread = message.cast();
         let works = self.failure.lock().unwrap().is_none();
-        if works && self.threads.lock().unwrap().insert(thread, channel).is_none() {
+        if works
+            && self
+                .threads
+                .lock()
+                .unwrap()
+                .insert(thread, channel)
+                .is_none()
+        {
             drop(self.record(Effect::Thread {
                 channel,
                 message,
@@ -237,7 +244,7 @@ impl ChannelMessages for FakeWorld {
         Box::pin(async move { answer.await.map(|()| thread) })
     }
 
-    fn check(&self, _: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>> {
+    fn check_access(&self, _: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>> {
         let problem = *self.channel_problem.lock().unwrap();
         Box::pin(async move { problem.map_or(Ok(()), Err) })
     }
