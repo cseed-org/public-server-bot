@@ -16,7 +16,7 @@
 //! saved and the bot restarts with it. Otherwise the bot keeps what it has and tells officers.
 //!
 //! There is one exception: a clear `practiceMode: true` counts at once, whatever else is wrong. It
-//! ends only with a revision that is accepted.
+//! ends only with a revision that is accepted, also one without the field if the files say `false`.
 
 #[cfg(test)]
 mod tests;
