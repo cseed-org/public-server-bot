@@ -305,6 +305,13 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_may_be_as_long_as_the_limit() {
+        let longest = vec![b'x'; 4096];
+        let secret = read_secret(file(&longest).path().to_str().unwrap()).unwrap();
+        assert_eq!(secret.expose_secret().len(), 4096);
+    }
+
+    #[test]
     fn unusable_secret_files_are_refused() {
         let too_large = vec![b'x'; 5000];
         let cases: [(&[u8], &str); 4] = [

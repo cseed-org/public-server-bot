@@ -175,3 +175,31 @@ async fn shutdown() {
         _ = tokio::signal::ctrl_c() => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{pin::pin, process::Command};
+
+    #[tokio::test]
+    async fn the_bot_runs_until_it_is_told_to_stop() {
+        let mut stopped = pin!(shutdown());
+        // Asking once also starts listening, so the signal cannot end the test program.
+        let early = tokio::select! {
+            biased;
+            () = &mut stopped => true,
+            () = std::future::ready(()) => false,
+        };
+        assert!(!early);
+        let stop = format!("kill -TERM {}", std::process::id());
+        let sent = Command::new("sh").args(["-c", &stop]).status().unwrap();
+        assert!(sent.success());
+        let wait = Duration::from_secs(20);
+        tokio::time::timeout(wait, stopped).await.unwrap();
+    }
+
+    #[test]
+    fn a_long_wait_to_sign_in_is_not_silence() {
+        assert!(SILENCE_LIMIT > discord::LONGEST_SIGN_IN_WAIT);
+    }
+}
