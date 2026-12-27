@@ -69,6 +69,7 @@ Set everything up in `bot.env` and `secrets/` first. If the roles feature is set
 - What the dashboard sets wins over `bot.env`. **`PRACTICE_MODE=true` in `bot.env` does not stop a bot whose practice mode was turned off in the dashboard.** Turn it on there, or stop the container.
 - If the bot refuses a change, it keeps its settings, logs the field and tells officers in their channel. Only turning practice mode on always works, even if the rest of the change is refused or Discord does not answer. In practice mode, a refusal is only logged.
 - A role that the bot gives out, or once gave out, can never become the officer role or see the officer channel. A role that once made officers can never be given out. The bot cannot recognise a role that many people have for another reason, so check who has a role before you make it the officer role.
+- Such a role stays blocked. Create a new role in Discord and use that one. Roles that were only used in practice mode are not blocked, so check the roles before you turn practice mode off for the first time.
 - If you take the roles feature out of `bot.env` afterwards, the bot stays in practice mode and unhealthy.
 - For another server, use a new database.
 

@@ -293,7 +293,7 @@ impl Purposes {
     fn read_earlier(mut self, db: &Connection) -> rusqlite::Result<Self> {
         let mut earlier = db.prepare(
             "SELECT role_id, purpose FROM settings_roles
-             UNION SELECT role_id, 'given' FROM role_log",
+             UNION SELECT role_id, 'given' FROM role_log WHERE status <> 'practice'",
         )?;
         let mut rows = earlier.query([])?;
         while let Some(row) = rows.next()? {
@@ -461,8 +461,12 @@ impl Follower {
         Ok((config, registry))
     }
 
-    /// Notes what the roles in use are for, so that no later settings can mix them up.
+    /// Notes what the roles in use are for, so that no later settings can mix them up. In practice
+    /// mode nobody gets a role, so a mistake can still be corrected.
     pub async fn remember_roles(&self) -> Result<(), StoreError> {
+        if self.current().is_ok_and(|(config, _)| config.practice_mode) {
+            return Ok(());
+        }
         let chosen = self.chosen.clone().unwrap_or_default();
         let roles = Purposes::of(&chosen.over(&self.files));
         self.store.call(move |db| roles.save(db)).await
@@ -595,9 +599,13 @@ impl Follower {
     async fn save(&self, revision: i64, chosen: &Chosen) -> Result<(), StoreError> {
         let settings = Value::Object(chosen.0.clone()).to_string();
         let roles = Purposes::of(&chosen.over(&self.files));
+        let combined = combine(&self.files, chosen, &self.services);
+        let live = combined.is_ok_and(|(config, _)| !config.practice_mode);
         let save = self.store.call(move |db| {
             let transaction = db.transaction()?;
-            roles.save(&transaction)?;
+            if live {
+                roles.save(&transaction)?;
+            }
             transaction.execute(
                 "UPDATE settings_dashboard
                  SET revision = ?1, settings = ?2, practice = 0, told = ''",

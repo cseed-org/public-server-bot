@@ -688,12 +688,14 @@ async fn an_emptied_dashboard_changes_nothing() {
     assert!(practice(&follower) && practice(&rig.follower().await));
 }
 
-/// Files in which the Member and Officer roles have IDs that the dashboard can name too.
+/// A live bot, with files in which the Member and Officer roles have IDs that the dashboard can
+/// name too.
 async fn rig_with_real_roles() -> Rig {
     let [member, officer, ..] = SPARE.map(|id| id.to_string());
     let roles = [
         ("ROLES_MEMBER_ID", member.as_str()),
         ("ROLES_OFFICER_ID", officer.as_str()),
+        OFF[0],
     ];
     let rig = Rig::new(&roles).await;
     let private = [overwrite(GUILD, 0, VIEW), overwrite(BOT_ROLE, VIEW, 0)];
@@ -914,7 +916,7 @@ async fn the_dashboard_hears_which_settings_are_in_use() {
         "officerChannelId": CHANNEL_ID.to_string(),
         "officerChannelViewerIds": [],
         "mentionChannelIds": [],
-        "practiceMode": true,
+        "practiceMode": false,
     });
     let first = json!({
         "appliedRevision": null,
@@ -936,7 +938,6 @@ async fn the_dashboard_hears_which_settings_are_in_use() {
     let mut in_use = setup.clone();
     in_use["memberRoleId"] = json!(new);
     in_use["mentionChannelIds"] = json!(mentions);
-    in_use["practiceMode"] = json!(false);
     let applied = json!({
         "appliedRevision": 7,
         "refused": null,
@@ -1066,5 +1067,37 @@ fn a_refusal_does_not_say_which_people_see_the_channel() {
         ),
     ] {
         assert_eq!(can_see(&viewers), expected);
+    }
+}
+
+/// Nobody got a role in practice mode, so nothing there makes a role count as used.
+#[tokio::test]
+async fn a_mix_up_in_practice_mode_can_be_corrected() {
+    let mut rig = rig_with_real_roles().await;
+    let corrected = rig.files.clone();
+    let [member, officer, tried, logged, ..] = SPARE.map(|id| id.to_string());
+    let swapped = [
+        ("ROLES_MEMBER_ID", officer.as_str()),
+        ("ROLES_OFFICER_ID", member.as_str()),
+    ];
+    rig.files = files(rig._dir.path(), &swapped);
+    let mut follower = rig.follower().await;
+    assert!(practice(&follower));
+    follower.remember_roles().await.unwrap();
+    rig.save(1, json!({"builderRoleId": tried}));
+    assert!(follower.check().await);
+    let role: i64 = logged.parse().unwrap();
+    let practiced = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                     VALUES (1, 2, ?1, 'add', 'synthetic', 'practice')";
+    let log = rig.store.call(move |db| db.execute(practiced, [role]));
+    log.await.unwrap();
+
+    rig.files = corrected;
+    let mut follower = rig.follower().await;
+    follower.remember_roles().await.unwrap();
+    for (revision, officer) in (2..).zip([&officer, &tried, &logged]) {
+        rig.save(revision, json!({"officerRoleId": officer}));
+        assert!(follower.check().await, "{:?}", follower.refused);
+        assert!(!practice(&follower));
     }
 }

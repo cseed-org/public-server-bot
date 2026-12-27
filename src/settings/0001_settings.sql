@@ -19,7 +19,7 @@ CREATE TABLE settings_dashboard (
 
 INSERT INTO settings_dashboard VALUES (1, 0, '{}', 0, '');
 
--- What each role was used for in any settings that the bot ran with or accepted.
+-- What each role was used for while the bot was live.
 CREATE TABLE settings_roles (
     role_id INTEGER NOT NULL,
     purpose TEXT NOT NULL CHECK (purpose IN ('given', 'officer')),
