@@ -2,7 +2,7 @@
 
 The bot sends the text under `Answer:` word for word. It writes nothing itself, and there is no AI. If no answer is clear, it sends "No clear answer".
 
-**Officers:** nothing is sent until you approve it. [docs/mentions.md](../docs/mentions.md) says how. These drafts were written on 2026-12-26 from the public pages of cseed.co.
+**Officers:** only approved texts are sent, and only in the channels that are set. [docs/mentions.md](../docs/mentions.md) says how to approve one. These texts were written on 2026-12-26 from the public pages of cseed.co and approved on 2026-12-27, except those that say `draft`.
 
 Each question looks like this:
 
@@ -17,7 +17,7 @@ The bot answers only if a question has the same words as one wording. Capitals, 
 
 ## No clear answer
 
-Status: draft
+Status: approved fe2402a66cf4a563
 
 Answer:
 I don't have an officer-approved answer for that. Please ask an officer in this server, or email questions@cseed.co.
@@ -26,7 +26,7 @@ If you are in danger, call 911. In a crisis, call or text 988.
 
 ## Too many questions
 
-Status: draft
+Status: approved 8593f002380a2a2b
 
 Answer:
 That's a lot of questions, so I'm taking a break. Please try again later. If you need an answer now, ask an officer in this server or email questions@cseed.co.
@@ -35,7 +35,7 @@ If you are in danger, call 911. In a crisis, call or text 988.
 
 ## Closest questions
 
-Status: draft
+Status: approved 8344a2387d7aeea9
 Note: Sent with up to three buttons when no wording fits. Each button is an approved question.
 
 Answer:
@@ -45,7 +45,7 @@ If you are in danger, call 911. In a crisis, call or text 988.
 
 ## Someone may need help
 
-Status: draft
+Status: approved aea1584206be6c6b
 Note: Sent when a message has a word that can mean danger, self-harm or harassment, with one button for "I don't feel safe". It is often sent for harmless messages too, so it must fit both. Everyone who can see the channel can read it.
 
 Answer:
@@ -53,7 +53,7 @@ If something is wrong, or you don't feel safe, press the button to see who can h
 
 ## Thread name
 
-Status: draft
+Status: approved 407171e012e5cdc3
 Note: The bot answers in a thread that it starts from the message. Every thread gets this name, and everyone sees it in the channel list. It must say nothing about the question, because the question can be about safety. One line of at most 100 characters.
 
 Answer:
@@ -101,7 +101,7 @@ Note: each line lists other ways to write its first word. They must mean the sam
 
 ## What is cseed?
 
-Status: draft
+Status: approved e97a99b0731bdc18
 
 - cseed
 - what do you do in cseed
@@ -119,7 +119,7 @@ cseed is a community of builders at the University of Washington and across Seat
 
 ## What programs does cseed have?
 
-Status: draft
+Status: approved e8102b0022ca193e
 Note: Each quarter, compare the list with the home page.
 
 - what [programs are there | programs do you have | programs do you run | programs do you offer | programs does cseed run | programs does cseed offer | are the programs | are your programs | are the cseed programs | programs can I join | programs can I do]
@@ -138,7 +138,7 @@ Each has a page on https://cseed.co
 
 ## How do I join cseed?
 
-Status: draft
+Status: approved d654e07fa5f2da04
 
 - [how do I | where do I | where can I | I want to | can I | can I still | link to] join
 - how do I [become a cseed member | apply to cseed | apply to join | apply to join cseed | get into cseed]
@@ -160,7 +160,7 @@ Fill in the form at https://cseed.co/join/ with your UW email address. It takes 
 
 ## Who can join cseed?
 
-Status: draft
+Status: approved 8581d8c1a9472054
 
 - who [can join | is cseed for | can be in cseed]
 - can [anyone join | anyone join cseed | non-CS majors join | any major join | I join without experience | beginners join | freshmen join | UW Bothell students join | UW Tacoma students join | Bothell students join | Tacoma students join | Bothell students join cseed | Tacoma students join cseed]
@@ -216,7 +216,7 @@ Look in your junk folder first. If it isn't there, send it again from the join f
 
 ## What is buildspace?
 
-Status: draft
+Status: approved 71efd8b16c7d80f0
 Topic: buildspace
 
 - buildspace
@@ -237,7 +237,7 @@ buildspace gives you six weeks to bring your own idea to life, next to people bu
 
 ## When does buildspace run?
 
-Status: draft
+Status: approved 3dc58518f098f13c
 Topic: buildspace
 Note: Each quarter, check the buildspace page: which quarters it runs, and whether winter is still a break.
 
@@ -257,7 +257,7 @@ Fall and spring are buildspace's main cohorts. Winter is usually a break. For th
 
 ## How do I apply to buildspace?
 
-Status: draft
+Status: approved 1c556933747b9d9e
 Topic: buildspace
 Note: Before and after each application round, check that the page still has the latest dates.
 
@@ -280,7 +280,7 @@ buildspace has its own application, separate from cseed membership. To hear firs
 
 ## Who can apply to buildspace?
 
-Status: draft
+Status: approved fd6e3db3ab10fad3
 Topic: buildspace
 
 - who is buildspace for
@@ -302,7 +302,7 @@ Anyone at UW can apply to buildspace, in any year and any major. Engineering, de
 
 ## Do I need an idea for buildspace?
 
-Status: draft
+Status: approved 6426d0051c6b504f
 Topic: buildspace
 
 - do I need [an idea | a project | to have an idea | to have a project] to apply to buildspace
@@ -328,7 +328,7 @@ An idea helps, because six weeks go by fast, but you don't need to have started 
 
 ## Can I do buildspace alone or in a group?
 
-Status: draft
+Status: approved 8145b0ef572bc4df
 Topic: buildspace
 
 - can I [do buildspace alone | apply to buildspace alone | join buildspace alone | work alone in buildspace | work alone on buildspace]
@@ -347,7 +347,7 @@ Either works: solo or in a group. buildspace doesn't pair people up, but you mig
 
 ## Do I have to come to every buildspace session?
 
-Status: draft
+Status: approved f0006b758d392781
 Topic: buildspace
 
 - do I need to go to [every buildspace meeting | every session for buildspace | every meeting for buildspace | everything for buildspace | buildspace every week]
@@ -371,7 +371,7 @@ Yes: buildspace has six build nights, plus demo day. If you miss more than two w
 
 ## How long is buildspace?
 
-Status: draft
+Status: approved 0b1f683102b0febd
 Topic: buildspace
 
 - how many [weeks is buildspace | weeks does buildspace last | weeks does buildspace take | weeks does buildspace run | weeks long is buildspace | sessions does buildspace have | sessions are in buildspace]
@@ -383,7 +383,7 @@ buildspace lasts six weeks: six build nights, plus demo day.
 
 ## How competitive is buildspace?
 
-Status: draft
+Status: approved 2c14f261d4ccee52
 Topic: buildspace
 
 - is buildspace [competitive | selective | hard to get into | hard to join]
@@ -401,7 +401,7 @@ Space is limited, but buildspace isn't meant to be exclusive. It comes down to h
 
 ## What do buildspace mentors do?
 
-Status: draft
+Status: approved 1da16271c859b0be
 Topic: buildspace
 
 - what do the mentors do in buildspace
@@ -417,7 +417,7 @@ buildspace mentors are at every session. They give advice and feedback, help you
 
 ## What can I build in buildspace?
 
-Status: draft
+Status: approved f147097ce22055b0
 Topic: buildspace
 Note: Each quarter, compare the four tracks with the buildspace page.
 
@@ -443,7 +443,7 @@ Anything you care about. buildspace has four tracks: software, hardware, extende
 
 ## What is buildHER?
 
-Status: draft
+Status: approved f86c7bf86e0dc10f
 Topic: buildher
 
 - buildHER
@@ -462,7 +462,7 @@ buildHER is a safe and inclusive place for women and non-binary students to buil
 
 ## Who is buildHER for?
 
-Status: draft
+Status: approved 157e7f3db112ccbb
 Topic: buildher
 
 - [can guys join | can guys apply to | can guys do | can guys go to | can men join | can men apply to | can men do | can men go to | can boys join | can boys apply to | can boys do | can boys go to | can anyone join | can anyone apply to | can anyone do | can anyone go to | can women join | can women apply to | can women do | can women go to | can girls join | can girls apply to | can girls do | can girls go to | can non-binary people join | can non-binary people do | can non-binary students join | can non-binary students do | who can join | who can apply to | who can do | who can go to | who can be in | am I eligible for | who is eligible for] buildHER
@@ -480,7 +480,7 @@ buildHER is for women and non-binary students who want to build, learn and explo
 
 ## What is launchpad?
 
-Status: draft
+Status: approved cac0097086867d95
 Topic: launchpad
 
 - launchpad
@@ -499,7 +499,7 @@ launchpad is buildHER's six-week cohort for women and non-binary builders. You c
 
 ## Who is launchpad for?
 
-Status: draft
+Status: approved 346bd4eddd2d9de2
 Topic: launchpad
 
 - [can guys join | can guys apply to | can guys do | can guys go to | can men join | can men apply to | can men do | can men go to | can boys join | can boys apply to | can boys do | can boys go to | can anyone join | can anyone apply to | can anyone do | can anyone go to | can women join | can women apply to | can women do | can women go to | can girls join | can girls apply to | can girls do | can girls go to | can non-binary people join | can non-binary people do | can non-binary students join | can non-binary students do | who can join | who can apply to | who can do | who can go to | who can be in | am I eligible for | who is eligible for] launchpad
@@ -517,7 +517,7 @@ launchpad is for women and non-binary builders who want to make anything, from a
 
 ## When does launchpad run?
 
-Status: draft
+Status: approved af0e7a494e9fcfcf
 Topic: launchpad
 Note: Each fall, check the launchpad page: the quarter, and when applications open.
 
@@ -543,7 +543,7 @@ launchpad runs every winter quarter, and applications open in the winter. See ht
 
 ## How is buildspace different from launchpad?
 
-Status: draft
+Status: approved 148f171203f4a7d4
 Note: Each quarter, check both pages: the quarters, and who each is for.
 
 - how are buildspace and launchpad different
@@ -563,7 +563,7 @@ Both are six weeks of building your own project.
 
 ## What are saturdays?
 
-Status: draft
+Status: approved b94307d5f5aefc76
 Topic: saturdays
 Note: The site calls saturdays an experiment. Each quarter, check that it still runs and that this still describes it.
 
@@ -582,7 +582,7 @@ saturdays is cseed's weekly build session: bring your laptop, work on a project 
 
 ## When are saturdays?
 
-Status: draft
+Status: approved 537e11c44f081a23
 Topic: saturdays
 Note: Before each quarter, check the time on the saturdays page and on Luma.
 
@@ -601,7 +601,7 @@ saturdays run weekly, 12 PM to 3 PM. The event page has the details: https://lum
 
 ## Where are saturdays?
 
-Status: draft
+Status: approved d830f2997daed232
 Topic: saturdays
 Note: Before each quarter, check the place on the saturdays page and on Luma.
 
@@ -620,7 +620,7 @@ saturdays are at Foundations in Capitol Hill. The event page has the details: ht
 
 ## How do I sign up for saturdays?
 
-Status: draft
+Status: approved b7cffbd36a8c075d
 Topic: saturdays
 
 - [how do I go | how do I RSVP | where do I RSVP | link | what do I bring | what should I bring | should I bring anything | who can go | can anyone go] to saturdays
@@ -649,7 +649,7 @@ Sign up for saturdays at https://luma.com/uwcseed. Bring your laptop. You don't 
 
 ## When is the next event?
 
-Status: draft
+Status: approved c7c000851492e248
 
 - when is the next cseed event
 - when [is your next event | is the next meeting | are meetings | are cseed meetings | does cseed meet | do you meet]
@@ -680,7 +680,7 @@ Upcoming events and sign-ups are on our calendar: https://luma.com/uwcseed
 
 ## Where can I follow cseed?
 
-Status: draft
+Status: approved 0c7bfabf0383a6a7
 
 - where can I follow you
 - how do I follow you
@@ -702,7 +702,7 @@ LinkedIn: https://www.linkedin.com/company/cseeduw/
 
 ## How do I contact cseed?
 
-Status: draft
+Status: approved fe66ad6324da8c0c
 
 - how do I [contact you | email you | email cseed | contact an officer | ask an officer]
 - who [do I contact | should I contact | can I contact | do I ask | do I ask questions | can I ask questions | can I ask | should I ask | do I email | can I email]
@@ -728,7 +728,7 @@ Ask an officer in this server, or email questions@cseed.co.
 
 ## Who runs cseed?
 
-Status: draft
+Status: approved f23ddb543dc497bb
 
 - who [runs this | are the officers | are your officers | are the cseed officers | are the current officers | is on the team | leads cseed | is in charge | is in charge here | is the president | is your president | is the cseed president | are the advisors | are the cseed advisors | is behind cseed]
 - who is [on the cseed team | on the officer team | in charge of cseed | the president of cseed]
@@ -739,7 +739,7 @@ Meet the student team and our advisors at https://cseed.co/about-us/
 
 ## What are the rules?
 
-Status: draft
+Status: approved 0b0dd5c4003d2ce5
 
 - rules
 - what are the [cseed rules | rules for cseed | rules of cseed | rules here]
@@ -758,7 +758,7 @@ Our code of conduct is at https://cseed.co/code-of-conduct/. If something goes a
 
 ## I don't feel safe
 
-Status: draft
+Status: approved 6fdb44a237321b15
 Note: Keep these wordings narrow, and the answer calm and plain. Each quarter, check the numbers and hours at their sources, last read on 2026-12-26: 911 and SafeCampus at https://www.washington.edu/safecampus/, the after-hours guide at https://www.washington.edu/safecampus/after-hours-resources/, and 988 at https://988lifeline.org/get-help/. The last paragraph is from the code of conduct.
 
 - I [feel unsafe | want to kill myself | want to hurt myself | want to die | feel suicidal | have suicidal thoughts | don't want to live | was assaulted | was sexually assaulted | got assaulted | was harassed | got harassed | was sexually harassed | was harassed at cseed | was harassed at saturdays | was harassed at buildspace | want to report harassment]
@@ -796,7 +796,7 @@ If it happened in cseed, you can also tell any officer. Reports are kept as conf
 
 ## How can I support cseed?
 
-Status: draft
+Status: approved 9aacf9b432917be5
 Note: The giving page is a campaign with a goal for March 31, 2027. After that date, check the link. Each quarter, check whether gifts have become tax-deductible.
 
 - how do I [donate | donate to cseed | give to cseed | help cseed | sponsor cseed | sponsor you | sponsor a cseed event | become a sponsor | become a cseed sponsor]
@@ -815,7 +815,7 @@ You can give at https://cseed.co/giving-month/. Gifts are not tax-deductible at 
 
 ## Is my gift to cseed tax-deductible?
 
-Status: draft
+Status: approved c1156367e4b277c2
 Note: Each quarter, and before any campaign, check the giving page: this changes when the IRS approves the application.
 
 - is [my donation tax-deductible | my gift tax-deductible | a donation tax-deductible | donating tax-deductible | donating to cseed tax-deductible | cseed a 501c3 | cseed a nonprofit | cseed a non-profit | cseed tax-exempt]

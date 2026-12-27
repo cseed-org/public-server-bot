@@ -46,7 +46,9 @@ A forum can be in `MENTIONS_CHANNEL_IDS` too. The bot answers in the post where 
 3. The test `the_shipped_answers_are_valid_and_approvals_fit_their_text` fails and prints the exact line to write, such as `Status: approved 0123456789abcdef`. Paste it.
 4. After the merge, the new version must be built and deployed, because the file is part of the program.
 
-Approve these six first. The bot does not start with channels set until all of them are approved, so that it always has something for people at risk: "No clear answer", "Too many questions", "Closest questions", "Someone may need help", "Thread name" and "I don't feel safe".
+All texts were approved on 2026-12-27, except "I never got the confirmation email". It stays a draft until the bot's verification is live, because it names a button that only verification has.
+
+Six texts must always be approved. The bot does not start with channels set without them, so that it always has something for people at risk: "No clear answer", "Too many questions", "Closest questions", "Someone may need help", "Thread name" and "I don't feel safe".
 
 The code after `approved` belongs to exactly that question, topic, wordings and answer, and to the "Same words" that affect it. If one of them changes, the test fails until an officer reads the entry again, and the bot treats the entry as a draft. A change to the lists of small words in `src/features/mentions/words.rs` withdraws every approval. The code only finds changes. It does not prove who approved them: the pull request shows that.
 
@@ -66,7 +68,13 @@ If a message has a word or phrase that can mean self-harm, danger or harassment 
 
 For this list only, the bot also reads words that are written in disguise, such as "k1ll", "k i l l", "k*ll", special letters and hidden characters. The list has a few phrases in Spanish, Chinese, Vietnamese and Korean. The file says which come from official pages. Someone who speaks the language should check the others.
 
-**The list cannot notice everyone.** It noticed 36 of 40 messages that were written by someone who had not seen it, and only 10 of 20 less direct ones from a reviewer. So every reply without a clear answer names 911 and 988. In a very long message, only the start and the end are checked. It also notices harmless ones, such as "kill my process", so the text must fit both. Officers should still read the channel.
+**The list cannot notice everyone.** It noticed 36 of 40 messages that were written by someone who had not seen it, and only 10 of 20 less direct ones from a reviewer. Most of those were added. Of 10 even more indirect ones, it noticed only 1. Known misses:
+
+- Hints without a listed word, such as "im on the roof of my dorm" or "i wrote letters to everyone in case im not around next week".
+- Very short messages, such as "i was jumped" or only "pills".
+- Some letters from other alphabets, such as "Нurt myself" with a Cyrillic Н.
+
+So every reply without a clear answer names 911 and 988. But someone over a limit whose message is missed gets that reply only once an hour, and nothing in between. In a very long message, only the start and the end are checked. It also notices harmless ones, such as "kill my process", so the text must fit both. Officers should still read the channel.
 
 ### Evaluation
 
