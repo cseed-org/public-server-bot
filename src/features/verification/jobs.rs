@@ -84,8 +84,8 @@ impl Verification {
             self.tell_officers(None, context).await,
         );
         report(
-            "officers will be told later to check a deleted person's role",
-            self.tell_deleted_meanwhile(context).await,
+            "officers will get a notice later",
+            self.tell_marked(context).await,
         );
         report(
             "a message could not be sent",

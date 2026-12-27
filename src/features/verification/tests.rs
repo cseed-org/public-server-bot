@@ -1254,6 +1254,47 @@ async fn officers_hear_of_a_deletion_later_if_the_channel_is_not_private() {
     assert_eq!(notices(&bot.round().await), [""; 0]);
 }
 
+/// Nothing brings these up again once the day's requests are used.
+#[tokio::test]
+async fn alerts_are_kept_until_the_officer_channel_is_private() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    bot.run(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 38)
+         INSERT INTO verification_requests (id, at, discord_id, address_hash)
+         SELECT 'x' || i, 1800000000, 1, x'00' FROM n",
+    )
+    .await;
+    bot.hold_back();
+    let start = bot.fakes.context.clock.now();
+    for _ in 0..2 {
+        assert_eq!(notices(&bot.email(PERSON, EMAIL).await), [""; 0]);
+        bot.fakes.clock.advance(61);
+    }
+    bot.restart();
+    let (channel, privacy) = bot.hold_back();
+    channel.check_when_due().await;
+    for _ in 0..3 {
+        assert_eq!(notices(&bot.round().await), [""; 0]);
+        bot.fakes.clock.advance(60);
+    }
+    *privacy.0.lock().unwrap() = Ok(());
+    channel.note_change();
+    channel.check_when_due().await;
+    let told = bot.round().await;
+    let mut told = notices(&told);
+    told.sort_unstable();
+    assert_eq!(told.len(), 2, "{told:?}");
+    let young = format!("Held back since <t:{start}:f>: Discord accounts younger");
+    assert!(told[0].starts_with(&young), "{told:?}");
+    let full = format!("Held back since <t:{}:f>: All of today's 40", start + 61);
+    assert!(told[1].starts_with(&full), "{told:?}");
+    for _ in 0..3 {
+        bot.fakes.clock.advance(60);
+        assert_eq!(notices(&bot.round().await), [""; 0]);
+    }
+}
+
 /// Posts every notice. After that, the database cannot save any more.
 struct FillsUp {
     store: Store,

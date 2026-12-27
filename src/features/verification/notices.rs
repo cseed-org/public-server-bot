@@ -15,10 +15,13 @@ use crate::{
     outbound::{NonceFor, nonce},
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 /// In `verification_marks`: a role that may have been given during a deletion, with its time in the
 /// name and the time of the next try in `at`. Nobody knows any more whose role it was.
 const DELETED_MEANWHILE: &str = "deleted_meanwhile:";
+/// In the same table: an alert that was held back. Its name, its time and its text follow.
+const HELD_ALERT: &str = "held_alert:";
 /// After this long, the notice gives the time.
 const A_FEW_MINUTES: i64 = 5 * 60;
 
@@ -109,15 +112,33 @@ fn put_off(db: &Connection, id: i64, until: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The same for a role that may have been given during a deletion. The next try is noted before this
+/// Keeps an alert until the officer channel is private. A newer one of the same name replaces it.
+pub(super) fn keep_alert(
+    db: &mut Connection,
+    name: &str,
+    text: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    let start = format!("{HELD_ALERT}{name}:");
+    tx.execute(
+        "DELETE FROM verification_marks WHERE name GLOB ?1 || '*'",
+        [&start],
+    )?;
+    people::mark(&tx, &format!("{start}{now}:{text}"), 0, now)?;
+    tx.commit()
+}
+
+/// The same as [`claim`] for the notices in `verification_marks`. The next try is noted before this
 /// one, so that nothing is posted again and again while the database cannot save.
 fn claim_mark(db: &mut Connection, now: i64) -> rusqlite::Result<Option<String>> {
     let tx = db.transaction()?;
     let mark = tx
         .query_row(
             "SELECT name FROM verification_marks
-             WHERE name GLOB ?1 || '*' AND at <= ?2 ORDER BY at, name LIMIT 1",
-            params![DELETED_MEANWHILE, now],
+             WHERE (name GLOB ?1 || '*' OR name GLOB ?2 || '*') AND at <= ?3
+             ORDER BY at, name LIMIT 1",
+            params![DELETED_MEANWHILE, HELD_ALERT, now],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
@@ -185,9 +206,9 @@ impl Verification {
             .store
             .call(move |db| people::mark(db, &mark, 0, now));
         let told = match noted.await {
-            Ok(_) => self.tell_deleted_meanwhile(context).await,
+            Ok(_) => self.tell_marked(context).await,
             // It cannot be kept, so there is only this try.
-            Err(_) => post_deleted_meanwhile(now, context)
+            Err(_) => post(deleted_meanwhile(now, now), context)
                 .await
                 .map_err(Into::into),
         };
@@ -196,15 +217,15 @@ impl Verification {
         }
     }
 
-    pub(super) async fn tell_deleted_meanwhile(&self, context: &Context) -> Result<(), Failure> {
+    /// Sends the notices in `verification_marks` that are due.
+    pub(super) async fn tell_marked(&self, context: &Context) -> Result<(), Failure> {
         for _ in 0..PER_ROUND {
             let now = context.clock.now();
             let claimed = context.store.call(move |db| claim_mark(db, now));
             let Some(mark) = claimed.await? else {
                 break;
             };
-            let at = mark.trim_start_matches(DELETED_MEANWHILE).parse();
-            let sent = post_deleted_meanwhile(at.unwrap_or(now), context).await;
+            let sent = post(marked(&mark, now), context).await;
             match sent {
                 Ok(()) => {
                     context
@@ -229,8 +250,33 @@ impl Verification {
     }
 }
 
-async fn post_deleted_meanwhile(at: i64, context: &Context) -> Result<(), SendError> {
-    let when = if context.clock.now() - at < A_FEW_MINUTES {
+async fn post((text, marker): (String, u64), context: &Context) -> Result<(), SendError> {
+    let message = ui::message(text, &[]);
+    context.outbound.officer_question(&message, marker).await?;
+    Ok(())
+}
+
+/// The text and nonce of a notice in `verification_marks`.
+fn marked(mark: &str, now: i64) -> (String, u64) {
+    if let Some(alert) = mark.strip_prefix(HELD_ALERT) {
+        let mut parts = alert.splitn(3, ':').skip(1);
+        let at = parts.next().and_then(|at| at.parse().ok()).unwrap_or(now);
+        let text = format!(
+            "Held back since <t:{at}:f>: {}",
+            parts.next().unwrap_or_default()
+        );
+        // Two alerts can come in one second. The notice below has the number 0.
+        let mut hasher = DefaultHasher::new();
+        mark.hash(&mut hasher);
+        let id = hasher.finish().cast_signed() | 1;
+        return (text, nonce(NonceFor::DeletedMeanwhile, at, id));
+    }
+    let at = mark.trim_start_matches(DELETED_MEANWHILE).parse();
+    deleted_meanwhile(at.unwrap_or(now), now)
+}
+
+fn deleted_meanwhile(at: i64, now: i64) -> (String, u64) {
+    let when = if now - at < A_FEW_MINUTES {
         "in the last few minutes".to_owned()
     } else {
         format!("around <t:{at}:f>")
@@ -240,8 +286,21 @@ async fn post_deleted_meanwhile(at: i64, context: &Context) -> Result<(), SendEr
          they may have the role now. The bot no longer knows who it was. Please check in Discord \
          the people whose data was deleted {when}."
     );
-    let marker = nonce(NonceFor::DeletedMeanwhile, at, 0);
-    let message = ui::message(text, &[]);
-    context.outbound.officer_question(&message, marker).await?;
-    Ok(())
+    (text, nonce(NonceFor::DeletedMeanwhile, at, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_of_one_second_have_different_nonces() {
+        let nonces = [
+            "deleted_meanwhile:1800000000",
+            "held_alert:mail:1800000000:synthetic",
+            "held_alert:role:1800000000:synthetic",
+        ]
+        .map(|mark| marked(mark, 1_800_000_060).1);
+        assert!(nonces[0] != nonces[1] && nonces[0] != nonces[2] && nonces[1] != nonces[2]);
+    }
 }

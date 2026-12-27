@@ -187,7 +187,14 @@ impl Roles {
             SUMMARY => {
                 let since = context.clock.now() - DAY;
                 let counts = state::counts(&context.store, since).await?;
-                let summary = messages::summary(&counts, &self.alerts.lock().await.failing());
+                let channel = context.outbound.officer_channel();
+                let held_back = channel.and_then(|channel| channel.held_back());
+                let held_back = held_back.as_ref().map(|(time, reason)| {
+                    let seconds = i64::try_from(time.as_secs()).unwrap_or(0);
+                    (context.clock.now() - seconds, reason)
+                });
+                let failing = self.alerts.lock().await.failing();
+                let summary = messages::summary(&counts, &failing, held_back);
                 let response = messages::private(summary);
                 context.interactions.respond(press, &response).await?;
             }

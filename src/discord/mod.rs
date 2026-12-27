@@ -366,12 +366,10 @@ pub async fn run(
             },
         }
         let was_connected = std::mem::replace(&mut connected, shard.state().is_identified());
-        if was_connected
-            && !connected
+        if was_connected != connected
             && let Some(channel) = officer_channel
         {
-            // Changes go unnoticed until the bot is back, but it can still post.
-            channel.note_change();
+            channel.note_connection(connected);
         }
         let patience = gateway.health_interval * DATABASE_PATIENCE;
         let late = (answered.1.elapsed() >= patience).then_some("it does not answer");

@@ -1,6 +1,9 @@
 //! What the feature reads from and writes to the database.
 
-use crate::{error::Failure, store::Store};
+use crate::{
+    error::Failure,
+    store::{self, Store},
+};
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet};
 use twilight_model::id::{
@@ -931,6 +934,8 @@ pub async fn clear_log(store: &Store) {
 }
 
 fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result<Forgotten> {
+    // Rows that an index lacks would stay without an error.
+    store::check_intact(transaction, true)?;
     transaction.execute(
         "INSERT OR IGNORE INTO roles_redactions (message_id, channel_id, request_id)
          SELECT message_id, channel_id, id FROM roles_requests
