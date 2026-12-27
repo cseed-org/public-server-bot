@@ -248,36 +248,39 @@ impl Rest {
         if let Some(reason) = permissions.map_or(Some(UNKNOWN_PERMISSION), refusal) {
             return Err(SendError::Refused(reason));
         }
+
         let bot = self
             .fetch(self.own_id().await?)
             .await?
             .ok_or(SendError::Refused("the bot is not in the server"))?;
         // Everyone has the role that shares the server's ID.
+        let is_own = |id: Id<RoleMarker>| bot.roles.contains(&id) || id == self.guild.cast();
         let own: Vec<_> = roles
             .iter()
             .filter(|role| {
                 let id = role["id"].as_str().and_then(|id| id.parse().ok());
-                id.is_some_and(|id| bot.roles.contains(&id) || id == self.guild.cast())
+                id.is_some_and(is_own)
             })
             .collect();
-        let able = (Permissions::ADMINISTRATOR | Permissions::MANAGE_ROLES).bits();
-        let is_able = own.iter().any(|role| {
-            let permissions = role["permissions"].as_str();
-            let bits = permissions.and_then(|raw| raw.parse::<u128>().ok());
-            bits.is_some_and(|bits| bits & u128::from(able) != 0)
-        });
-        if !is_able {
+        let able = Permissions::ADMINISTRATOR.union(Permissions::MANAGE_ROLES);
+        let is_able = |role: &&Value| {
+            let raw = role["permissions"].as_str();
+            // Wider than today's permissions, so that a new one does not hide these two.
+            let permissions: Option<u128> = raw.and_then(|raw| raw.parse().ok());
+            permissions.is_some_and(|all| all & u128::from(able.bits()) != 0)
+        };
+        if !own.iter().any(is_able) {
             return Err(SendError::Refused(
                 "the bot lacks the Manage Roles permission",
             ));
         }
         // At the same position, Discord ranks the older role higher. Treat that as too high.
-        let position = role["position"].as_i64().ok_or(UNREADABLE)?;
         let highest = own
             .iter()
             .filter_map(|role| role["position"].as_i64())
             .max();
-        if highest <= Some(position) {
+        let position = role["position"].as_i64();
+        if position.is_none() || highest <= position {
             return Err(SendError::Refused(
                 "the role is not below the bot's highest role",
             ));

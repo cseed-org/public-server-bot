@@ -97,10 +97,10 @@ pub trait MailSender: Send + Sync {
 }
 
 pub trait RoleChanges: Send + Sync {
+    /// Why this role may not be given out, if so. It only reads, so practice mode uses it too.
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
     /// Must refuse to add a role that `check` refuses.
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
-    /// Whether the bot may give out this role and is able to. It changes nothing.
-    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
 }
 
 pub trait OfficerNotices: Send + Sync {

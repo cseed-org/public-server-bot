@@ -167,12 +167,12 @@ impl MailSender for FakeWorld {
 }
 
 impl RoleChanges for FakeWorld {
-    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
-        self.answer(())
-    }
-
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         self.record(Effect::Role(change))
+    }
+
+    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        self.answer(())
     }
 }
 
