@@ -549,7 +549,11 @@ async fn a_database_that_fails_makes_the_bot_unhealthy() {
     let store = bot.fakes.context.store.clone();
     let broken = store.call(|db| db.execute("DROP TABLE identifies", []));
     broken.await.unwrap();
-    until(|| logs.text().contains("the database does not answer")).await;
+    until(|| {
+        logs.text()
+            .contains("the database does not work: it could not be read")
+    })
+    .await;
     until_healthy(&bot.health_file(), false).await;
     assert!(!bot.task.is_finished());
 }
@@ -638,4 +642,35 @@ async fn a_busy_database_does_not_hold_up_events() {
     release.send(()).unwrap();
     job.await.unwrap().unwrap();
     until_healthy(&bot.health_file(), true).await;
+}
+
+#[tokio::test]
+async fn a_bot_that_cannot_save_is_unhealthy_until_it_can() {
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    let server = FakeGateway::start().await;
+    let bot = Bot::with_times(&server.url, vec![], Duration::from_secs(300), SOON);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    until_healthy(&bot.health_file(), true).await;
+
+    let store = bot.fakes.context.store.clone();
+    let read_only = async |on: bool| {
+        let set = store.call(move |db| db.pragma_update(None, "query_only", on));
+        set.await.unwrap();
+    };
+    read_only(true).await;
+    let row = "INSERT INTO members VALUES (400, 'private-words', 0)";
+    let failed = store.call(move |db| db.execute(row, [])).await;
+    failed.unwrap_err();
+    until_healthy(&bot.health_file(), false).await;
+    assert!(!bot.task.is_finished());
+
+    // It recovers although nothing else is saved.
+    read_only(false).await;
+    until_healthy(&bot.health_file(), true).await;
+    let text = logs.text();
+    let count = |line: &str| text.matches(line).count();
+    assert_eq!(count("the database does not work: it is read-only"), 1);
+    assert_eq!(count("the database works again"), 1);
+    assert!(!text.contains(PRIVATE), "{text}");
 }
