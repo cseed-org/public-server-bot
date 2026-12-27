@@ -4,31 +4,46 @@
 //! repeated: it only decides which of the officers' answers is sent. `docs/mentions.md` explains
 //! the settings and how officers approve an answer.
 
+mod closest;
 pub mod knowledge;
 mod limits;
+mod safety;
 mod words;
 
-pub use limits::{ALL_PER_DAY, PER_DAY, PER_HOUR};
+pub use limits::{ALL_PER_DAY, HELP_PER_HOUR, PER_DAY, PER_HOUR, PRESSES_PER_HOUR};
+pub use safety::may_need_help;
 
-use super::{Context, Feature, Incoming, Mention, Registry};
+use super::{Context, Feature, Incoming, Mention, Registry, custom_id, parse_custom_id};
 use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
 use knowledge::{Entry, Knowledge, Lookup};
-use limits::Claim;
+use limits::{Claim, Help};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use twilight_model::{
+    application::interaction::Interaction,
+    channel::message::{
+        Component, MessageFlags,
+        component::{ActionRow, Button, ButtonStyle},
+    },
     gateway::Intents,
+    http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
     id::{Id, marker::ChannelMarker},
 };
 
 pub const NAME: &str = "mentions";
 
-pub const MIGRATIONS: &[&str] = &[include_str!("0001_questions.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("0001_questions.sql"),
+    include_str!("0002_presses.sql"),
+];
 
 /// The officers' answers, built into the program so that every change to them is reviewed.
 pub const ANSWERS: &str = include_str!("../../../knowledge/cseed.md");
 
 const CHANNELS: &str = "MENTIONS_CHANNEL_IDS";
 const READ_EARLIER: &str = "MENTIONS_READ_EARLIER";
+
+/// Starts the action of a button. The entry's ID follows.
+const SHOW: &str = "show-";
 
 /// Earlier messages count only if they are this new, in seconds.
 const RECENT: i64 = 10 * 60;
@@ -71,11 +86,8 @@ fn register_with(answers: &str, reader: &mut Reader<'_>, registry: &mut Registry
         );
         return;
     }
-    registry.features.push(Arc::new(Mentions {
-        channels,
-        read_earlier,
-        knowledge,
-    }));
+    let mentions = Mentions::new(channels, read_earlier, knowledge);
+    registry.features.push(Arc::new(mentions));
 }
 
 #[derive(Debug)]
@@ -85,21 +97,66 @@ pub struct Mentions {
     /// Off until the privacy check on a test server has passed.
     pub read_earlier: bool,
     pub knowledge: Knowledge,
+    help: Help,
+}
+
+/// A button that shows this entry's answer to whoever presses it.
+fn button(entry: &Entry) -> Component {
+    Component::Button(Button {
+        id: None,
+        custom_id: Some(custom_id(NAME, &format!("{SHOW}{}", entry.id()))),
+        disabled: false,
+        emoji: None,
+        label: Some(entry.question.clone()),
+        style: ButtonStyle::Secondary,
+        url: None,
+        sku_id: None,
+    })
+}
+
+fn message(text: &Entry, offers: &[&Entry]) -> Outgoing {
+    let row = ActionRow {
+        id: None,
+        components: offers.iter().map(|entry| button(entry)).collect(),
+    };
+    let rows = (!offers.is_empty()).then_some(Component::ActionRow(row));
+    Outgoing {
+        text: text.answer.clone(),
+        components: rows.into_iter().collect(),
+    }
 }
 
 impl Mentions {
+    #[must_use]
+    pub fn new(
+        channels: BTreeSet<Id<ChannelMarker>>,
+        read_earlier: bool,
+        knowledge: Knowledge,
+    ) -> Self {
+        Self {
+            channels,
+            read_earlier,
+            knowledge,
+            help: Help::default(),
+        }
+    }
+
     async fn answer(&self, mention: &Mention, context: &Context) -> Result<(), Failure> {
         if !self.channels.contains(&mention.channel) {
             return Ok(());
         }
-        let reply = match limits::claim(&context.store, mention, context.clock.now()).await? {
-            Claim::Ignore => return Ok(()),
-            Claim::Refuse => &self.knowledge.too_many,
-            Claim::Answer => self.choose(mention, context).await,
+        let now = context.clock.now();
+        let claim = limits::claim(&context.store, mention, now).await?;
+        // The limits never keep someone from being pointed to help.
+        let help = || {
+            may_need_help(&mention.text)
+                && self.help.claim(mention.author, mention.message.cast(), now)
         };
-        let reply = Outgoing {
-            text: reply.answer.clone(),
-            components: Vec::new(),
+        let reply = match claim {
+            Claim::Answer => self.choose(mention, context).await,
+            Claim::Refuse | Claim::Ignore if help() => self.choose(mention, context).await,
+            Claim::Refuse => message(&self.knowledge.too_many, &[]),
+            Claim::Ignore | Claim::Repeated => return Ok(()),
         };
         let (channel, reply_to) = (mention.channel, Some(mention.message));
         let sent = context.outbound.post(channel, reply_to, &reply).await?;
@@ -109,9 +166,10 @@ impl Mentions {
 
     /// Picks one of the officers' texts. The logs give its line in the file, and nothing about
     /// who asked or what they wrote.
-    async fn choose(&self, mention: &Mention, context: &Context) -> &Entry {
+    async fn choose(&self, mention: &Mention, context: &Context) -> Outgoing {
         let mut found = self.knowledge.look_up(&mention.text);
-        if matches!(found, Lookup::NeedsTopic) && self.read_earlier {
+        if matches!(found, Lookup::NeedsTopic) && self.read_earlier && !may_need_help(&mention.text)
+        {
             let history = context.history.before(mention.channel, mention.message);
             match history.await {
                 Ok(earlier) => {
@@ -127,15 +185,65 @@ impl Mentions {
         }
         let Lookup::Clear(entry) = found else {
             tracing::info!("no answer is clear");
-            return &self.knowledge.no_answer;
+            return self.offer(&mention.text);
         };
         let line = entry.line;
         if !entry.approved {
             tracing::info!(line, "the answer is still a draft");
-            return &self.knowledge.no_answer;
+            return message(&self.knowledge.no_answer, &[]);
         }
         tracing::info!(line, "found an answer");
-        entry
+        message(entry, &[])
+    }
+
+    /// The closest questions as buttons, or only the way to help for someone who may need it.
+    fn offer(&self, question: &str) -> Outgoing {
+        let knowledge = &self.knowledge;
+        let offers = knowledge.offers(question);
+        let help = may_need_help(question);
+        let text = if help {
+            &knowledge.help_reply
+        } else {
+            &knowledge.closest_reply
+        };
+        match (offers.is_empty(), text.approved) {
+            (false, true) => message(text, &offers),
+            // Help must not wait for the approval of the nicer text.
+            (false, false) if help => message(&knowledge.no_answer, &offers),
+            _ => message(&knowledge.no_answer, &[]),
+        }
+    }
+
+    /// Answers a button press, visibly only to the person who pressed.
+    async fn show(&self, press: &Interaction, context: &Context) -> Result<(), Failure> {
+        let action = parse_custom_id(press).map(|(_, action)| action);
+        let Some(id) = action.and_then(|action| action.strip_prefix(SHOW)) else {
+            return Ok(());
+        };
+        let person = press.author_id().ok_or(Failure("nobody pressed it"))?;
+        // Gone, or no longer approved: ask an officer.
+        let entry = self.knowledge.by_id(id);
+        let now = context.clock.now();
+        let claim = limits::claim_press(&context.store, press.id, person, now).await?;
+        let help =
+            || entry.is_some_and(Entry::is_safety) && self.help.claim(person, press.id.cast(), now);
+        let text = match claim {
+            Claim::Answer => entry.unwrap_or(&self.knowledge.no_answer),
+            Claim::Refuse | Claim::Ignore if help() => entry.unwrap_or(&self.knowledge.no_answer),
+            Claim::Refuse => &self.knowledge.too_many,
+            Claim::Ignore | Claim::Repeated => return Ok(()),
+        };
+        let response = InteractionResponse {
+            kind: InteractionResponseType::ChannelMessageWithSource,
+            data: Some(InteractionResponseData {
+                content: Some(text.answer.clone()),
+                flags: Some(MessageFlags::EPHEMERAL),
+                ..InteractionResponseData::default()
+            }),
+        };
+        context.interactions.respond(press, &response).await?;
+        tracing::info!("answered a button press");
+        Ok(())
     }
 }
 
@@ -157,6 +265,7 @@ impl Feature for Mentions {
         Box::pin(async move {
             match incoming {
                 Incoming::Mention(mention) => self.answer(&mention, context).await,
+                Incoming::Interaction(press) => self.show(&press, context).await,
                 _ => Ok(()),
             }
         })
@@ -199,6 +308,16 @@ Ask an officer.
 Status: approved
 Answer:
 Later.
+
+## Closest questions
+Status: draft
+Answer:
+One of these?
+
+## Someone may need help
+Status: draft
+Answer:
+Help is here.
 
 ## What is alpha?
 Status: approved

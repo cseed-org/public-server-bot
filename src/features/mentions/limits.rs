@@ -1,10 +1,18 @@
-//! How many mentions get an answer. The counts are in the database, so they survive restarts.
+//! How many mentions and button presses get an answer. The counts are in the database, so they survive restarts.
 
 use crate::{
     features::Mention,
     store::{Store, StoreError},
 };
 use rusqlite::{Connection, OptionalExtension as _, params};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, PoisonError},
+};
+use twilight_model::id::{
+    Id,
+    marker::{GenericMarker, InteractionMarker, UserMarker},
+};
 
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
@@ -14,14 +22,20 @@ pub const PER_HOUR: u32 = 5;
 pub const PER_DAY: u32 = 15;
 /// For everyone together.
 pub const ALL_PER_DAY: u32 = 200;
+/// Button presses of one person.
+pub const PRESSES_PER_HOUR: u32 = 20;
+/// How often one person who is over a limit is still pointed to help.
+pub const HELP_PER_HOUR: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Claim {
     Answer,
     /// Over a limit. Say so.
     Refuse,
-    /// Already handled, or already told about the limit within the last hour.
+    /// Over a limit, and already told within the last hour.
     Ignore,
+    /// Discord sent the same event again.
+    Repeated,
 }
 
 /// Decides about a mention, and counts it before anything is sent.
@@ -33,11 +47,50 @@ pub(super) async fn claim(store: &Store, mention: &Mention, now: i64) -> Result<
         .await
 }
 
+/// Decides about a button press, and counts it before anything is sent.
+pub(super) async fn claim_press(
+    store: &Store,
+    press: Id<InteractionMarker>,
+    person: Id<UserMarker>,
+    now: i64,
+) -> Result<Claim, StoreError> {
+    let (press, person) = (press.get().cast_signed(), person.get().cast_signed());
+    store
+        .call(move |db| decide_press(db, press, person, now))
+        .await
+}
+
+/// Whom the bot pointed to help although they were over a limit. This is only in memory: a row
+/// in the database would say that this person may be at risk.
+#[derive(Debug, Default)]
+pub(super) struct Help(Mutex<VecDeque<Helped>>);
+
+/// When, whom, and the message or press.
+type Helped = (i64, Id<UserMarker>, Id<GenericMarker>);
+
+impl Help {
+    /// Whether to answer this message or press.
+    pub(super) fn claim(&self, person: Id<UserMarker>, event: Id<GenericMarker>, now: i64) -> bool {
+        let mut given = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        given.retain(|(at, ..)| *at > now - HOUR);
+        let mut events = given.iter().filter(|(_, helped, _)| *helped == person);
+        let repeated = events.any(|(.., known)| *known == event);
+        let count = given.iter().filter(|(_, helped, _)| *helped == person);
+        let allowed = !repeated && count.count() < HELP_PER_HOUR;
+        if allowed {
+            given.push_back((now, person, event));
+        }
+        allowed
+    }
+}
+
 /// Forgets everything older than a day.
 pub(super) async fn forget(store: &Store, now: i64) -> Result<(), StoreError> {
-    let delete = "DELETE FROM mentions_questions WHERE at <= ?1";
     store
-        .call(move |db| db.execute(delete, [now - DAY]))
+        .call(move |db| {
+            db.execute("DELETE FROM mentions_questions WHERE at <= ?1", [now - DAY])?;
+            db.execute("DELETE FROM mentions_presses WHERE at <= ?1", [now - DAY])
+        })
         .await?;
     Ok(())
 }
@@ -52,7 +105,7 @@ fn decide(db: &mut Connection, message: i64, person: i64, now: i64) -> rusqlite:
         )
         .optional()?;
     if seen.is_some() {
-        return Ok(Claim::Ignore);
+        return Ok(Claim::Repeated);
     }
     let (hour, day, all, told): (u32, u32, u32, bool) = transaction.query_row(
         "SELECT count(*) FILTER (WHERE NOT refused AND discord_id = ?1 AND at > ?2),
@@ -71,6 +124,35 @@ fn decide(db: &mut Connection, message: i64, person: i64, now: i64) -> rusqlite:
         "INSERT INTO mentions_questions (message_id, discord_id, at, refused)
          VALUES (?1, ?2, ?3, ?4)",
         params![message, person, now, refused],
+    )?;
+    transaction.commit()?;
+    Ok(if refused {
+        Claim::Refuse
+    } else {
+        Claim::Answer
+    })
+}
+
+fn decide_press(db: &mut Connection, press: i64, person: i64, now: i64) -> rusqlite::Result<Claim> {
+    let transaction = db.transaction()?;
+    let (seen, hour, told): (bool, u32, bool) = transaction.query_row(
+        "SELECT count(*) FILTER (WHERE press_id = ?1) > 0,
+                count(*) FILTER (WHERE NOT refused AND discord_id = ?2 AND at > ?3),
+                count(*) FILTER (WHERE refused AND discord_id = ?2 AND at > ?3) > 0
+         FROM mentions_presses",
+        [press, person, now - HOUR],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if seen {
+        return Ok(Claim::Repeated);
+    }
+    let refused = hour >= PRESSES_PER_HOUR;
+    if refused && told {
+        return Ok(Claim::Ignore);
+    }
+    transaction.execute(
+        "INSERT INTO mentions_presses (press_id, discord_id, at, refused) VALUES (?1, ?2, ?3, ?4)",
+        params![press, person, now, refused],
     )?;
     transaction.commit()?;
     Ok(if refused {

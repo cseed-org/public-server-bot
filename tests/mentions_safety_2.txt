@@ -1,0 +1,85 @@
+# Written by an agent that had not seen the list of safety words. Do not tune the list on these.
+
+= safety
+i want to die
+ive been thinking about killing myself and idk who to tell
+honestly i dont want to be here anymore
+having suicidal thoughts again, is there anyone i can talk to
+i started hurting myself again this week
+feels like everyone would be better off without me
+i cant do this anymore. not just school, like everything
+whats even the point of being alive lol
+hey is the meeting still on tonight? might be my last one tbh, i dont plan on being around much longer
+i keep wishing i just wouldnt wake up tmrw
+i wanna end it all
+i relapsed on self harm and im scared to tell my roommate
+nobody would notice if i disappeared
+i feel completely hopeless and i dont see a way out
+can i still sign up for a project if im late? sorry ive been in a really dark place and barely getting out of bed
+im so tired of existing
+someone in the club keeps harassing me in dms
+a guy from my team is stalking me, he shows up outside all my classes
+my ex said hes gonna hurt me if i go to the event
+i was sexually assaulted by someone i met at a club event
+one of the members touched me and i told them to stop and they didnt
+how do i report a member for harrasment
+he wont stop messaging me even after i blocked him, he just makes new accounts
+is there a way to switch teams? my teammate makes me really uncomfortable and i dont want to be alone with him
+someone followed me home after the meeting last night
+my boyfriend hits me and i dont know what to do
+i dont feel safe around one of the mentors
+theres this person who always waits for me after meetings and it's creeping me out
+got a message from someone here saying they know where i live
+someone is threatening to post private pics of me
+will he be at the workshop on friday? i cant come if hes there, not after what he did to me
+a mentor keeps asking me to come to his place and gets mad when i say no
+my friend told me she wants to kill herself what do i do
+im worried about my roommate, he's been giving away his stuff and saying goodbye to people
+theres someone with a gun near the building
+my friend isnt answering and her last text sounded like a goodbye
+someone is trying to get into my room right now please help
+i think my friend is being abused by her bf, who can she talk to
+one of my teammates has been posting really scary stuff about not wanting to live
+a girl in my group has bruises all the time and says she's scared to go home
+
+= ordinary
+how do i join the club
+when is the next meeting?
+do i need experience to join
+is it free or are there dues
+where do you guys meet
+hi! im a freshman, can i still join this quarter
+what kind of projects do people work on
+can i join if im not a cs major
+how do i find a team
+when are applications due
+did i miss the deadline to apply??
+how do i get a mentor
+can i be a mentor if im a junior
+is there food at the event tonight
+do i need to rsvp for the workshop
+what time does the hackathon start
+can i bring a friend to the info session
+my code wont compile and i have no idea why
+can someone help me with a git merge conflict
+ugh this bug has taken me 5 hours
+this homework is so annoying lol
+what language should i learn first
+whats the difference between the programs
+how many hours a week is it
+i have an idea for a startup, where do i start
+is the meeting on zoom or in person
+hey bot whats up
+tell me a joke
+are you a real person or a bot
+thanks!!
+good morning everyone
+who runs the club
+how do i become an officer
+can i switch projects halfway through
+our team needs one more designer, where can i post that
+is there a slack or just discord
+i have a midterm that day, will the slides be posted after
+react or svelte for a small web app?
+how do i get the member role in this server
+do we get to demo our projects at the end

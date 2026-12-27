@@ -8,7 +8,7 @@ use public_server_bot::{
     testing::{
         BOT, CHANNEL, PERSON,
         app::{Setup, TestApp, channel_line},
-        payloads::{message, user},
+        payloads::{button_json, message, user},
     },
 };
 use serde_json::{Value, json};
@@ -26,6 +26,16 @@ Status: approved
 Answer:
 Later.
 
+## Closest questions
+Status: approved
+Answer:
+One of these?
+
+## Someone may need help
+Status: approved
+Answer:
+Help is here.
+
 ## When does alpha start?
 Status: approved
 Topic: alpha
@@ -42,17 +52,22 @@ Beta starts at one.
 Status: draft
 Answer:
 Unapproved text.
+
+## I don't feel safe
+Status: approved
+Answer:
+Call 911.
 ";
 
 const PRIVATE: &str = "private-words";
 
 fn setup(read_earlier: bool) -> Setup {
     Setup {
-        features: vec![Arc::new(Mentions {
-            channels: [Id::new(CHANNEL)].into(),
+        features: vec![Arc::new(Mentions::new(
+            [Id::new(CHANNEL)].into(),
             read_earlier,
-            knowledge: Knowledge::parse(&approve(ANSWERS)).unwrap(),
-        })],
+            Knowledge::parse(&approve(ANSWERS)).unwrap(),
+        ))],
         ..Setup::default()
     }
 }
@@ -141,7 +156,7 @@ async fn an_unclear_mention_reads_at_most_ten_earlier_messages() {
     app.discord.wait_for(&channel_line(), 2).await;
     app.stop().await;
 
-    assert_eq!(texts(&app), ["Ask an officer.", "Beta starts at one."]);
+    assert_eq!(texts(&app), ["One of these?", "Beta starts at one."]);
     let reads = app.history_reads();
     assert_eq!(reads.len(), 2);
     for (read, before) in reads.iter().zip(["before=600", "before=610"]) {
@@ -169,7 +184,7 @@ async fn an_old_message_is_not_the_conversation() {
     app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
         .await;
     app.stop().await;
-    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert_eq!(texts(&app), ["One of these?"]);
     assert_eq!(app.history_reads().len(), 1);
     app.assert_private(&[PRIVATE]);
 }
@@ -211,7 +226,7 @@ async fn with_the_setting_off_nothing_is_read() {
     app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
         .await;
     app.stop().await;
-    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert_eq!(texts(&app), ["One of these?"]);
     assert!(app.history_reads().is_empty());
 }
 
@@ -262,7 +277,7 @@ async fn a_failing_discord_does_not_stop_the_bot() {
     app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
         .await;
     app.discord.wait_for(&channel_line(), 1).await;
-    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert_eq!(texts(&app), ["One of these?"]);
 
     app.discord
         .answer(("POST /api/v10/channels/300", 403, error));
@@ -303,7 +318,7 @@ async fn the_message_that_a_mention_replies_to_is_not_used() {
     app.discord.answer(history(&[earlier]));
     app.event("MESSAGE_CREATE", reply).await;
     app.stop().await;
-    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert_eq!(texts(&app), ["One of these?"]);
     assert_eq!(app.history_reads().len(), 1);
     app.assert_private(&[PRIVATE, "when does"]);
 }
@@ -317,4 +332,71 @@ async fn without_channels_the_bot_answers_nobody() {
     app.stop().await;
     assert_eq!(posts(&app), [] as [Value; 0]);
     assert!(app.history_reads().is_empty());
+}
+
+/// Presses the first button of the last post, as Discord would send it.
+fn press(app: &TestApp, id: u64) -> Value {
+    let posts = posts(app);
+    let button = &posts.last().unwrap()["components"][0]["components"][0];
+    let mut press = button_json(button["custom_id"].as_str().unwrap(), true);
+    press["id"] = json!(id.to_string());
+    press
+}
+
+/// The answer to a press: its text, and whether only that person sees it.
+fn answers(app: &TestApp) -> Vec<(String, bool)> {
+    let requests = app.discord.matching("/callback");
+    let answer = |request: &public_server_bot::testing::http::Request| {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["type"], 4);
+        assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
+        let text = body["data"]["content"].as_str().unwrap().to_owned();
+        (text, body["data"]["flags"] == 64)
+    };
+    requests.iter().map(answer).collect()
+}
+
+#[tokio::test]
+async fn a_button_leads_to_a_private_answer_also_after_a_restart() {
+    let mut app = TestApp::start(setup(false)).await;
+    let text = "will alpha start private-words";
+    app.event("MESSAGE_CREATE", mention(600, text)).await;
+    app.discord.wait_for(&channel_line(), 1).await;
+    let [post] = posts(&app).try_into().unwrap();
+    assert_eq!(post["content"], "One of these?");
+    assert_eq!(post["message_reference"]["message_id"], "600");
+    assert_eq!(post["allowed_mentions"]["parse"], json!([]));
+    let row = &post["components"][0]["components"];
+    assert_eq!(row.as_array().unwrap().len(), 1);
+    assert_eq!(row[0]["label"], "When does alpha start?");
+
+    let answer = ("Alpha starts at noon.".to_owned(), true);
+    app.event("INTERACTION_CREATE", press(&app, 700)).await;
+    app.discord.wait_for("/callback", 1).await;
+    app.restart().await;
+    app.event("INTERACTION_CREATE", press(&app, 701)).await;
+    app.discord.wait_for("/callback", 2).await;
+    app.stop().await;
+    assert_eq!(answers(&app), [answer.clone(), answer]);
+    // The answers were posted nowhere else.
+    assert_eq!(posts(&app).len(), 1);
+    app.assert_private(&[PRIVATE, "will alpha"]);
+}
+
+#[tokio::test]
+async fn someone_at_risk_gets_help_and_leaves_no_trace() {
+    let mut app = TestApp::start(setup(true)).await;
+    let text = "I was threatened private-words at alpha";
+    app.event("MESSAGE_CREATE", mention(600, text)).await;
+    app.discord.wait_for(&channel_line(), 1).await;
+    app.event("INTERACTION_CREATE", press(&app, 700)).await;
+    app.stop().await;
+    let [post] = posts(&app).try_into().unwrap();
+    assert_eq!(post["content"], "Help is here.");
+    assert_eq!(
+        post["components"][0]["components"][0]["label"],
+        "I don't feel safe"
+    );
+    assert_eq!(answers(&app), [("Call 911.".to_owned(), true)]);
+    app.assert_private(&[PRIVATE, "threatened", "Help is here", "feel safe"]);
 }

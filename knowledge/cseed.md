@@ -13,7 +13,7 @@ Each question looks like this:
 - `Note:` is for officers, such as what to check and when. The bot never sends it.
 - `Answer:` and then the text, up to 1500 characters. Write links in full, and mention nobody.
 
-The bot answers only if a question has the same words as one wording. Order, capitals, punctuation, plurals, greetings and small words such as "the", "is" and "do" do not matter. Every other word does. When the bot refuses a good question, add it as a wording, and add a similar question to `tests/mentions_questions.txt`. `cargo test` checks this file and names the line of any mistake.
+The bot answers only if a question has the same words as one wording. Order, capitals, punctuation, plurals, greetings and small words such as "the", "is" and "do" do not matter. Every other word does. If no wording fits, the bot offers up to three approved questions as buttons, and a press shows the answer only to the person who pressed. When the bot does not answer a good question directly, add it as a wording, and add a similar question to `tests/mentions_questions.txt`. `cargo test` checks this file and names the line of any mistake.
 
 ## No clear answer
 
@@ -28,6 +28,22 @@ Status: draft
 
 Answer:
 That's a lot of questions, so I'm taking a break. Please try again later. If you need an answer now, ask an officer in this server or email questions@cseed.co.
+
+## Closest questions
+
+Status: draft
+Note: Sent with up to three buttons when no wording fits. Each button is an approved question.
+
+Answer:
+I'm not sure which of these you mean. Press one to see the answer. Only you will see it. If none fits, please ask an officer in this server, or email questions@cseed.co.
+
+## Someone may need help
+
+Status: draft
+Note: Sent when a message has a word that can mean danger, self-harm or harassment, with one button for "I don't feel safe". It is often sent for harmless messages too, so it must fit both. Everyone in the channel sees it.
+
+Answer:
+If something is wrong, or you don't feel safe, press the button to see who can help. Only you will see it. If someone is in danger now, call 911. You can also ask an officer in this server.
 
 ## Same words
 

@@ -4,7 +4,11 @@
 //! apart from small words, plurals and the "Same words". There is no partial match, so a question
 //! that nobody expected is refused instead of guessed.
 
-use super::words::{Vocabulary, is_small_talk, without_references};
+use super::{
+    closest::{Closest, Words},
+    safety::may_need_help,
+    words::{Vocabulary, is_small_talk, without_references},
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +27,12 @@ const BEFORE_TOPIC: [&str; 5] = ["at", "for", "in", "of", "to"];
 const SAME_WORDS: &str = "Same words";
 const NO_ANSWER: &str = "No clear answer";
 const TOO_MANY: &str = "Too many questions";
+const CLOSEST: &str = "Closest questions";
+const HELP: &str = "Someone may need help";
+/// The question with the answer for someone at risk.
+const SAFETY: &str = "I don't feel safe";
+/// What a button can hold.
+const LONGEST_QUESTION: usize = 80;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -43,6 +53,20 @@ pub struct Entry {
     pub answer: String,
 }
 
+impl Entry {
+    /// Names the entry in a button. It stays the same until the question is reworded.
+    #[must_use]
+    pub fn id(&self) -> String {
+        hash([self.question.as_str()])
+    }
+
+    /// Whether this is the answer for someone at risk.
+    #[must_use]
+    pub fn is_safety(&self) -> bool {
+        self.question == SAFETY
+    }
+}
+
 #[derive(Debug)]
 pub struct Knowledge {
     pub entries: Vec<Entry>,
@@ -50,6 +74,11 @@ pub struct Knowledge {
     pub no_answer: Entry,
     /// Sent once to someone who asks too often.
     pub too_many: Entry,
+    /// Sent with the closest questions as buttons.
+    pub closest_reply: Entry,
+    /// Sent with a button for the safety entry.
+    pub help_reply: Entry,
+    closest: Closest,
     vocabulary: Vocabulary,
     /// The words of every wording, and the position of its entry. No two entries share one.
     wordings: BTreeMap<BTreeSet<String>, usize>,
@@ -335,10 +364,27 @@ impl Knowledge {
             TOO_MANY,
             "the section \"Too many questions\" is missing",
         )?;
+        let closest_reply = fixed_reply(
+            &mut sections,
+            CLOSEST,
+            "the section \"Closest questions\" is missing",
+        )?;
+        let help_reply = fixed_reply(
+            &mut sections,
+            HELP,
+            "the section \"Someone may need help\" is missing",
+        )?;
 
         let mut entries = Vec::new();
         let mut wordings: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
+        let mut all_words = Vec::new();
         for (index, section) in sections.iter().enumerate() {
+            if section.heading.chars().count() > LONGEST_QUESTION {
+                return Err(mistake(
+                    section.line,
+                    "the question is longer than 80 characters, so no button can show it",
+                ));
+            }
             let topic = section.topic.map(str::to_lowercase);
             let mut own = BTreeSet::new();
             let mut written = vec![(section.line, section.heading.to_owned())];
@@ -361,7 +407,15 @@ impl Knowledge {
                 }
                 own.insert(words);
             }
-            entries.push(entry(section, &own, &vocabulary)?);
+            let entry = entry(section, &own, &vocabulary)?;
+            let answer = entry.answer.split_whitespace();
+            let answer: Vec<_> = answer.filter(|word| !word.contains("://")).collect();
+            all_words.push(Words {
+                topic: entry.topic.clone(),
+                wordings: own.into_iter().collect(),
+                answer: vocabulary.words(&answer.join(" ")),
+            });
+            entries.push(entry);
         }
         if entries.is_empty() {
             return Err(mistake(1, "there are no questions"));
@@ -370,6 +424,9 @@ impl Knowledge {
             entries,
             no_answer,
             too_many,
+            closest_reply,
+            help_reply,
+            closest: Closest::new(all_words, &vocabulary.topics),
             vocabulary,
             wordings,
         })
@@ -378,11 +435,48 @@ impl Knowledge {
     /// Entries whose status approves something other than what they say now. They count as
     /// drafts. Gives the line of each status, and what it must say to approve the entry.
     pub fn stale(&self) -> impl Iterator<Item = (usize, &str)> {
-        [&self.no_answer, &self.too_many]
+        let fixed = [
+            &self.no_answer,
+            &self.too_many,
+            &self.closest_reply,
+            &self.help_reply,
+        ];
+        fixed
             .into_iter()
             .chain(&self.entries)
             .filter(|entry| entry.stale)
             .map(|entry| (entry.status_line, entry.approval.as_str()))
+    }
+
+    /// What to offer when no answer is clear: at most three approved questions, closest first.
+    /// If the writer may need help, only the safety entry, and nothing until it is approved.
+    #[must_use]
+    pub fn offers(&self, question: &str) -> Vec<&Entry> {
+        if may_need_help(question) {
+            return self.safety().into_iter().collect();
+        }
+        let words = self.vocabulary.words(question);
+        let (words, _) = without_references(&words);
+        let offered = |index: usize| {
+            let entry = self.entries.get(index);
+            entry.is_some_and(|entry| entry.approved && !entry.is_safety())
+        };
+        let closest = self.closest.find(&words, offered).into_iter();
+        closest
+            .filter_map(|index| self.entries.get(index))
+            .collect()
+    }
+
+    fn safety(&self) -> Option<&Entry> {
+        let mut approved = self.entries.iter().filter(|entry| entry.approved);
+        approved.find(|entry| entry.is_safety())
+    }
+
+    /// The approved entry with this [`Entry::id`].
+    #[must_use]
+    pub fn by_id(&self, id: &str) -> Option<&Entry> {
+        let mut approved = self.entries.iter().filter(|entry| entry.approved);
+        approved.find(|entry| entry.id() == id)
     }
 
     /// Looks for the answer with the question alone.
@@ -492,6 +586,16 @@ Ask an officer.
 Status: approved
 Answer:
 Later.
+
+## Closest questions
+Status: approved
+Answer:
+One of these?
+
+## Someone may need help
+Status: approved
+Answer:
+Help is here.
 
 ## Same words
 - join: sign up, register
@@ -756,7 +860,7 @@ Everyone.
         let knowledge = Knowledge::parse(&text).unwrap();
         let lines: Vec<_> = text.lines().collect();
         let stale: Vec<_> = knowledge.stale().collect();
-        assert_eq!(stale.len(), 4);
+        assert_eq!(stale.len(), 6);
         for (line, status) in stale {
             assert_eq!(lines[line - 1], "Status: approved");
             let hash = status.strip_prefix("Status: approved ").unwrap();

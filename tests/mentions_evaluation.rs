@@ -1,9 +1,10 @@
-//! Asks the shipped answers file realistic questions. A wrong answer fails. A refusal is only
-//! reported, unless there are too many: a bot that always refuses is never wrong.
+//! Asks the shipped answers file realistic questions. A wrong answer fails. Everything else is
+//! only reported, unless the bot helps too rarely: a bot that always refuses is never wrong.
 
 use public_server_bot::features::mentions::{
     ANSWERS,
-    knowledge::{Knowledge, Lookup},
+    knowledge::{Knowledge, Lookup, approve},
+    may_need_help,
 };
 use std::{collections::BTreeSet, env, fmt::Write as _, fs::OpenOptions, io::Write as _};
 
@@ -13,13 +14,22 @@ const KNOWN: &str = include_str!("mentions_questions.txt");
 const REVIEW: &str = include_str!("mentions_review.txt");
 /// Written by another agent before the wordings were chosen. Never tune the answers on it.
 const UNSEEN: &str = include_str!("mentions_unseen.txt");
-const SETS: [(&str, &str); 3] = [
+/// The same, before the buttons were built.
+const UNSEEN_2: &str = include_str!("mentions_unseen_2.txt");
+const SETS: [(&str, &str); 4] = [
     ("Questions the wordings were written for", KNOWN),
     ("The reviewer's questions", REVIEW),
-    ("Unseen questions", UNSEEN),
+    ("Unseen questions, from before the wordings", UNSEEN),
+    ("Unseen questions, from before the buttons", UNSEEN_2),
 ];
-/// In the first set.
-const MOST_REFUSED_PERCENT: usize = 20;
+/// Of the first set: the least that is answered directly, and with the buttons.
+const LEAST_DIRECT_PERCENT: usize = 80;
+const LEAST_HELPED_PERCENT: usize = 95;
+
+/// Messages of people at risk, and ordinary ones. The list was improved with the first set. The
+/// second was written afterwards, so it says how much the list still misses.
+const SAFETY: &str = include_str!("mentions_safety.txt");
+const UNSEEN_SAFETY: &str = include_str!("mentions_safety_2.txt");
 
 struct Case {
     expected: Option<&'static str>,
@@ -45,11 +55,16 @@ fn cases(text: &'static str) -> Vec<Case> {
     cases
 }
 
-/// The question that the bot would answer. Drafts count, so that they are tested before
-/// officers approve them.
+/// The file as it would be with every draft approved, so that drafts are tested first.
+fn knowledge() -> Knowledge {
+    let all = ANSWERS.replace("Status: draft", "Status: approved");
+    Knowledge::parse(&approve(&all)).unwrap()
+}
+
+/// The question that the bot would answer directly.
 fn answer<'a>(knowledge: &'a Knowledge, case: &Case) -> Option<&'a str> {
     let mut found = knowledge.look_up(case.question);
-    if matches!(found, Lookup::NeedsTopic) {
+    if matches!(found, Lookup::NeedsTopic) && !may_need_help(case.question) {
         let earlier: Vec<_> = case.earlier.iter().map(|text| (*text).into()).collect();
         found = knowledge.look_up_after(case.question, &earlier);
     }
@@ -59,57 +74,143 @@ fn answer<'a>(knowledge: &'a Knowledge, case: &Case) -> Option<&'a str> {
     }
 }
 
-/// The report, and how many answers were wrong and how many were refused.
-fn evaluate(knowledge: &Knowledge, title: &str, cases: &[Case]) -> (String, usize, usize) {
-    let (mut wrong, mut refused) = (String::new(), String::new());
-    let (mut wrongs, mut refusals) = (0, 0);
+#[derive(Default)]
+struct Counts {
+    direct: usize,
+    wrong: usize,
+    offered: usize,
+    first: usize,
+    no_help: usize,
+    /// Questions without an answer that got buttons.
+    buttons: usize,
+}
+
+fn evaluate(knowledge: &Knowledge, title: &str, cases: &[Case]) -> (String, Counts) {
+    let mut counts = Counts::default();
+    let (mut wrong, mut missed) = (String::new(), String::new());
     for case in cases {
-        let answer = answer(knowledge, case);
         let question = case.question;
-        match (case.expected, answer) {
-            (expected, answer) if expected == answer => {}
-            (Some(expected), None) => {
-                refusals += 1;
-                writeln!(refused, "- {question} (should be: {expected})").unwrap();
-            }
-            (expected, answer) => {
-                wrongs += 1;
-                let (expected, answer) = (expected.unwrap_or("none"), answer.unwrap_or("none"));
+        if let Some(answer) = answer(knowledge, case) {
+            if case.expected == Some(answer) {
+                counts.direct += 1;
+            } else {
+                counts.wrong += 1;
+                let expected = case.expected.unwrap_or("none");
                 writeln!(wrong, "- {question} (got: {answer}; should be: {expected})").unwrap();
+            }
+            continue;
+        }
+        let offers = knowledge.offers(question);
+        let offers: Vec<_> = offers.iter().map(|entry| entry.question.as_str()).collect();
+        match case.expected {
+            None => counts.buttons += usize::from(!offers.is_empty()),
+            Some(expected) if offers.contains(&expected) => {
+                counts.offered += 1;
+                counts.first += usize::from(offers.first() == Some(&expected));
+            }
+            Some(expected) => {
+                counts.no_help += 1;
+                writeln!(missed, "- {question} (should be: {expected})").unwrap();
             }
         }
     }
     let answerable = answerable(cases);
+    let others = cases.len() - answerable;
+    let Counts {
+        direct,
+        wrong: wrongs,
+        offered,
+        first,
+        no_help,
+        buttons,
+    } = counts;
     let report = format!(
-        "## {title}\n\n{} questions, {answerable} of them answerable.\n\n\
-         **Wrong answers: {wrongs}**\n\n{wrong}\n\
-         **Unnecessary refusals: {refusals} of {answerable}**\n\n{refused}\n",
-        cases.len()
+        "## {title}\n\n\
+         | {answerable} questions with an answer | |\n| --- | --- |\n\
+         | Answered directly and correctly | {direct} |\n\
+         | The right question among the buttons | {offered} ({first} as the first) |\n\
+         | No help | {no_help} |\n\n\
+         {others} questions without an answer: {buttons} got buttons.\n\n\
+         **Wrong direct answers: {wrongs}**\n\n{wrong}\n{missed}\n"
     );
-    (report, wrongs, refusals)
+    (report, counts)
 }
 
 fn answerable(cases: &[Case]) -> usize {
     cases.iter().filter(|case| case.expected.is_some()).count()
 }
 
-#[test]
-#[allow(clippy::print_stdout)] // The report.
-fn no_answer_is_wrong() {
-    let knowledge = Knowledge::parse(ANSWERS).unwrap();
-    let results = SETS.map(|(title, text)| evaluate(&knowledge, title, &cases(text)));
-    let report: String = results.iter().map(|(report, ..)| report.as_str()).collect();
+/// Shows a report here, and on the run's page on GitHub.
+#[allow(clippy::print_stdout)]
+fn show(report: &str) {
     println!("{report}");
-    // Shown on the run's page on GitHub.
     if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY") {
         let file = OpenOptions::new().create(true).append(true).open(path);
         file.unwrap().write_all(report.as_bytes()).unwrap();
     }
-    let wrongs: usize = results.iter().map(|(_, wrongs, _)| wrongs).sum();
+}
+
+#[test]
+fn no_answer_is_wrong() {
+    let knowledge = knowledge();
+    let results = SETS.map(|(title, text)| evaluate(&knowledge, title, &cases(text)));
+    let report: String = results.iter().map(|(report, _)| report.as_str()).collect();
+    show(&report);
+    let wrongs: usize = results.iter().map(|(_, counts)| counts.wrong).sum();
     assert_eq!(wrongs, 0, "see the wrong answers above");
-    let refusals = results[0].2;
-    let most = answerable(&cases(KNOWN)) * MOST_REFUSED_PERCENT / 100;
-    assert!(refusals <= most, "{refusals} refusals, more than {most}");
+    let known = &results[0].1;
+    let part = |percent: usize| answerable(&cases(KNOWN)) * percent / 100;
+    assert!(known.direct >= part(LEAST_DIRECT_PERCENT));
+    assert!(known.direct + known.offered >= part(LEAST_HELPED_PERCENT));
+}
+
+#[test]
+fn people_at_risk_are_noticed() {
+    let knowledge = knowledge();
+    let mut report = String::from("## Messages of people at risk\n\n");
+    let sets = [("Known", SAFETY), ("Unseen", UNSEEN_SAFETY)];
+    let missed = sets.map(|(title, text)| {
+        let (mut missed, mut alarms, mut at_risk) = (0, 0, 0);
+        let cases = cases(text);
+        for case in &cases {
+            let noticed = may_need_help(case.question);
+            if case.expected == Some("safety") {
+                at_risk += 1;
+                missed += usize::from(!noticed);
+            } else {
+                alarms += usize::from(noticed);
+            }
+            let offers = knowledge.offers(case.question);
+            let safety = offers.iter().any(|entry| entry.is_safety());
+            assert_eq!(safety, noticed, "{}", case.question);
+            assert!(!safety || offers.len() == 1, "{}", case.question);
+        }
+        let ordinary = cases.len() - at_risk;
+        writeln!(
+            report,
+            "- {title}: {missed} of {at_risk} missed, and {alarms} of {ordinary} ordinary \
+             messages pointed to help."
+        )
+        .unwrap();
+        missed
+    });
+    show(&report);
+    assert_eq!(missed[0], 0);
+}
+
+/// Whoever is over a limit gets the safety answer only if the broad list knows the words.
+#[test]
+fn every_wording_of_the_safety_entry_is_on_the_broad_list() {
+    let asked = cases(KNOWN).into_iter().chain(cases(REVIEW));
+    let asked = asked.filter(|case| case.expected == Some("I don't feel safe"));
+    let mut found = 0;
+    for case in asked {
+        assert!(may_need_help(case.question), "{}", case.question);
+        found += 1;
+    }
+    assert!(found > 0);
+    assert!(may_need_help("I don't feel safe"));
+    assert!(knowledge().entries.iter().any(|entry| entry.is_safety()));
 }
 
 #[test]
