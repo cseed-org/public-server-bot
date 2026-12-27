@@ -1,7 +1,6 @@
 //! The mentions feature against fakes.
 
 use public_server_bot::{
-    app::logging,
     error::SendError,
     features::{
         Feature as _, Incoming,
@@ -9,11 +8,10 @@ use public_server_bot::{
     },
     outbound::Outgoing,
     store::Store,
-    testing::{BOT, CHANNEL, Effect, Fakes, Logs, PERSON, payloads::message},
+    testing::{BOT, CHANNEL, Effect, Fakes, PERSON, payloads::message},
 };
 use serde_json::json;
 use std::sync::Arc;
-use tracing::Level;
 use twilight_model::id::Id;
 
 const ANSWERS: &str = "\
@@ -289,60 +287,18 @@ async fn who_asked_is_forgotten_after_a_day() {
     let store = &fakes.context.store;
     let mut tasks = feature.tasks(&fakes.context);
     let task = tokio::spawn(tasks.remove(0));
+    // Lets the cleanup at the start come first.
+    tokio::task::yield_now().await;
     assert_eq!(rows(store).await, 1);
     fakes.clock.advance(24 * HOUR);
-    // Paused time runs ahead when nothing else is left to do, so this takes no real time.
-    tokio::time::sleep(std::time::Duration::from_secs(2 * 60 * 60)).await;
+    // Paused time jumps ahead, so this takes no real time.
+    for _ in 0..100 {
+        if rows(store).await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).await;
+    }
     assert_eq!(rows(store).await, 0);
     assert!(!task.is_finished());
     task.abort();
-}
-
-#[tokio::test]
-async fn nothing_personal_is_logged_or_stored() {
-    const PRIVATE: &str = "private-words";
-    let logs = Logs::default();
-    let _guard = tracing::subscriber::set_default(logging(Level::DEBUG, logs.clone()));
-    let fakes = Fakes::new();
-    earlier(&fakes, &["zeta private-words", "beta private-words"]);
-    let feature = feature(true);
-    let _tasks = feature.tasks(&fakes.context);
-    let private = format!("when does alpha start {PRIVATE}");
-    let texts = [
-        "when does it start?",
-        &private,
-        "when does alpha start?",
-        "is gamma open",
-    ];
-    for (id, text) in (500..).zip(texts) {
-        let mention = mention(id, PERSON, text);
-        feature.handle(mention, &fakes.context).await.unwrap();
-    }
-    fakes
-        .world
-        .fail_with(Some(SendError::Temporary("synthetic")));
-    let failed = mention(510, PERSON, "when does it start?");
-    feature.handle(failed, &fakes.context).await.unwrap_err();
-    assert_eq!(history_requests(&fakes), 2);
-
-    let text = logs.text();
-    for expected in [
-        "found an answer",
-        "no answer is clear",
-        "still a draft",
-        "could not be read",
-    ] {
-        assert!(text.contains(expected), "{expected}: {text}");
-    }
-    let mut stored = Vec::new();
-    for file in std::fs::read_dir(fakes.dir.path()).unwrap() {
-        stored.extend(std::fs::read(file.unwrap().path()).unwrap());
-    }
-    let stored = String::from_utf8_lossy(&stored);
-    assert!(stored.contains("mentions_questions"));
-    for private in ["private-words", "zeta", "user-400"] {
-        assert!(!text.contains(private), "{private}: {text}");
-        assert!(!stored.contains(private), "{private}");
-    }
-    assert!(!text.contains(&PERSON.to_string()), "{text}");
 }

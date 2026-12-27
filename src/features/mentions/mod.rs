@@ -105,7 +105,8 @@ impl Mentions {
         Ok(())
     }
 
-    /// Picks one of the officers' texts. The logs say which, but not who asked or what.
+    /// Picks one of the officers' texts. The logs give its line in the file, and nothing about
+    /// who asked or what they wrote.
     async fn choose(&self, message: &Message, context: &Context) -> &Entry {
         let mut found = self.knowledge.look_up(&message.content);
         if matches!(found, Lookup::NeedsTopic) && self.read_earlier {
@@ -121,13 +122,13 @@ impl Mentions {
             tracing::info!("no answer is clear");
             return &self.knowledge.no_answer;
         };
-        let answer = &found.entry.question;
+        let line = found.entry.line;
         let confidence = found.confidence;
         if !found.entry.approved {
-            tracing::info!(answer, confidence, "the answer is still a draft");
+            tracing::info!(line, confidence, "the answer is still a draft");
             return &self.knowledge.no_answer;
         }
-        tracing::info!(answer, confidence, "found an answer");
+        tracing::info!(line, confidence, "found an answer");
         found.entry
     }
 }

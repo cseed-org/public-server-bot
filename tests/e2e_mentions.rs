@@ -34,6 +34,11 @@ Status: approved
 Topic: beta
 Answer:
 Beta starts at one.
+
+## Is gamma open?
+Status: draft
+Answer:
+Unapproved text.
 ";
 
 const PRIVATE: &str = "private-words";
@@ -143,6 +148,33 @@ async fn an_unclear_mention_reads_at_most_ten_earlier_messages() {
         );
     }
     app.assert_private(&[PRIVATE, "when does"]);
+}
+
+/// The check for private text proves something only if each outcome was really logged.
+#[tokio::test]
+async fn no_outcome_leaves_a_trace_of_what_people_wrote() {
+    let mut app = TestApp::start(setup(true)).await;
+    app.discord
+        .answer(history(&[said(590, "beta private-words", &[])]));
+    let texts = [
+        "when does it start?",
+        "private-words",
+        "is gamma open?",
+        "when does alpha start?",
+    ];
+    for (id, text) in (600..).zip(texts) {
+        app.event("MESSAGE_CREATE", mention(id, text)).await;
+    }
+    app.stop().await;
+    let logs = app.logs();
+    for outcome in ["found an answer", "no answer is clear", "still a draft"] {
+        assert!(logs.contains(outcome), "{outcome}: {logs}");
+    }
+    let person = PERSON.to_string();
+    for private in ["user-400", person.as_str()] {
+        assert!(!logs.contains(private), "{private}: {logs}");
+    }
+    app.assert_private(&[PRIVATE, "when does", "beta", "gamma"]);
 }
 
 #[tokio::test]

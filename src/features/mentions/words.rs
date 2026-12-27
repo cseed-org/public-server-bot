@@ -5,12 +5,16 @@ use std::collections::BTreeSet;
 /// Words that never change what a question asks. Anything that could, such as "not", "last" or
 /// "free", must stay out: a word that is not here has to be in the wording for it to match.
 const FILLER: &[&str] = &[
-    "a", "about", "am", "an", "and", "are", "at", "be", "bot", "can", "could", "do", "does", "for",
-    "from", "guys", "hello", "hey", "hi", "how", "i", "id", "im", "in", "into", "is", "it", "its",
-    "just", "know", "me", "my", "of", "on", "our", "please", "pls", "plz", "really", "some",
-    "tell", "thank", "thanks", "that", "the", "there", "this", "to", "u", "ur", "us", "wanna",
-    "want", "we", "what", "whats", "which", "will", "with", "would", "you", "your",
+    "a", "about", "am", "an", "and", "are", "at", "be", "bot", "can", "could", "do", "does",
+    "even", "exactly", "for", "from", "guys", "hello", "here", "hey", "hi", "how", "i", "id", "im",
+    "in", "into", "is", "it", "its", "just", "know", "me", "more", "my", "of", "on", "our",
+    "please", "pls", "plz", "really", "so", "some", "tell", "thank", "thanks", "that", "the",
+    "there", "this", "to", "u", "ur", "us", "wanna", "want", "we", "what", "whats", "which",
+    "will", "with", "would", "yo", "you", "your",
 ];
+
+/// Words for something said earlier.
+const REFERENCES: &[&str] = &["it", "its", "that"];
 
 /// How to read words, from the knowledge file.
 #[derive(Debug, Default)]
@@ -46,6 +50,13 @@ impl Vocabulary {
             }
             _ => word,
         }
+    }
+
+    /// Whether the text may be about something that was said earlier, as in "who can join it?".
+    pub(super) fn refers_back(&self, text: &str) -> bool {
+        self.split(text)
+            .iter()
+            .any(|word| REFERENCES.contains(&word.as_str()))
     }
 
     /// The words that matter, in the form that wordings use.
@@ -122,7 +133,7 @@ mod tests {
         );
         assert_eq!(
             words("join <@&7> <#8> https://x.example"),
-            ["7", "8", "example", "https", "join", "x"]
+            ["7", "8", "example", "http", "join", "x"]
         );
         assert_eq!(words("join <@x> <@"), ["join", "x"]);
         assert_eq!(words("加入 join"), ["join", "加入"]);

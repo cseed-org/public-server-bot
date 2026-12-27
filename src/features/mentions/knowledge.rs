@@ -11,8 +11,9 @@ use std::{
     fmt,
 };
 
-/// The least confidence that gives an answer, from 0 to 1.
-pub const THRESHOLD: f64 = 0.7;
+/// The least confidence that gives an answer, from 0 to 1. At 0.75, "where is launchpad?" got the
+/// answer to "where do I apply for launchpad?".
+pub const THRESHOLD: f64 = 0.85;
 /// Discord allows 2000 characters.
 const LONGEST_ANSWER: usize = 1500;
 
@@ -24,6 +25,9 @@ const TOO_MANY: &str = "Too many questions";
 pub struct Entry {
     /// The first wording, as written.
     pub question: String,
+    /// Where it is in the file. The logs name only this, because the question can be close to
+    /// what someone wrote.
+    pub line: usize,
     /// Whether officers approved it. A draft is never posted.
     pub approved: bool,
     /// The program it is about. The question or the conversation must name it.
@@ -171,6 +175,7 @@ fn entry(section: &Section<'_>) -> Result<Entry, Mistake> {
         .ok_or(mistake(section.line, "\"Answer:\" is missing"))?;
     Ok(Entry {
         question: section.heading.to_owned(),
+        line: section.line,
         approved,
         topic: section.topic.map(str::to_lowercase),
         answer: check_answer(*line, answer)?,
@@ -312,16 +317,16 @@ impl Knowledge {
     #[must_use]
     pub fn look_up(&self, question: &str) -> Lookup<'_> {
         let words = self.vocabulary.words(question);
-        if let Some(found) = self.pick(&words) {
-            return Lookup::Clear(found);
-        }
+        let found = self.pick(&words).map_or(Lookup::Unclear, Lookup::Clear);
         let helps = |topic: &String| self.pick(&with(&words, topic)).is_some();
         // A greeting asks nothing, and a question that names a program needs no other.
         let open = !words.is_empty() && self.topics_in(&words).next().is_none();
-        if open && self.vocabulary.topics.iter().any(helps) {
+        // "Who can join it?" looks clear, but "it" may be a program.
+        let settled = matches!(found, Lookup::Clear(_)) && !self.vocabulary.refers_back(question);
+        if open && !settled && self.vocabulary.topics.iter().any(helps) {
             Lookup::NeedsTopic
         } else {
-            Lookup::Unclear
+            found
         }
     }
 
@@ -489,29 +494,41 @@ No.
 
     #[test]
     fn a_missing_common_word_lowers_the_confidence_only_a_little() {
-        let entries = "\
-## alpha one rare
-Status: approved
-Answer:
-1
-
-## alpha two
-Status: approved
-Answer:
-2
-
-## alpha three
-Status: approved
-Answer:
-3
-";
-        let knowledge = Knowledge::parse(&file(entries)).unwrap();
+        let mut entries = String::new();
+        for heading in ["alpha one rare", "alpha two", "alpha three", "alpha four"] {
+            entries += &format!("## {heading}\nStatus: approved\nAnswer:\n{heading}\n\n");
+        }
+        let knowledge = Knowledge::parse(&file(&entries)).unwrap();
         let Lookup::Clear(found) = knowledge.look_up("one rare") else {
             panic!("not clear");
         };
-        assert_eq!(found.entry.answer, "1");
-        assert!((found.confidence - 2.0 / (2.0 + 1.0 / 3.0)).abs() < 1e-9);
+        assert_eq!(found.entry.answer, "alpha one rare");
+        assert!((found.confidence - 2.0 / 2.25).abs() < 1e-9);
         assert!(matches!(knowledge.look_up("alpha rare"), Lookup::Unclear));
+    }
+
+    #[test]
+    fn a_word_like_it_asks_for_the_conversation() {
+        let entries = "\
+## who can join
+Status: approved
+Answer:
+Club.
+
+## who can join alpha
+Status: approved
+Topic: alpha
+Answer:
+Alpha.
+";
+        let knowledge = Knowledge::parse(&file(entries)).unwrap();
+        assert_eq!(found(&knowledge, "who can join?"), Some("Club.".into()));
+        let question = "who can join it?";
+        assert!(matches!(knowledge.look_up(question), Lookup::NeedsTopic));
+        let Lookup::Clear(found) = knowledge.look_up_after(question, &["alpha!".into()]) else {
+            panic!("not clear");
+        };
+        assert_eq!(found.entry.answer, "Alpha.");
     }
 
     #[test]

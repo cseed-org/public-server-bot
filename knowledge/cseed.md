@@ -36,12 +36,17 @@ That's a lot of questions, so I'm taking a break. Please try again later. If you
 - launchpad: launch pad
 - saturdays: saturday session, saturday build session, saturdays session, cseed saturdays
 - join: sign up, signup, register, become a member, become member, get in, membership
-- apply: application, applying
+- apply: application, applying, app
+- go: come, attend
 - anyone: anybody, everyone
 - email: e mail
 - start: begin
-- run: happen, take place
+- run: happen, happening, take place
 - group: team, with friends, with a friend, with other people, together
+- instagram: insta, ig
+- contact: reach, get in touch with, message
+- miss: skip
+- freshman: freshmen, first year
 - alone: solo, by myself, on my own
 - idea: project idea
 
@@ -52,6 +57,7 @@ Status: draft
 - cseed
 - tell me about cseed
 - what does cseed do
+- what is cseed for
 - what is cseed all about
 - explain cseed
 
@@ -85,6 +91,7 @@ Status: draft
 - where do I join
 - where can I join cseed
 - join form
+- where is the join form
 - link to join
 - how do I become a cseed member
 - how do I become a member of cseed
@@ -108,13 +115,19 @@ Status: draft
 - can I join with any major
 - what majors can join
 - do I need to be a CS major to join
+- can I join if I'm not in CS
+- can I join if I'm not a CS major
 - do I have to be a CS major to join cseed
 - do I need experience to join
+- can I join with no experience
+- can I join without experience
 - do I need experience to join cseed
 - do I need coding experience to join
 - can UW Bothell students join
 - can UW Tacoma students join
 - can Bothell and Tacoma students join
+- can Bothell students join
+- can Tacoma students join
 
 Answer:
 Membership is for University of Washington students at Seattle, Bothell and Tacoma. Every major and every experience level is welcome. Join at https://cseed.co/join/
@@ -125,9 +138,9 @@ Status: draft
 Topic: buildspace
 
 - tell me about buildspace
+- what is buildspace all about
 - how does buildspace work
 - what do you do in buildspace
-- what happens in buildspace
 - explain buildspace
 - what is the buildspace program
 
@@ -149,6 +162,12 @@ Topic: buildspace
 - which quarters does buildspace run
 - is buildspace in the winter
 - is there a winter buildspace cohort
+- is there a winter buildspace
+- is there a spring buildspace
+- is there a fall buildspace
+- does buildspace run in spring
+- does buildspace run in fall
+- when does buildspace run next
 - does buildspace run in winter
 
 Answer:
@@ -163,11 +182,13 @@ Topic: buildspace
 - how do I get into buildspace
 - where do I apply for buildspace
 - where is the buildspace application
+- where is the buildspace application form
 - buildspace application link
 - buildspace application form
 - when do buildspace applications open
 - when does the next buildspace application open
 - when can I apply for buildspace
+- can I still apply to buildspace
 - are buildspace applications open
 - is the buildspace application open yet
 - are buildspace applications open now
@@ -186,8 +207,10 @@ Topic: buildspace
 - can anyone join buildspace
 - is buildspace open to anyone
 - is buildspace open to all majors
+- is buildspace open to any major
+- is buildspace open to every major
 - can freshmen apply to buildspace
-- can first years apply to buildspace
+- can freshmen join buildspace
 - can seniors apply to buildspace
 - what majors can apply to buildspace
 - do I need to be a CS major to apply to buildspace
@@ -206,7 +229,11 @@ Topic: buildspace
 - do I need a project for buildspace
 - do I need a project to apply to buildspace
 - do I have to have an idea for buildspace
+- do I need to have an idea to apply to buildspace
+- do I need an idea before I apply to buildspace
+- do I need to have an idea before I apply to buildspace
 - can I apply to buildspace without an idea
+- can I apply to buildspace without a project
 - can I join buildspace without an idea
 - what if I have no idea for buildspace
 - what if I don't have an idea for buildspace
@@ -242,9 +269,11 @@ Topic: buildspace
 - do I need to attend all buildspace sessions
 - is buildspace attendance required
 - is buildspace attendance mandatory
+- is it mandatory to go to every buildspace session
 - can I miss a buildspace session
 - how many buildspace sessions can I miss
 - what if I miss a buildspace session
+- what happens if I miss a buildspace session
 - what is the buildspace attendance policy
 
 Answer:
@@ -257,6 +286,7 @@ Topic: buildspace
 
 - how many weeks is buildspace
 - how long does buildspace last
+- how long does buildspace take
 - how long does buildspace run
 - how long is a buildspace cohort
 
@@ -302,6 +332,7 @@ Topic: buildspace
 - what projects can I do in buildspace
 - what kind of projects are in buildspace
 - can I build hardware in buildspace
+- can I do hardware in buildspace
 - can I do a hardware project in buildspace
 - does my buildspace project have to be software
 - does my buildspace project have to be a startup
@@ -315,6 +346,7 @@ Status: draft
 Topic: buildher
 
 - tell me about buildHER
+- what is buildHER all about
 - what does buildHER do
 - explain buildHER
 - who is buildHER for
@@ -336,6 +368,8 @@ Topic: launchpad
 - who can apply to launchpad
 - who can join launchpad
 - how long is launchpad
+- how long does launchpad last
+- how long does launchpad run
 - how many weeks is launchpad
 
 Answer:
@@ -349,6 +383,7 @@ Topic: launchpad
 - when is launchpad
 - when does launchpad start
 - when is the next launchpad cohort
+- when is the launchpad cohort
 - when does the next launchpad cohort start
 - what quarter is launchpad
 - how do I apply to launchpad
@@ -370,7 +405,7 @@ Topic: saturdays
 - what is the saturday session
 - how do saturdays work
 - what do you do at saturdays
-- what happens at saturdays
+- what do people do at saturdays
 - explain saturdays
 
 Answer:
@@ -384,6 +419,8 @@ Topic: saturdays
 - what time are saturdays
 - what time is the saturday session
 - what time do saturdays start
+- when do saturdays run
+- what time do saturdays run
 - when do saturdays start
 - what time do saturdays end
 - when do saturdays end
@@ -392,6 +429,9 @@ Topic: saturdays
 - when is the next saturdays
 - are saturdays every week
 - are saturdays weekly
+- when are saturdays held
+- are saturdays held every week
+- are saturdays held weekly
 
 Answer:
 saturdays run weekly, 12 PM to 3 PM. Check https://luma.com/uwcseed before you go, because plans can change.
@@ -402,6 +442,7 @@ Status: draft
 Topic: saturdays
 
 - where are saturdays held
+- where do I go for saturdays
 - where do saturdays run
 - where do saturdays meet
 - what is the location of saturdays
@@ -424,7 +465,11 @@ Topic: saturdays
 - do I need a project for saturdays
 - do I need an idea for saturdays
 - can I come to saturdays without a project
+- do I need an idea to go to saturdays
+- do I need a project to go to saturdays
 - what should I bring to saturdays
+- should I bring anything to saturdays
+- do I need to bring anything to saturdays
 - what do I need to bring to saturdays
 
 Answer:
@@ -436,6 +481,12 @@ Status: draft
 
 - when is the next cseed event
 - what events are coming up
+- what is coming up
+- what events do you have
+- are there events this week
+- are there any events this week
+- what events are happening
+- are there any events coming up
 - what are the upcoming events
 - upcoming cseed events
 - what cseed events are coming up
@@ -445,9 +496,13 @@ Status: draft
 - event calendar
 - cseed event calendar
 - where is the event calendar
+- where is the calendar
+- where can I find the calendar
+- calendar link
 - is there an event calendar
 - event schedule
 - when is the next meeting
+- when is the next cseed meeting
 - when are cseed events
 - how do I sign up for events
 - where do I RSVP for events
@@ -460,6 +515,8 @@ Upcoming events and sign-ups are on our calendar: https://luma.com/uwcseed
 Status: draft
 
 - cseed instagram
+- instagram link
+- linkedin link
 - what is your instagram
 - what is the instagram
 - do you have an instagram
@@ -488,6 +545,9 @@ Status: draft
 - how do I email cseed
 - who can I email with questions
 - how do I contact an officer
+- who do I contact
+- who should I contact
+- who should I contact with questions
 - how do I contact the officers
 - how do I talk to an officer
 
@@ -518,6 +578,9 @@ Status: draft
 - where is the code of conduct
 - cseed code of conduct
 - what are the cseed rules
+- where are the rules
+- where can I read the rules
+- where can I read the code of conduct
 - how do I report someone
 - how do I report a member
 - how do I report harassment
@@ -537,6 +600,8 @@ Status: draft
 - can I donate to cseed
 - how can I give to cseed
 - how can I sponsor cseed
+- can a company sponsor cseed
+- how can my company sponsor cseed
 - how do I become a sponsor
 
 Answer:
