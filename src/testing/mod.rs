@@ -17,9 +17,9 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        DirectMessages, Existing, InteractionReplies, Mail, MailSender, MemberLookup,
-        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
-        check_private,
+        ChannelMessages, DirectMessages, Existing, InteractionReplies, Mail, MailSender,
+        MemberLookup, Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges,
+        Senders, ServerMembers, check_private,
     },
     store::Store,
 };
@@ -39,7 +39,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{MessageMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -92,6 +92,11 @@ impl Clock for FakeClock {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     DirectMessage(Id<UserMarker>, Outgoing),
+    ChannelMessage {
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: Outgoing,
+    },
     Mail {
         to: String,
         subject: String,
@@ -99,6 +104,7 @@ pub enum Effect {
         idempotency_key: String,
     },
     Role(RoleChange),
+    Nickname(Id<UserMarker>, String),
     OfficerNotice(Outgoing),
     OfficerEdit(Id<MessageMarker>, Outgoing),
     Response(Box<InteractionResponse>),
@@ -155,6 +161,21 @@ impl DirectMessages for FakeWorld {
     }
 }
 
+impl ChannelMessages for FakeWorld {
+    fn post<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::ChannelMessage {
+            channel,
+            reply_to,
+            message: message.clone(),
+        })
+    }
+}
+
 impl MailSender for FakeWorld {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>> {
         self.record(Effect::Mail {
@@ -173,6 +194,16 @@ impl RoleChanges for FakeWorld {
 
     fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
         self.answer(())
+    }
+}
+
+impl Nicknames for FakeWorld {
+    fn set<'a>(
+        &'a self,
+        member: Id<UserMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::Nickname(member, name.to_owned()))
     }
 }
 
@@ -275,8 +306,10 @@ impl Fakes {
         let world = Arc::new(FakeWorld::default());
         let senders = Senders {
             direct_messages: world.clone(),
+            channels: world.clone(),
             mail: world.clone(),
             roles: world.clone(),
+            nicknames: world.clone(),
             officers: world.clone(),
         };
         let context = Context {

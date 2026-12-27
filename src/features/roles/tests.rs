@@ -1685,8 +1685,10 @@ fn quirks(rig: &mut Rig, fault: Fault) -> Arc<Quirks> {
     });
     let senders = Senders {
         direct_messages: world.clone(),
-        mail: world,
+        channels: world.clone(),
+        mail: world.clone(),
         roles: quirks.clone(),
+        nicknames: world,
         officers: quirks.clone(),
     };
     let (store, clock) = (context.store.clone(), context.clock.clone());
@@ -2746,8 +2748,10 @@ impl SmallDisk {
         let world = rig.fakes.world.clone();
         let senders = Senders {
             direct_messages: world.clone(),
+            channels: world.clone(),
             mail: world.clone(),
             roles: self.clone(),
+            nicknames: world.clone(),
             officers: world,
         };
         let context = &mut rig.fakes.context;

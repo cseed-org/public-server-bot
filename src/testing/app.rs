@@ -8,16 +8,20 @@ use super::{
     privacy, until, within,
 };
 use crate::{
-    app,
+    Boxed, app,
     config::Config,
-    features::Feature,
+    error::Failure,
+    features::{Context, Feature, Incoming},
     health,
     services::{FakeAddresses, Services},
 };
 use serde_json::{Value, json};
 use std::{fs, process::ExitCode, sync::Arc};
 use tempfile::TempDir;
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinHandle,
+};
 use tracing::{Level, subscriber::DefaultGuard};
 
 /// The channel that a DM goes to.
@@ -207,6 +211,12 @@ impl TestApp {
         self.run().await;
     }
 
+    /// Starts a stopped bot again a minute later, with the same database.
+    pub async fn restart_stopped(&mut self) {
+        self.clock.advance(60);
+        self.run().await;
+    }
+
     /// Waits until this query on the bot's database finds something. Before a restart, wait for what
     /// the bot saves after sending: a stop in between makes it send again.
     pub async fn saved(&self, query: &str) {
@@ -234,6 +244,28 @@ impl TestApp {
         requests
     }
 
+    /// The tables that hold something about this person. Stop the bot first.
+    #[must_use]
+    pub fn tables_about(&self, person: u64) -> Vec<String> {
+        assert!(self.running.is_none(), "the bot still runs");
+        let db = rusqlite::Connection::open(self.dir.path().join("bot.sqlite3")).unwrap();
+        let mut tables = db
+            .prepare(
+                "SELECT t.name FROM sqlite_schema AS t JOIN pragma_table_info(t.name) AS c
+                 WHERE t.type = 'table' AND c.name = 'discord_id' ORDER BY t.name",
+            )
+            .unwrap();
+        let tables = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        let mut tables: Vec<_> = tables.map(Result::unwrap).collect();
+        tables.retain(|table| {
+            let any = format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE discord_id = ?1)");
+            let person = person.cast_signed();
+            db.query_row(&any, [person], |row| row.get::<_, bool>(0))
+                .unwrap()
+        });
+        tables
+    }
+
     /// Fails if any of `private`, or a secret, is in the logs or the database. Call it at the end
     /// of every journey, with each message, email and code that the journey used.
     pub fn assert_private(&self, private: &[&str]) {
@@ -241,6 +273,34 @@ impl TestApp {
         private.extend(self.secrets().iter().map(|(_, secret)| secret));
         let leaks = privacy::leaks(&self.logs(), self.dir.path(), &private);
         assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+}
+
+/// A feature whose job lasts until the bot stops all jobs, and tells when that happens.
+#[derive(Debug)]
+pub struct TellsWhenStopping(pub Arc<Notify>);
+
+impl Feature for TellsWhenStopping {
+    fn name(&self) -> &'static str {
+        "stopping"
+    }
+
+    fn handle<'a>(&'a self, _: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn tasks(&self, _: &Context) -> Vec<Boxed<'static, ()>> {
+        struct Tell(Arc<Notify>);
+        impl Drop for Tell {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let tell = Tell(self.0.clone());
+        vec![Box::pin(async move {
+            let _tell = tell;
+            std::future::pending().await
+        })]
     }
 }
 

@@ -3,8 +3,8 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing, RoleAction, RoleChange,
-        RoleChanges, Sent, ServerMembers,
+        ChannelMessages, DirectMessages, InteractionReplies, Mail, Nicknames, OfficerNotices,
+        Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -65,7 +65,15 @@ async fn practice_mode_changes_nothing_outside() {
         outbound.direct_message(person, &note()).await,
         Ok(Sent::Practice)
     );
+    assert_eq!(
+        outbound.post(Id::new(CHANNEL), None, &note()).await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
+    assert_eq!(
+        outbound.set_nickname(person, "Name").await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_question(&note(), 7).await, Ok(None));
     assert_eq!(
@@ -88,19 +96,31 @@ async fn outside_practice_mode_everything_is_sent() {
         outbound.direct_message(person, &note()).await,
         Ok(Sent::Yes)
     );
+    let reply_to = Some(Id::new(500));
+    assert_eq!(
+        outbound.post(Id::new(CHANNEL), reply_to, &note()).await,
+        Ok(Sent::Yes)
+    );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Yes));
+    assert_eq!(outbound.set_nickname(person, "Name").await, Ok(Sent::Yes));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Yes));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Yes));
     assert_eq!(
         fakes.world.effects(),
         [
             Effect::DirectMessage(person, note()),
+            Effect::ChannelMessage {
+                channel: Id::new(CHANNEL),
+                reply_to,
+                message: note(),
+            },
             Effect::Mail {
                 to: "person@example.com".into(),
                 subject: "subject".into(),
                 text: "text".into(),
                 idempotency_key: "key-1".into(),
             },
+            Effect::Nickname(person, "Name".into()),
             Effect::OfficerNotice(note()),
             Effect::Role(CHANGE),
         ]
@@ -154,6 +174,35 @@ async fn messages_go_out_without_pings() {
     for request in &requests[1..] {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["allowed_mentions"]["parse"], json!([]), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_channel_message_can_reply_without_a_ping() {
+    let server = FakeHttp::start(vec![("/channels/300/", 200, message("", &[]))]).await;
+    let rest = rest(&server);
+    let channel = Id::new(CHANNEL);
+    rest.post(channel, None, &note()).await.unwrap();
+    rest.post(channel, Some(Id::new(500)), &note())
+        .await
+        .unwrap();
+    let bodies: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert!(bodies[0].get("message_reference").is_none());
+    let reference = &bodies[1]["message_reference"];
+    assert_eq!(reference["message_id"], "500");
+    // The person may have deleted the message by now.
+    assert_eq!(reference["fail_if_not_exists"], false);
+    for body in bodies {
+        assert_eq!(body["content"], "hello @everyone");
+        assert!(body.get("nonce").is_none(), "{body}");
+        let allowed = &body["allowed_mentions"];
+        assert_eq!(allowed["parse"], json!([]), "{body}");
+        // Without this, a reply pings its author.
+        assert_ne!(allowed["replied_user"], true, "{body}");
     }
 }
 
@@ -352,6 +401,16 @@ async fn practice_mode_says_when_a_role_would_be_refused() {
     );
     assert_eq!(log_statuses(&fakes).await, ["practice", "practice"]);
     assert_eq!(fakes.world.effects(), []);
+}
+
+#[tokio::test]
+async fn a_nickname_is_set() {
+    let route = ("/members/400", 200, member_json(PERSON, &[]));
+    let server = FakeHttp::start(vec![route]).await;
+    rest(&server).set(Id::new(PERSON), "Name").await.unwrap();
+    let request = &server.requests()[0];
+    assert_eq!(request.line, "PATCH /api/v10/guilds/200/members/400");
+    assert_eq!(request.body, r#"{"nick":"Name"}"#);
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@ use crate::{
     features::OFFICER_PERMISSIONS,
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, Viewer},
     outbound::{
-        DirectMessages, InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
-        RoleChange, RoleChanges, ServerMembers, check_private,
+        ChannelMessages, DirectMessages, InteractionReplies, Nicknames, OfficerNotices, Outgoing,
+        REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -179,9 +179,10 @@ impl Rest {
             .map_err(|error| send_error(&error))
     }
 
-    async fn post(
+    async fn create(
         &self,
         to: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
         message: &Outgoing,
         marker: Option<u64>,
     ) -> Result<Id<MessageMarker>, SendError> {
@@ -191,6 +192,13 @@ impl Rest {
             "components": message.components,
             "allowed_mentions": AllowedMentions::default(),
         });
+        if let Some(reply_to) = reply_to {
+            // If that message is gone by now, this is posted without the reference.
+            body["message_reference"] = json!({
+                "message_id": reply_to,
+                "fail_if_not_exists": false,
+            });
+        }
         if let Some(marker) = marker {
             body["nonce"] = marker.into();
             body["enforce_nonce"] = true.into();
@@ -473,7 +481,22 @@ impl DirectMessages for Rest {
                 .model()
                 .await
                 .map_err(|_| UNREADABLE)?;
-            self.post(channel.id, message, None).await.map(drop)
+            self.create(channel.id, None, message, None).await.map(drop)
+        })
+    }
+}
+
+impl ChannelMessages for Rest {
+    fn post<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            self.create(channel, reply_to, message, None)
+                .await
+                .map(drop)
         })
     }
 }
@@ -488,7 +511,7 @@ impl OfficerNotices for Rest {
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
             let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
-            self.post(channel, message, marker).await
+            self.create(channel, None, message, marker).await
         })
     }
 
@@ -540,6 +563,24 @@ impl RoleChanges for Rest {
                 }
             };
             result.map(drop).map_err(|error| send_error(&error))
+        })
+    }
+}
+
+impl Nicknames for Rest {
+    fn set<'a>(
+        &'a self,
+        member: Id<UserMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            self.client
+                .update_guild_member(self.guild, member)
+                .nick(Some(name))
+                .reason("asked for with a button")
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
         })
     }
 }

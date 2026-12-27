@@ -22,7 +22,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
         Id,
-        marker::{MessageMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -93,6 +93,17 @@ pub trait DirectMessages: Send + Sync {
     ) -> Boxed<'a, Result<(), SendError>>;
 }
 
+pub trait ChannelMessages: Send + Sync {
+    /// Posts in a server channel, as a reply if `reply_to` is set. Must ping nobody, not even
+    /// the person replied to.
+    fn post<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
+}
+
 pub trait MailSender: Send + Sync {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
 }
@@ -102,6 +113,12 @@ pub trait RoleChanges: Send + Sync {
     fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
     /// Must refuse to add a role that `check` refuses.
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
+}
+
+pub trait Nicknames: Send + Sync {
+    /// Sets someone's name in the server. Discord allows 32 characters.
+    fn set<'a>(&'a self, member: Id<UserMarker>, name: &'a str)
+    -> Boxed<'a, Result<(), SendError>>;
 }
 
 pub trait OfficerNotices: Send + Sync {
@@ -226,8 +243,10 @@ pub enum Sent {
 #[derive(Clone)]
 pub struct Senders {
     pub direct_messages: Arc<dyn DirectMessages>,
+    pub channels: Arc<dyn ChannelMessages>,
     pub mail: Arc<dyn MailSender>,
     pub roles: Arc<dyn RoleChanges>,
+    pub nicknames: Arc<dyn Nicknames>,
     pub officers: Arc<dyn OfficerNotices>,
 }
 
@@ -315,8 +334,32 @@ impl Outbound {
         .await
     }
 
+    /// Posts a message that everyone in the channel sees, as a reply if `reply_to` is set.
+    pub async fn post(
+        &self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        self.send("a channel message", || {
+            self.senders.channels.post(channel, reply_to, message)
+        })
+        .await
+    }
+
     pub async fn mail(&self, mail: &Mail) -> Result<Sent, SendError> {
         self.send("an email", || self.senders.mail.send(mail)).await
+    }
+
+    pub async fn set_nickname(
+        &self,
+        member: Id<UserMarker>,
+        name: &str,
+    ) -> Result<Sent, SendError> {
+        self.send("a nickname change", || {
+            self.senders.nicknames.set(member, name)
+        })
+        .await
     }
 
     /// Fails with [`HELD_BACK`] while others than officers may see the channel. Keep the notice then,
@@ -328,9 +371,9 @@ impl Outbound {
         })
     }
 
-    /// An officer notice that must not come twice, or may have to be changed later. Returns its ID, or `None` in
-    /// practice mode. If Discord's answer is lost, trying again within a few minutes with the same
-    /// `marker` does not post it twice.
+    /// An officer notice that must not come twice, or may have to be changed later. Returns its ID,
+    /// or `None` in practice mode. If Discord's answer is lost, trying again within a few minutes
+    /// with the same `marker` does not post it twice.
     pub async fn officer_question(
         &self,
         message: &Outgoing,
