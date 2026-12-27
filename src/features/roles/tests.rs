@@ -2332,9 +2332,15 @@ async fn officers_are_told_if_a_deletion_during_a_decision_is_not_complete() {
             .await;
         rig.press(&press).await.unwrap_err();
         let text = rig.last_edit().text;
-        assert!(text.contains("run `/roles-forget` for them again"), "{text}");
+        assert!(
+            text.contains("run `/roles-forget` for them again"),
+            "{text}"
+        );
         assert!(!text.contains(&PERSON.to_string()), "{text}");
-        assert!(!text.contains("check it in Discord"), "no role changed: {text}");
+        assert!(
+            !text.contains("check it in Discord"),
+            "no role changed: {text}"
+        );
         assert!(rig.last_edit().components.is_empty());
 
         // Nothing replaces that text later.
