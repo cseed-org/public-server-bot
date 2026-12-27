@@ -2180,7 +2180,8 @@ async fn someone_who_left_is_not_contacted() {
 
 #[tokio::test]
 async fn nothing_is_kept_about_someone_who_left_uncontacted() {
-    const UNCONTACTED: &str = "SELECT (SELECT count(*) FROM verification_people WHERE discord_id = 401)
+    const UNCONTACTED: &str =
+        "SELECT (SELECT count(*) FROM verification_people WHERE discord_id = 401)
          + (SELECT count(*) FROM verification_met WHERE discord_id = 401)";
     let mut bot = Bot::new();
     bot.invited(402).await;
