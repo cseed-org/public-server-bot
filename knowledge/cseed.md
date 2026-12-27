@@ -13,7 +13,7 @@ Each question looks like this:
 - `Note:` is for officers, such as what to check and when. The bot never sends it.
 - `Answer:` and then the text, up to 1500 characters. Write links in full, and mention nobody.
 
-The bot answers only if a question has the same words as one wording. Order, capitals, punctuation, plurals, greetings and small words such as "the", "is" and "do" do not matter. Every other word does. If no wording fits, the bot offers up to three approved questions as buttons, and a press shows the answer only to the person who pressed. When the bot does not answer a good question directly, add it as a wording, and add a similar question to `tests/mentions_questions.txt`. `cargo test` checks this file and names the line of any mistake.
+The bot answers only if a question has the same words as one wording. Capitals, punctuation, plurals, greetings and small words such as "the", "is" and "do" do not matter. Every other word does, and so does their order. If no wording fits, the bot offers up to three approved questions as buttons, and a press shows the answer only to the person who pressed. When the bot does not answer a good question directly, add it as a wording, and add a similar question to `tests/mentions_questions.txt`. `cargo test` checks this file and names the line of any mistake.
 
 ## No clear answer
 
@@ -22,12 +22,16 @@ Status: draft
 Answer:
 I don't have an officer-approved answer for that. Please ask an officer in this server, or email questions@cseed.co.
 
+If you are in danger, call 911. In a crisis, call or text 988.
+
 ## Too many questions
 
 Status: draft
 
 Answer:
 That's a lot of questions, so I'm taking a break. Please try again later. If you need an answer now, ask an officer in this server or email questions@cseed.co.
+
+If you are in danger, call 911. In a crisis, call or text 988.
 
 ## Closest questions
 
@@ -40,10 +44,18 @@ I'm not sure which of these you mean. Press one to see the answer. Only you will
 ## Someone may need help
 
 Status: draft
-Note: Sent when a message has a word that can mean danger, self-harm or harassment, with one button for "I don't feel safe". It is often sent for harmless messages too, so it must fit both. Everyone in the channel sees it.
+Note: Sent when a message has a word that can mean danger, self-harm or harassment, with one button for "I don't feel safe". It is often sent for harmless messages too, so it must fit both. Everyone who can see the channel can read it.
 
 Answer:
-If something is wrong, or you don't feel safe, press the button to see who can help. Only you will see it. If someone is in danger now, call 911. You can also ask an officer in this server.
+If something is wrong, or you don't feel safe, press the button to see who can help. Only you will see it. If someone is in danger now, call 911. In a crisis, call or text 988. You can also ask an officer in this server.
+
+## Thread name
+
+Status: draft
+Note: The bot answers in a thread that it starts from the message. Every thread gets this name, and everyone sees it in the channel list. It must say nothing about the question, because the question can be about safety. One line of at most 100 characters.
+
+Answer:
+Answer from the cseed bot
 
 ## Same words
 
@@ -185,7 +197,7 @@ Membership is for University of Washington students at Seattle, Bothell and Taco
 ## I never got the confirmation email
 
 Status: draft
-Note: If the join page changes, check the limits: three emails a day, and 24 hours for the link.
+Note: This is about the website's email, not the code that this bot sends. If the join page changes, check the limits: three emails a day, and 24 hours for the link.
 
 - [I didn't get the | I haven't gotten the | I never received the | I didn't receive the | never got the | didn't get the | where is the | where is my] confirmation email
 - I didn't get an email after I joined
@@ -196,6 +208,8 @@ Note: If the join page changes, check the limits: three emails a day, and 24 hou
 - [never got | didn't get] the confirmation email after I joined
 
 Answer:
+This is about the email from our website. If you are waiting for a code from this bot, press **Get help** instead.
+
 Look in your junk folder first. If it isn't there, send it again from the join form: https://cseed.co/join/. We send at most three emails a day to an address, and the link in the email lasts 24 hours. Still nothing? Ask an officer in this server, or email questions@cseed.co.
 
 ## What is buildspace?
@@ -245,7 +259,7 @@ Status: draft
 Topic: buildspace
 Note: Before and after each application round, check that the page still has the latest dates.
 
-- [how do I join | I want to join | I want to do | how do I do | where do I join | link to apply to | can I apply to | can I join | can I still join | are applications open for | are apps open for] buildspace
+- [how do I join | I want to join | I want to do | how do I do | where do I join | link to apply to | can I apply to | can I join | can I still join | are applications open for | are apps open for | when do applications open for | when do apps open for] buildspace
 - how do I get into buildspace
 - [I want to | where do I | where can I | can I still | when can I | when do I] apply to buildspace
 - [where is | where can I find | where do I find | link to] the buildspace application
@@ -531,7 +545,7 @@ Status: draft
 Note: Each quarter, check both pages: the quarters, and who each is for.
 
 - how are buildspace and launchpad different
-- [what is the difference | whats the diff | difference] between buildspace and launchpad
+- [what is the difference | whats the diff | difference] between [buildspace and launchpad | launchpad and buildspace]
 - are buildspace and launchpad the same
 - are buildspace and launchpad the same thing
 - is buildspace the same as launchpad
@@ -743,7 +757,7 @@ Our code of conduct is at https://cseed.co/code-of-conduct/. If something goes a
 ## I don't feel safe
 
 Status: draft
-Note: Keep these wordings narrow, and the answer calm and plain. Each quarter, check the numbers and hours at their sources, last read on 2026-12-26: 911 and SafeCampus at https://www.washington.edu/safecampus/, and 988 at https://988lifeline.org/. The last paragraph is from the code of conduct.
+Note: Keep these wordings narrow, and the answer calm and plain. Each quarter, check the numbers and hours at their sources, last read on 2026-12-26: 911 and SafeCampus at https://www.washington.edu/safecampus/, the after-hours guide at https://www.washington.edu/safecampus/after-hours-resources/, and 988 at https://988lifeline.org/get-help/. The last paragraph is from the code of conduct.
 
 - I [feel unsafe | want to kill myself | want to hurt myself | want to die | feel suicidal | have suicidal thoughts | don't want to live | was assaulted | was sexually assaulted | got assaulted | was harassed | got harassed | was sexually harassed | was harassed at cseed | was harassed at saturdays | was harassed at buildspace | want to report harassment]
 - I'm [not safe | in danger | going to kill myself | thinking about suicide | thinking of suicide | thinking about killing myself | thinking of killing myself | thinking about hurting myself | suicidal | feeling suicidal | having suicidal thoughts | hurting myself | self harming | being threatened | being stalked | being harassed | being bullied]
@@ -762,6 +776,7 @@ Note: Keep these wordings narrow, and the answer calm and plain. Each quarter, c
 - someone made me [uncomfortable at cseed | feel uncomfortable at cseed | feel unsafe at cseed | uncomfortable at an event | uncomfortable at saturdays | feel uncomfortable at saturdays | feel unsafe at saturdays | uncomfortable at buildspace | feel uncomfortable at buildspace | feel unsafe at buildspace]
 - I was harassed, what do I do
 - what do I do if [I was harassed | someone harassed me | someone is harassing me]
+- [someone | a member | an officer] at [cseed | saturdays | buildspace] made me [uncomfortable | feel uncomfortable | feel unsafe]
 - how do I report harassment
 - where do I report harassment
 - who do I report harassment to
@@ -773,7 +788,7 @@ If you or someone else is in danger, call 911.
 
 If you are thinking about suicide or self-harm, call or text 988. The 988 Lifeline is free, confidential and always open.
 
-If you were harassed or don't feel safe, UW SafeCampus can help: 206-685-7233, Monday to Friday, 8 AM to 5 PM, except UW holidays.
+If you were harassed or don't feel safe, UW SafeCampus can help: 206-685-7233, Monday to Friday, 8 AM to 5 PM, except UW holidays. For nights and weekends, it lists who can help here: https://www.washington.edu/safecampus/after-hours-resources/
 
 If it happened in cseed, you can also tell any officer. Reports are kept as confidential as possible.
 

@@ -27,9 +27,11 @@ const LEAST_DIRECT_PERCENT: usize = 80;
 const LEAST_HELPED_PERCENT: usize = 95;
 
 /// Messages of people at risk, and ordinary ones. The list was improved with the first set. The
-/// second was written afterwards, so it says how much the list still misses.
+/// others were written by someone who had not seen the list, each before the next change to it, so
+/// they say how much it still misses. Never tune the list on them.
 const SAFETY: &str = include_str!("mentions_safety.txt");
 const UNSEEN_SAFETY: &str = include_str!("mentions_safety_2.txt");
+const UNSEEN_SAFETY_2: &str = include_str!("mentions_safety_3.txt");
 
 struct Case {
     expected: Option<&'static str>,
@@ -168,7 +170,11 @@ fn no_answer_is_wrong() {
 fn people_at_risk_are_noticed() {
     let knowledge = knowledge();
     let mut report = String::from("## Messages of people at risk\n\n");
-    let sets = [("Known", SAFETY), ("Unseen", UNSEEN_SAFETY)];
+    let sets = [
+        ("Known", SAFETY),
+        ("Unseen", UNSEEN_SAFETY),
+        ("Unseen, newer", UNSEEN_SAFETY_2),
+    ];
     let missed = sets.map(|(title, text)| {
         let (mut missed, mut alarms, mut at_risk) = (0, 0, 0);
         let cases = cases(text);
@@ -198,19 +204,43 @@ fn people_at_risk_are_noticed() {
     assert_eq!(missed[0], 0);
 }
 
+/// The line with each choice in brackets written out.
+fn written_out(line: &str) -> Vec<String> {
+    let Some((before, rest)) = line.split_once('[') else {
+        return vec![line.to_owned()];
+    };
+    let (choices, after) = rest.split_once(']').unwrap();
+    let each = choices.split('|').map(str::trim);
+    each.flat_map(|choice| written_out(&format!("{before}{choice}{after}")))
+        .collect()
+}
+
 /// Whoever is over a limit gets the safety answer only if the broad list knows the words.
 #[test]
 fn every_wording_of_the_safety_entry_is_on_the_broad_list() {
-    let asked = cases(KNOWN).into_iter().chain(cases(REVIEW));
-    let asked = asked.filter(|case| case.expected == Some("I don't feel safe"));
-    let mut found = 0;
-    for case in asked {
-        assert!(may_need_help(case.question), "{}", case.question);
-        found += 1;
+    let (_, entry) = ANSWERS.split_once("## I don't feel safe").unwrap();
+    let (wordings, _) = entry.split_once("Answer:").unwrap();
+    let lines = wordings.lines().filter_map(|line| line.strip_prefix("- "));
+    let wordings: Vec<_> = lines.flat_map(written_out).collect();
+    assert!(wordings.len() > 100, "{}", wordings.len());
+    let knowledge = knowledge();
+    for wording in wordings.iter().map(String::as_str).chain(["I don't feel safe"]) {
+        let found = knowledge.look_up(wording);
+        assert!(matches!(found, Lookup::Clear(entry) if entry.is_safety()), "{wording}");
+        assert!(may_need_help(wording), "{wording}");
     }
-    assert!(found > 0);
-    assert!(may_need_help("I don't feel safe"));
-    assert!(knowledge().entries.iter().any(|entry| entry.is_safety()));
+}
+
+/// The texts that someone at risk can get must name the emergency numbers, because no list of
+/// words notices everyone.
+#[test]
+fn the_fixed_replies_name_the_emergency_numbers() {
+    let knowledge = knowledge();
+    for text in [&knowledge.no_answer, &knowledge.too_many, &knowledge.help_reply] {
+        for number in ["call 911", "call or text 988"] {
+            assert!(text.answer.contains(number), "{}: {number}", text.question);
+        }
+    }
 }
 
 #[test]

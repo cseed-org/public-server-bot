@@ -7,8 +7,10 @@ use public_server_bot::{
     },
     testing::{
         BOT, CHANNEL, PERSON,
-        app::{Setup, TestApp, channel_line},
+        app::{Setup, TestApp},
+        http::Request,
         payloads::{button_json, message, user},
+        until,
     },
 };
 use serde_json::{Value, json};
@@ -35,6 +37,11 @@ One of these?
 Status: approved
 Answer:
 Help is here.
+
+## Thread name
+Status: approved
+Answer:
+Bot answers
 
 ## When does alpha start?
 Status: approved
@@ -89,13 +96,29 @@ fn history(messages: &[Value]) -> (&'static str, u16, Value) {
     ("GET /api/v10/channels/300/messages", 200, json!(messages))
 }
 
-/// What the bot posted in the channel, in order.
+fn body(request: &Request) -> Value {
+    serde_json::from_str(&request.body).unwrap()
+}
+
+/// The bot's messages in the channel and in threads, in order.
+fn post_requests(app: &TestApp) -> Vec<Request> {
+    let mut requests = app.discord.matching("POST /api/v10/channels/");
+    requests.retain(|request| request.line.ends_with("/messages"));
+    requests
+}
+
 fn posts(app: &TestApp) -> Vec<Value> {
-    let requests = app.discord.matching(&channel_line());
-    let body = |request: &public_server_bot::testing::http::Request| {
-        serde_json::from_str(&request.body).unwrap()
-    };
-    requests.iter().map(body).collect()
+    post_requests(app).iter().map(body).collect()
+}
+
+/// The channel or thread of each message.
+fn places(app: &TestApp) -> Vec<String> {
+    let place = |request: &Request| request.line.split('/').nth(4).unwrap().to_owned();
+    post_requests(app).iter().map(place).collect()
+}
+
+async fn wait_for_posts(app: &TestApp, count: usize) {
+    until(|| post_requests(app).len() >= count).await;
 }
 
 fn texts(app: &TestApp) -> Vec<String> {
@@ -125,9 +148,9 @@ async fn a_mention_is_answered_and_other_messages_are_left_alone() {
 
     let [post] = posts(&app).try_into().unwrap();
     assert_eq!(post["content"], "Alpha starts at noon.");
-    assert_eq!(post["message_reference"]["message_id"], "604");
+    assert_eq!(places(&app), ["604"]);
+    assert_eq!(post.get("message_reference"), None);
     assert_eq!(post["allowed_mentions"]["parse"], json!([]));
-    assert_ne!(post["allowed_mentions"]["replied_user"], true);
     assert!(app.history_reads().is_empty());
     app.assert_private(&[PRIVATE, "when does"]);
 }
@@ -147,13 +170,13 @@ async fn an_unclear_mention_reads_at_most_ten_earlier_messages() {
     app.discord.answer(history(&earlier));
     app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
         .await;
-    app.discord.wait_for(&channel_line(), 1).await;
+    wait_for_posts(&app, 1).await;
 
     earlier[9] = said(581, "beta private-words", &[]);
     app.discord.answer(history(&earlier));
     app.event("MESSAGE_CREATE", mention(610, "when does it start?"))
         .await;
-    app.discord.wait_for(&channel_line(), 2).await;
+    wait_for_posts(&app, 2).await;
     app.stop().await;
 
     assert_eq!(texts(&app), ["One of these?", "Beta starts at one."]);
@@ -210,9 +233,9 @@ async fn no_outcome_leaves_a_trace_of_what_people_wrote() {
     }
     app.stop().await;
     let logs = app.logs();
-    for outcome in ["found an answer", "no answer is clear", "still a draft"] {
-        assert!(logs.contains(outcome), "{outcome}: {logs}");
-    }
+    // The same line for each, whatever came of it.
+    let lines = logs.matches("handled a mention").count();
+    assert_eq!(lines, texts.len(), "{logs}");
     for private in ["user-400", person] {
         assert!(!logs.contains(private), "{private}: {logs}");
     }
@@ -257,7 +280,7 @@ async fn a_restart_neither_repeats_an_answer_nor_forgets_the_limit() {
     for id in [600, 700, 701] {
         app.event("MESSAGE_CREATE", ask(id)).await;
         let wanted = usize::try_from(limit).unwrap() + usize::from(id >= 700);
-        app.discord.wait_for(&channel_line(), wanted).await;
+        wait_for_posts(&app, wanted).await;
     }
     app.stop().await;
     let texts = texts(&app);
@@ -276,14 +299,13 @@ async fn a_failing_discord_does_not_stop_the_bot() {
     app.discord.answer((route, 403, error.clone()));
     app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
         .await;
-    app.discord.wait_for(&channel_line(), 1).await;
+    wait_for_posts(&app, 1).await;
     assert_eq!(texts(&app), ["One of these?"]);
 
     app.discord
         .answer(("POST /api/v10/channels/300", 403, error));
     app.event("MESSAGE_CREATE", mention(601, "when does alpha start?"))
         .await;
-    app.discord.wait_for(&channel_line(), 2).await;
     app.stop().await;
     assert!(app.logs().contains("earlier messages could not be read"));
     assert!(app.logs().contains("Discord refused the request"));
@@ -300,7 +322,9 @@ async fn practice_mode_posts_nothing() {
     app.event("MESSAGE_CREATE", mention(600, "when does alpha start?"))
         .await;
     app.stop().await;
+    assert!(app.logs().contains("would send a new thread"));
     assert!(app.logs().contains("would send a channel message"));
+    assert!(app.discord.matching("/threads").is_empty());
     assert_eq!(posts(&app), [] as [Value; 0]);
 }
 
@@ -346,7 +370,7 @@ fn press(app: &TestApp, id: u64) -> Value {
 /// The answer to a press: its text, and whether only that person sees it.
 fn answers(app: &TestApp) -> Vec<(String, bool)> {
     let requests = app.discord.matching("/callback");
-    let answer = |request: &public_server_bot::testing::http::Request| {
+    let answer = |request: &Request| {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["type"], 4);
         assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
@@ -361,10 +385,10 @@ async fn a_button_leads_to_a_private_answer_also_after_a_restart() {
     let mut app = TestApp::start(setup(false)).await;
     let text = "will alpha start private-words";
     app.event("MESSAGE_CREATE", mention(600, text)).await;
-    app.discord.wait_for(&channel_line(), 1).await;
+    wait_for_posts(&app, 1).await;
     let [post] = posts(&app).try_into().unwrap();
     assert_eq!(post["content"], "One of these?");
-    assert_eq!(post["message_reference"]["message_id"], "600");
+    assert_eq!(places(&app), ["600"]);
     assert_eq!(post["allowed_mentions"]["parse"], json!([]));
     let row = &post["components"][0]["components"];
     assert_eq!(row.as_array().unwrap().len(), 1);
@@ -388,7 +412,7 @@ async fn someone_at_risk_gets_help_and_leaves_no_trace() {
     let mut app = TestApp::start(setup(true)).await;
     let text = "I was threatened private-words at alpha";
     app.event("MESSAGE_CREATE", mention(600, text)).await;
-    app.discord.wait_for(&channel_line(), 1).await;
+    wait_for_posts(&app, 1).await;
     app.event("INTERACTION_CREATE", press(&app, 700)).await;
     app.stop().await;
     let [post] = posts(&app).try_into().unwrap();
@@ -399,4 +423,123 @@ async fn someone_at_risk_gets_help_and_leaves_no_trace() {
     );
     assert_eq!(answers(&app), [("Call 911.".to_owned(), true)]);
     app.assert_private(&[PRIVATE, "threatened", "Help is here", "feel safe"]);
+}
+
+/// Discord answers this when asked where a thread is.
+fn thread(id: &'static str, parent: &str) -> (&'static str, u16, Value) {
+    (id, 200, json!({"type": 11, "parent_id": parent}))
+}
+
+#[tokio::test]
+async fn a_conversation_stays_in_its_thread() {
+    let mut app = TestApp::start(setup(true)).await;
+    app.discord.answer(thread("GET /api/v10/channels/600", "300"));
+    app.discord.answer(thread("GET /api/v10/channels/601", "302"));
+    app.discord.answer((
+        "GET /api/v10/channels/600/messages",
+        200,
+        json!([said(610, "beta private-words", &[])]),
+    ));
+    app.event("MESSAGE_CREATE", mention(600, "alpha private-words")).await;
+    wait_for_posts(&app, 1).await;
+    let opened = app.discord.matching("/threads").remove(0);
+    assert_eq!(opened.line, "POST /api/v10/channels/300/messages/600/threads");
+    let name = json!({"name": "Bot answers", "auto_archive_duration": 1440});
+    assert_eq!(body(&opened), name);
+
+    let mut press = press(&app, 700);
+    press["channel_id"] = json!("600");
+    press["channel"] = json!({"id": "600", "type": 11});
+    app.event("INTERACTION_CREATE", press).await;
+
+    let in_thread = |id, thread: &str, text: &str, mentioned: &[u64]| {
+        let mut said = said(id, text, mentioned);
+        said["channel_id"] = json!(thread);
+        said
+    };
+    let question = format!("<@{BOT}> when does it start?");
+    for event in [
+        // Without a mention, the bot does not even look.
+        in_thread(611, "600", "when does alpha start? private-words", &[]),
+        in_thread(612, "600", &question, &[BOT]),
+        in_thread(613, "601", &question, &[BOT]),
+        // Nobody knows where this is.
+        in_thread(614, "602", &question, &[BOT]),
+    ] {
+        app.event("MESSAGE_CREATE", event).await;
+    }
+    app.stop().await;
+    assert_eq!(answers(&app), [("Alpha starts at noon.".to_owned(), true)]);
+    assert_eq!(texts(&app), ["One of these?", "Beta starts at one."]);
+    // Nothing in the channel itself.
+    assert_eq!(places(&app), ["600", "600"]);
+    assert_eq!(posts(&app)[1]["message_reference"]["message_id"], "612");
+    assert_eq!(app.discord.matching("/threads").len(), 1);
+    // Of the messages, only those in the thread were read.
+    let reads = app.history_reads();
+    assert_eq!(reads.len(), 1);
+    assert!(reads[0].line.contains("/channels/600/messages?"));
+    assert!(app.logs().contains("its channel is unknown"));
+    app.assert_private(&[PRIVATE, "when does"]);
+}
+
+/// Discord sends these for the bot's own threads too.
+#[tokio::test]
+async fn events_about_threads_are_dropped() {
+    let mut app = TestApp::start(setup(true)).await;
+    let thread = json!({
+        "id": "600", "guild_id": "200", "parent_id": "300", "type": 11, "name": PRIVATE,
+        "owner_id": "400", "member_count": 1, "message_count": 1,
+    });
+    for name in [
+        "THREAD_CREATE",
+        "THREAD_UPDATE",
+        "THREAD_DELETE",
+        "THREAD_LIST_SYNC",
+        "THREAD_MEMBER_UPDATE",
+        "THREAD_MEMBERS_UPDATE",
+    ] {
+        app.event(name, thread.clone()).await;
+    }
+    // Discord's own messages about a thread: it was started, and what it was started from.
+    for kind in [18, 21] {
+        let mut system = mention(600 + kind, PRIVATE);
+        system["type"] = json!(kind);
+        system["referenced_message"] = message(PRIVATE, &[BOT]);
+        app.event("MESSAGE_CREATE", system).await;
+    }
+    app.event("MESSAGE_CREATE", mention(650, "alpha")).await;
+    app.stop().await;
+    // Only the last one did anything, so the others did not disturb the connection either.
+    assert_eq!(places(&app), ["650"]);
+    assert!(app.history_reads().is_empty());
+    app.assert_private(&[PRIVATE]);
+}
+
+#[tokio::test]
+async fn a_lost_answer_leads_to_the_same_thread() {
+    let mut app = TestApp::start(setup(false)).await;
+    app.discord.answer(("/messages/600/threads", 502, json!({})));
+    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?")).await;
+    app.discord.wait_for("/threads", 1).await;
+    let exists = json!({"code": 160_004, "message": "synthetic"});
+    app.discord.answer(("/messages/600/threads", 400, exists));
+    app.stop().await;
+    assert_eq!(app.discord.matching("/threads").len(), 2);
+    assert_eq!(places(&app), ["600"]);
+}
+
+#[tokio::test]
+async fn without_the_permission_the_bot_replies_in_the_channel() {
+    let mut app = TestApp::start(setup(false)).await;
+    let refused = json!({"code": 50_013, "message": PRIVATE});
+    app.discord.answer(("/messages/600/threads", 403, refused));
+    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?")).await;
+    app.stop().await;
+    let [post] = posts(&app).try_into().unwrap();
+    assert_eq!(places(&app), ["300"]);
+    assert_eq!(post["message_reference"]["message_id"], "600");
+    assert_ne!(post["allowed_mentions"]["replied_user"], true);
+    assert!(app.logs().contains("could not go into a thread"));
+    app.assert_private(&[PRIVATE, "when does"]);
 }

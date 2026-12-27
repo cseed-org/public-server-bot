@@ -1,13 +1,13 @@
 //! The officers' answers: reads and checks the file, and picks the answer to a question.
 //!
-//! A question gets an answer only when it has exactly the words of one of the entry's wordings,
-//! apart from small words, plurals and the "Same words". There is no partial match, so a question
+//! A question gets an answer only when it has exactly the words of one of the entry's wordings, in
+//! the same order, apart from small words, plurals and the "Same words". There is no partial match, so a question
 //! that nobody expected is refused instead of guessed.
 
 use super::{
     closest::{Closest, Words},
     safety::may_need_help,
-    words::{Vocabulary, is_small_talk, without_references},
+    words::{Vocabulary, is_reference, is_small_talk, without_people},
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use std::{
@@ -29,6 +29,9 @@ const NO_ANSWER: &str = "No clear answer";
 const TOO_MANY: &str = "Too many questions";
 const CLOSEST: &str = "Closest questions";
 const HELP: &str = "Someone may need help";
+const THREAD: &str = "Thread name";
+/// Discord's limit for the name of a thread.
+const LONGEST_NAME: usize = 100;
 /// The question with the answer for someone at risk.
 const SAFETY: &str = "I don't feel safe";
 /// What a button can hold.
@@ -38,8 +41,7 @@ const LONGEST_QUESTION: usize = 80;
 pub struct Entry {
     /// The first wording, as written.
     pub question: String,
-    /// Where it is in the file. The logs name only this, because the question can be close to
-    /// what someone wrote.
+    /// Where it is in the file.
     pub line: usize,
     /// Whether officers approved exactly this text and these wordings. Nothing else is posted.
     pub approved: bool,
@@ -78,10 +80,16 @@ pub struct Knowledge {
     pub closest_reply: Entry,
     /// Sent with a button for the safety entry.
     pub help_reply: Entry,
+    /// The name of every thread. It shows in the channel list, so it must say nothing about the
+    /// question.
+    pub thread_name: Entry,
     closest: Closest,
     vocabulary: Vocabulary,
-    /// The words of every wording, and the position of its entry. No two entries share one.
-    wordings: BTreeMap<BTreeSet<String>, usize>,
+    /// The words of every wording in order, and the position of its entry. No two entries share
+    /// one.
+    wordings: BTreeMap<Vec<String>, usize>,
+    /// How many words the longest wording has.
+    longest: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -247,7 +255,7 @@ fn hash<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
 /// words, and the rules that decide what else matches them.
 fn entry(
     section: &Section<'_>,
-    wordings: &BTreeSet<BTreeSet<String>>,
+    wordings: &BTreeSet<Vec<String>>,
     vocabulary: &Vocabulary,
 ) -> Result<Entry, Mistake> {
     let (status_line, status) = section
@@ -260,10 +268,7 @@ fn entry(
     let answer = check_answer(*line, answer)?;
     let topic = section.topic.map(str::to_lowercase);
     let used: BTreeSet<_> = wordings.iter().flatten().cloned().collect();
-    let words = wordings.iter().map(|words| {
-        let words: Vec<_> = words.iter().map(String::as_str).collect();
-        words.join(" ")
-    });
+    let words = wordings.iter().map(|words| words.join(" "));
     let rules: Vec<_> = if wordings.is_empty() {
         Vec::new() // One of the fixed replies, which answers no question.
     } else {
@@ -374,9 +379,21 @@ impl Knowledge {
             HELP,
             "the section \"Someone may need help\" is missing",
         )?;
+        let thread_name = fixed_reply(
+            &mut sections,
+            THREAD,
+            "the section \"Thread name\" is missing",
+        )?;
+        let name = &thread_name.answer;
+        if name.contains('\n') || name.chars().count() > LONGEST_NAME {
+            return Err(mistake(
+                thread_name.line,
+                "the name must be one line of at most 100 characters",
+            ));
+        }
 
         let mut entries = Vec::new();
-        let mut wordings: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
+        let mut wordings: BTreeMap<Vec<String>, usize> = BTreeMap::new();
         let mut all_words = Vec::new();
         for (index, section) in sections.iter().enumerate() {
             if section.heading.chars().count() > LONGEST_QUESTION {
@@ -412,8 +429,8 @@ impl Knowledge {
             let answer: Vec<_> = answer.filter(|word| !word.contains("://")).collect();
             all_words.push(Words {
                 topic: entry.topic.clone(),
-                wordings: own.into_iter().collect(),
-                answer: vocabulary.words(&answer.join(" ")),
+                wordings: own.into_iter().map(BTreeSet::from_iter).collect(),
+                answer: vocabulary.words(&answer.join(" ")).into_iter().collect(),
             });
             entries.push(entry);
         }
@@ -426,8 +443,10 @@ impl Knowledge {
             too_many,
             closest_reply,
             help_reply,
+            thread_name,
             closest: Closest::new(all_words, &vocabulary.topics),
             vocabulary,
+            longest: wordings.keys().map(Vec::len).max().unwrap_or(0),
             wordings,
         })
     }
@@ -440,6 +459,7 @@ impl Knowledge {
             &self.too_many,
             &self.closest_reply,
             &self.help_reply,
+            &self.thread_name,
         ];
         fixed
             .into_iter()
@@ -455,8 +475,9 @@ impl Knowledge {
         if may_need_help(question) {
             return self.safety().into_iter().collect();
         }
-        let words = self.vocabulary.words(question);
-        let (words, _) = without_references(&words);
+        let mut words = self.vocabulary.words(question);
+        words.retain(|word| !is_reference(word));
+        let words = words.into_iter().collect();
         let offered = |index: usize| {
             let entry = self.entries.get(index);
             entry.is_some_and(|entry| entry.approved && !entry.is_safety())
@@ -467,7 +488,9 @@ impl Knowledge {
             .collect()
     }
 
-    fn safety(&self) -> Option<&Entry> {
+    /// The answer for someone at risk, if officers approved it.
+    #[must_use]
+    pub fn safety(&self) -> Option<&Entry> {
         let mut approved = self.entries.iter().filter(|entry| entry.approved);
         approved.find(|entry| entry.is_safety())
     }
@@ -487,7 +510,7 @@ impl Knowledge {
             return Lookup::Clear(entry);
         }
         // A question that names a program needs no other.
-        let named = self.topics_in(&words).next().is_some();
+        let named = !self.topics_in(&words).is_empty();
         let helps = |topic: &String| self.pick_about(&words, topic).is_some();
         if !named && self.vocabulary.topics.iter().any(helps) {
             Lookup::NeedsTopic
@@ -502,43 +525,64 @@ impl Knowledge {
     #[must_use]
     pub fn look_up_after(&self, question: &str, earlier: &[SecretString]) -> Lookup<'_> {
         let said = earlier.iter().take(CLOSE_BY);
-        let mut said = said.map(|message| self.vocabulary.words(message.expose_secret()));
+        let mut said = said.map(|message| {
+            let message = without_people(message.expose_secret());
+            self.vocabulary.words(&message)
+        });
         let Some(said) = said.find(|words| !is_small_talk(words)) else {
             return Lookup::Unclear;
         };
         let mut topics = self.topics_in(&said);
-        let (Some(topic), None) = (topics.next(), topics.next()) else {
+        let (Some(topic), None) = (topics.pop_first(), topics.pop_first()) else {
             return Lookup::Unclear;
         };
         self.pick_about(&self.vocabulary.words(question), topic)
             .map_or(Lookup::Unclear, Lookup::Clear)
     }
 
-    fn topics_in<'a>(&'a self, words: &'a BTreeSet<String>) -> impl Iterator<Item = &'a String> {
-        self.vocabulary.topics.intersection(words)
+    fn topics_in<'a>(&self, words: &'a [String]) -> BTreeSet<&'a String> {
+        let topics = &self.vocabulary.topics;
+        words.iter().filter(|word| topics.contains(*word)).collect()
     }
 
-    /// The entry that has a wording with exactly these words.
-    fn pick(&self, words: &BTreeSet<String>) -> Option<&Entry> {
+    /// The entry that has a wording with exactly these words in this order.
+    fn pick(&self, words: &[String]) -> Option<&Entry> {
         self.entries.get(*self.wordings.get(words)?)
     }
 
     /// The entry for these words when they are about a program. Its name takes the place of a
-    /// word like "it". If there is none, the name is added, also after a word like "for", and
-    /// all that match must be the same entry.
-    fn pick_about(&self, words: &BTreeSet<String>, topic: &str) -> Option<&Entry> {
-        let (words, referred) = without_references(words);
+    /// word like "it". If there is none, the name can stand anywhere, also after a word like
+    /// "for". All that match must be the same entry.
+    fn pick_about(&self, words: &[String], topic: &str) -> Option<&Entry> {
         // "@bot hi" and "@bot this" ask nothing.
-        if words.is_empty() {
+        if words.len() > self.longest || words.iter().all(|word| is_reference(word)) {
             return None;
         }
-        let about = with(&words, topic);
         let mut found: BTreeSet<&usize> = BTreeSet::new();
-        found.extend(self.wordings.get(&about));
-        // "Who?" is not "who is buildspace for?".
-        if !referred && words.len() > 1 {
-            for word in BEFORE_TOPIC {
-                found.extend(self.wordings.get(&with(&about, word)));
+        let mut look = |before: &[String], name: &[&str], after: &[String]| {
+            let name = name.iter().map(|word| (*word).to_owned());
+            let words = before.iter().cloned().chain(name);
+            let words: Vec<_> = words.chain(after.iter().cloned()).collect();
+            found.extend(self.wordings.get(&words));
+        };
+        let mut referred = false;
+        for (position, word) in words.iter().enumerate() {
+            if is_reference(word) {
+                referred = true;
+                let (before, after) = words.split_at(position);
+                look(before, &[topic], after.get(1..).unwrap_or_default());
+            }
+        }
+        if !referred {
+            for position in 0..=words.len() {
+                let (before, after) = words.split_at(position);
+                look(before, &[topic], after);
+                // "Who?" is not "who is buildspace for?".
+                if words.len() > 1 {
+                    for word in BEFORE_TOPIC {
+                        look(before, &[word, topic], after);
+                    }
+                }
             }
         }
         let index = found.pop_first()?;
@@ -560,12 +604,6 @@ pub fn approve(text: &str) -> String {
         *lines.get_mut(line - 1).unwrap() = status;
     }
     lines.join("\n") + "\n"
-}
-
-fn with(words: &BTreeSet<String>, word: &str) -> BTreeSet<String> {
-    let mut words = words.clone();
-    words.insert(word.to_owned());
-    words
 }
 
 #[cfg(test)]
@@ -596,6 +634,11 @@ One of these?
 Status: approved
 Answer:
 Help is here.
+
+## Thread name
+Status: approved
+Answer:
+Bot answers
 
 ## Same words
 - join: sign up, register
@@ -860,7 +903,7 @@ Everyone.
         let knowledge = Knowledge::parse(&text).unwrap();
         let lines: Vec<_> = text.lines().collect();
         let stale: Vec<_> = knowledge.stale().collect();
-        assert_eq!(stale.len(), 6);
+        assert_eq!(stale.len(), 7);
         for (line, status) in stale {
             assert_eq!(lines[line - 1], "Status: approved");
             let hash = status.strip_prefix("Status: approved ").unwrap();

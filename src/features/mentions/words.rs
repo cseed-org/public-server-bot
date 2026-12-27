@@ -53,8 +53,7 @@ pub(super) struct Vocabulary {
 impl Vocabulary {
     /// Every word in order, without plural endings.
     pub(super) fn split(&self, text: &str) -> Vec<String> {
-        without_people(text)
-            .replace(['\'', '’'], "")
+        text.replace(['\'', '’'], "")
             .to_lowercase()
             .split(|character: char| !character.is_alphanumeric())
             .filter(|word| !word.is_empty())
@@ -77,10 +76,10 @@ impl Vocabulary {
         }
     }
 
-    /// The words that matter, in the form that wordings use.
-    pub(super) fn words(&self, text: &str) -> BTreeSet<String> {
+    /// The words that matter, in order and in the form that wordings use.
+    pub(super) fn words(&self, text: &str) -> Vec<String> {
         let split = self.split(text);
-        let mut words = BTreeSet::new();
+        let mut words = Vec::new();
         let mut rest = split.as_slice();
         while let Some((first, after)) = rest.split_first() {
             let same = self.same.iter().find(|(other, _)| rest.starts_with(other));
@@ -88,11 +87,11 @@ impl Vocabulary {
             if let Some(after) = opener {
                 rest = after;
             } else if let Some((other, word)) = same {
-                words.insert(word.clone());
+                words.push(word.clone());
                 rest = rest.get(other.len()..).unwrap_or_default();
             } else {
                 if !FILLER.contains(&first.as_str()) {
-                    words.insert(first.clone());
+                    words.push(first.clone());
                 }
                 rest = after;
             }
@@ -129,26 +128,20 @@ fn skip<'a>(words: &'a [String], phrase: &str) -> Option<&'a [String]> {
     Some(rest)
 }
 
-/// Without the words for something said earlier, and whether there were any.
-pub(super) fn without_references(words: &BTreeSet<String>) -> (BTreeSet<String>, bool) {
-    let reference = |word: &&String| REFERENCES.contains(&word.as_str());
-    let kept: BTreeSet<_> = words
-        .iter()
-        .filter(|word| !reference(word))
-        .cloned()
-        .collect();
-    let referred = kept.len() < words.len();
-    (kept, referred)
+/// Whether a word stands for something said earlier.
+pub(super) fn is_reference(word: &str) -> bool {
+    REFERENCES.contains(&word)
 }
 
 /// Whether a message leaves the conversation where it was, like "ok" or a smiley.
-pub(super) fn is_small_talk(words: &BTreeSet<String>) -> bool {
+pub(super) fn is_small_talk(words: &[String]) -> bool {
     words.iter().all(|word| SMALL_TALK.contains(&word.as_str()))
 }
 
-/// Leaves out mentions of people, such as `<@100>`. Mentions of roles and channels stay, as
-/// words that no wording has.
-fn without_people(text: &str) -> String {
+/// Leaves out mentions of people, such as `<@100>`. Only for earlier messages, which give no more
+/// than a program. In a question, a mention stays as a word that no wording has: "how do I donate
+/// to @someone" is not about cseed.
+pub(super) fn without_people(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((before, after)) = rest.split_once("<@") {
@@ -185,25 +178,31 @@ mod tests {
     }
 
     #[test]
-    fn filler_and_mentions_of_people_are_left_out() {
+    fn filler_is_left_out() {
         assert_eq!(
-            words("<@100> hey, how do I join, please?"),
+            words("hey, how do I join, please?"),
             ["how", "i", "join"]
         );
         assert_eq!(
             words("Does anyone know what it is? Thank you!"),
-            ["it", "what"]
+            ["what", "it"]
         );
         assert_eq!(words("thank"), ["thank"]);
-        assert_eq!(words("<@!100>join<@400>"), ["join"]);
-        assert_eq!(words("<@100>"), Vec::<String>::new());
+        assert_eq!(words("hey!"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_person_is_a_word_except_in_earlier_messages() {
+        assert_eq!(words("join <@!400>"), ["join", "400"]);
+        assert_eq!(without_people("<@!100>join<@400>").trim(), "join");
+        assert_eq!(without_people("<@&7> <#8> <@x> <@"), "<@&7> <#8> <@x> <@");
     }
 
     #[test]
     fn words_that_change_a_question_stay() {
         assert_eq!(
             words("why can't I not join"),
-            ["cant", "i", "join", "not", "why"]
+            ["why", "cant", "i", "not", "join"]
         );
         for text in [
             "guys", "my", "am", "bot", "in", "from", "here", "me", "us", "you",
@@ -212,20 +211,20 @@ mod tests {
         }
         assert_eq!(
             words("join <@&7> <#8> https://x.example"),
-            ["7", "8", "example", "http", "join", "x"]
+            ["join", "7", "8", "http", "x", "example"]
         );
         assert_eq!(words("join <@x> <@"), ["join", "x"]);
-        assert_eq!(words("加入 join"), ["join", "加入"]);
+        assert_eq!(words("加入 join"), ["加入", "join"]);
     }
 
     #[test]
     fn plurals_and_other_ways_to_say_a_word_are_joined() {
-        assert_eq!(words("sign up for the clubs"), ["cseed", "for", "join"]);
-        assert_eq!(words("up sign"), ["sign", "up"]);
+        assert_eq!(words("sign up for the clubs"), ["join", "for", "cseed"]);
+        assert_eq!(words("up sign"), ["up", "sign"]);
         assert_eq!(
             words("When's class? bus thesis"),
-            ["bus", "class", "thesis", "when"]
+            ["when", "class", "bus", "thesis"]
         );
-        assert_eq!(words("Saturdays Saturday"), ["saturday", "saturdays"]);
+        assert_eq!(words("Saturdays Saturday"), ["saturdays", "saturday"]);
     }
 }

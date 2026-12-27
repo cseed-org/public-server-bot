@@ -86,15 +86,16 @@ proptest! {
         prop_assert_eq!(ask(&changed), None);
     }
 
-    /// Case, order, punctuation and mentions of people change nothing.
+    /// Case, punctuation and greetings change nothing. A person who is mentioned does.
     #[test]
     fn only_the_words_decide(words in words()) {
         let question = words.join(" ");
         let expected = ask(&question);
         let shouted = question.to_uppercase();
         prop_assert_eq!(ask(&shouted), expected);
-        let decorated = format!("<@100> hey!! {}?!", words.join(" ... "));
+        let decorated = format!("hey!! {}?!", words.join(" ... "));
         prop_assert_eq!(ask(&decorated), expected);
+        prop_assert_eq!(ask(&format!("{question} <@400>")), None);
     }
 
     /// Whatever was said before, the result is what the question gives with one program's name
@@ -106,9 +107,18 @@ proptest! {
     ) {
         let earlier: Vec<_> = earlier.into_iter().map(Into::into).collect();
         let result = found(KNOWLEDGE.look_up_after(question, &earlier));
-        let question = question.replace(" it", "");
-        let named = |program| {
-            ["", "at", "for", "in", "of", "to"].map(|before| format!("{question} {before} {program}"))
+        let words: Vec<_> = question.split(' ').filter(|word| *word != "it").collect();
+        // The name can stand at any place.
+        let named = |program: &&str| {
+            let mut questions = Vec::new();
+            for place in 0..=words.len() {
+                let (start, end) = words.split_at(place);
+                for before in ["", "at", "for", "in", "of", "to"] {
+                    let (start, end) = (start.join(" "), end.join(" "));
+                    questions.push(format!("{start} {before} {program} {end}"));
+                }
+            }
+            questions
         };
         let mut named = PROGRAMS.iter().flat_map(named);
         prop_assert!(result.is_none() || named.any(|question| ask(&question) == result));

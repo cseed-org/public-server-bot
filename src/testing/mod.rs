@@ -25,7 +25,7 @@ use crate::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
@@ -97,6 +97,11 @@ pub enum Effect {
         reply_to: Option<Id<MessageMarker>>,
         message: Outgoing,
     },
+    Thread {
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+        name: String,
+    },
     Mail {
         to: String,
         subject: String,
@@ -124,6 +129,20 @@ pub struct FakeWorld {
     pub earlier: Mutex<Vec<(i64, String)>>,
     /// Every request for earlier messages: the channel, and the message they come before.
     pub history_requests: Mutex<Vec<(Id<ChannelMarker>, Id<MessageMarker>)>>,
+    /// The channel of each thread. Every other channel is not a thread.
+    pub threads: Mutex<BTreeMap<Id<ChannelMarker>, Id<ChannelMarker>>>,
+    /// How often a channel was looked up.
+    pub lookups: Mutex<u32>,
+    /// Why no thread can be opened.
+    pub no_threads: Mutex<Option<SendError>>,
+    /// Channels and threads that refuse messages.
+    pub closed: Mutex<BTreeMap<Id<ChannelMarker>, SendError>>,
+    /// What the check of a channel finds.
+    pub channel_problem: Mutex<Option<SendError>>,
+    /// How many of the next threads, and channel messages, arrive although the bot hears nothing.
+    pub lost_threads: Mutex<u32>,
+    pub lost_messages: Mutex<u32>,
+    markers: Mutex<BTreeSet<u64>>,
 }
 
 impl FakeWorld {
@@ -144,6 +163,15 @@ impl FakeWorld {
     fn answer<T: Send + 'static>(&self, value: T) -> Boxed<'static, Result<T, SendError>> {
         let failure = *self.failure.lock().unwrap();
         Box::pin(async move { failure.map_or(Ok(value), Err) })
+    }
+
+    fn answer_unless_lost(&self, lost: &Mutex<u32>) -> Boxed<'static, Result<(), SendError>> {
+        let mut lost = lost.lock().unwrap();
+        if *lost == 0 {
+            return self.answer(());
+        }
+        *lost -= 1;
+        Box::pin(async { Err(SendError::Temporary("the answer was lost")) })
     }
 
     fn record(&self, effect: Effect) -> Boxed<'static, Result<(), SendError>> {
@@ -170,16 +198,60 @@ impl ChannelMessages for FakeWorld {
         channel: Id<ChannelMarker>,
         reply_to: Option<Id<MessageMarker>>,
         message: &'a Outgoing,
+        marker: Option<u64>,
     ) -> Boxed<'a, Result<(), SendError>> {
-        self.record(Effect::ChannelMessage {
-            channel,
-            reply_to,
-            message: message.clone(),
-        })
+        if let Some(refused) = self.closed.lock().unwrap().get(&channel).copied() {
+            return Box::pin(async move { Err(refused) });
+        }
+        // Like Discord, posts nothing for a marker that it has seen.
+        let works = self.failure.lock().unwrap().is_none();
+        if works && marker.is_none_or(|marker| self.markers.lock().unwrap().insert(marker)) {
+            drop(self.record(Effect::ChannelMessage {
+                channel,
+                reply_to,
+                message: message.clone(),
+            }));
+        }
+        self.answer_unless_lost(&self.lost_messages)
+    }
+
+    fn open_thread<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<Id<ChannelMarker>, SendError>> {
+        if let Some(refused) = *self.no_threads.lock().unwrap() {
+            return Box::pin(async move { Err(refused) });
+        }
+        let thread = message.cast();
+        let works = self.failure.lock().unwrap().is_none();
+        if works && self.threads.lock().unwrap().insert(thread, channel).is_none() {
+            drop(self.record(Effect::Thread {
+                channel,
+                message,
+                name: name.to_owned(),
+            }));
+        }
+        let answer = self.answer_unless_lost(&self.lost_threads);
+        Box::pin(async move { answer.await.map(|()| thread) })
+    }
+
+    fn check(&self, _: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>> {
+        let problem = *self.channel_problem.lock().unwrap();
+        Box::pin(async move { problem.map_or(Ok(()), Err) })
     }
 }
 
 impl ChannelHistory for FakeWorld {
+    fn thread_parent(
+        &self,
+        channel: Id<ChannelMarker>,
+    ) -> Boxed<'_, Result<Option<Id<ChannelMarker>>, SendError>> {
+        *self.lookups.lock().unwrap() += 1;
+        self.answer(self.threads.lock().unwrap().get(&channel).copied())
+    }
+
     fn before(
         &self,
         channel: Id<ChannelMarker>,

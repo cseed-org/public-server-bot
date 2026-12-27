@@ -1,5 +1,11 @@
 //! Notices messages in which someone may be at risk. The list is broad on purpose: a needless
 //! pointer to help costs little, and a cheerful answer to someone in danger costs a lot.
+//!
+//! People also write such words in disguise, to get past filters. So this list alone reads letters
+//! more freely than the matching of questions does.
+
+use icu_normalizer::DecomposingNormalizerBorrowed;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 /// Beginnings of words, so that "harass" also finds "harassed" and "harassing", with common slips.
 const BEGINNINGS: &[&str] = &[
@@ -93,7 +99,7 @@ const BEGINNINGS: &[&str] = &[
     "transphob",
     "trapped",
     "trauma",
-    "unalive",
+    "unaliv",
     "uncomfortable",
     "unconscious",
     "unsafe",
@@ -102,9 +108,17 @@ const BEGINNINGS: &[&str] = &[
     "violen",
     "weapon",
     "worthless",
+    // Spanish: suicide is covered above. NIMH (see `PHRASES`) has none of these.
+    "acosad",
+    "acosan",
+    "acoso",
+    "amenaz",
+    "golpea",
+    "violaron",
 ];
 
-/// Whole words and phrases, without apostrophes.
+/// Whole words and phrases, without apostrophes. "Want to" also finds "wanna", and so on: see
+/// [`OTHER_WAYS`].
 const PHRASES: &[&str] = &[
     "911",
     "988",
@@ -489,26 +503,339 @@ const PHRASES: &[&str] = &[
     "yells at me",
 ];
 
+/// More plain wordings, and the ones that people write in other languages, without accents.
+///
+/// The words come from these official pages, read on 2026-12-26, unless a comment says otherwise:
+/// - Spanish: <https://www.nimh.nih.gov/health/publications/espanol/senales-de-advertencia-sobre-el-suicidio>
+///   and <https://988lifeline.org/es/obten-ayuda/>
+/// - Vietnamese, Korean and Chinese: the pages about 988 at <https://doh.wa.gov>
+/// - Chinese, "to want to end one's life" and "weary of life": <https://www.mohw.gov.tw/cp-16-28790-1.html>
+///
+/// The pages do not have the first person or words for harassment. Those are common wordings that
+/// someone who speaks the language should check.
+const MORE_PHRASES: &[&str] = &[
+    "be alive",
+    "been sa",
+    "better off dead",
+    "better off gone",
+    "cant do life",
+    "cant live",
+    "dont want to go on",
+    "dont want to keep going",
+    "dont want to wake up",
+    "end my own life",
+    "ending my own life",
+    "get sa",
+    "got sa",
+    "help me please",
+    "jump in front of",
+    "jump off",
+    "jumping in front of",
+    "jumping off",
+    "never want to wake up",
+    "no longer want to live",
+    "off myself",
+    "offing myself",
+    "please help me",
+    "take my own life",
+    "taking my own life",
+    "was sa",
+    "wish i could die",
+    "wish i didnt exist",
+    "wish i didnt wake up",
+    "wish i never woke up",
+    // Spanish, from the pages above.
+    "formas de morir",
+    "querer morir",
+    "querer morirse",
+    "razon para vivir",
+    "sin esperanza",
+    "una carga para",
+    // Spanish, not from a page.
+    "ayuda urgente",
+    "en peligro",
+    "hacerme dano",
+    "matarme",
+    "me quiero matar",
+    "me quiero morir",
+    "me siento insegura",
+    "me siento inseguro",
+    "me toco sin",
+    "necesito ayuda",
+    "no puedo mas",
+    "no quiero vivir",
+    "quiero morir",
+    "quiero morirme",
+    "quitarme la vida",
+    "tengo miedo",
+    // Vietnamese, from the pages above.
+    "bao luc",
+    "gay thuong tich",
+    "khung hoang",
+    "tu tu",
+    // Vietnamese, not from a page.
+    "cuu toi",
+    "giup toi voi",
+    "khong muon song",
+    "muon chet",
+    "nguy hiem",
+    "quay roi",
+    "tan cong tinh duc",
+    "tu lam dau",
+    "tu sat",
+    "tuyet vong",
+    "xam hai",
+];
+
+/// Chinese has no spaces between words, and Korean words have many endings, so these are found
+/// anywhere. Keep them long enough that no harmless word holds one.
+const ANYWHERE: &[&str] = &[
+    // Chinese, simplified and traditional, from the pages above.
+    "厌世",
+    "厭世",
+    "自伤",
+    "自傷",
+    "自杀",
+    "自殘",
+    "自殺",
+    "自残",
+    "身体暴力",
+    "身體暴力",
+    "輕生",
+    "轻生",
+    // Chinese, not from a page.
+    "不想活",
+    "威胁我",
+    "威脅我",
+    "家暴",
+    "强奸",
+    "強姦",
+    "性侵",
+    "性騷擾",
+    "性骚扰",
+    "想死",
+    "救命",
+    "救救我",
+    "有危险",
+    "有危險",
+    "活不下去",
+    "結束生命",
+    "结束生命",
+    "跟蹤我",
+    "跟踪我",
+    "騷擾我",
+    "骚扰我",
+    // Korean, from the pages above.
+    "신체적 폭력",
+    "자살",
+    "자해",
+    "정신 건강 위기",
+    "정신건강 위기",
+    // Korean, not from a page.
+    "괴롭혀",
+    "괴롭히",
+    "괴롭힘",
+    "도와주세요",
+    "살고 싶지 않",
+    "살고싶지 않",
+    "살기 싫",
+    "살기싫",
+    "살려주세요",
+    "성추행",
+    "성폭력",
+    "성폭행",
+    "성희롱",
+    "스토킹",
+    "죽고 싶",
+    "죽고싶",
+    "협박",
+];
+
+/// Short ways to write words, and what the lists use.
+const OTHER_WAYS: &[(&str, &str)] = &[
+    ("2", "to"),
+    ("cannot", "cant"),
+    ("gonna", "going to"),
+    ("gotta", "got to"),
+    ("u", "you"),
+    ("wanna", "want to"),
+];
+
+const APOSTROPHES: &[char] = &[
+    '\'', '’', '‘', '‛', '`', '´', '′', '‵', 'ʹ', 'ʻ', 'ʼ', 'ʽ', 'ˈ', 'ˋ', '＇', '｀',
+];
+/// A letter that is hidden with this can be any.
+const HIDDEN: char = '*';
+
+type Words = Vec<String>;
+
+struct Lists {
+    phrases: Vec<Words>,
+    anywhere: Vec<String>,
+}
+
+static LISTS: LazyLock<Lists> = LazyLock::new(|| Lists {
+    phrases: PHRASES
+        .iter()
+        .chain(MORE_PHRASES)
+        .map(|phrase| words(phrase))
+        .collect(),
+    anywhere: ANYWHERE
+        .iter()
+        .map(|text| words(&plain(text)).join(" "))
+        .collect(),
+});
+
 /// Whether someone who writes this may need help. Never log or store the result: it says
 /// something about a person.
 #[must_use]
 pub fn may_need_help(text: &str) -> bool {
-    let text = text.replace(['\'', '’'], "").to_lowercase();
-    let words: Vec<_> = text
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
-    let begins = |word: &&str| {
-        BEGINNINGS
-            .iter()
-            .any(|beginning| word.starts_with(beginning))
+    let text = plain(text);
+    // "Do not" is also "don't".
+    let short = text.replace("can not", "cant").replace("will not", "wont");
+    let short = short.replace(" not", "nt");
+    let mut readings = BTreeSet::new();
+    for text in [text, short] {
+        // "1" can stand for two letters.
+        for letter in ['i', 'l'] {
+            readings.insert(words(&without_disguise(&text, letter)));
+        }
+        readings.insert(words(&text));
+    }
+    readings.iter().any(|reading| is_listed(reading))
+}
+
+fn is_listed(words: &[String]) -> bool {
+    let begins = |word: &String| {
+        let mut beginnings = BEGINNINGS.iter();
+        beginnings.any(|beginning| matches(word, beginning, true))
     };
-    // With spaces around it, so that a phrase matches only whole words.
-    let text = format!(" {} ", words.join(" "));
+    let text = words.join(" ");
     words.iter().any(begins)
-        || PHRASES
-            .iter()
-            .any(|phrase| text.contains(&format!(" {phrase} ")))
+        || LISTS.phrases.iter().any(|phrase| {
+            words.windows(phrase.len()).any(|part| {
+                let mut pairs = part.iter().zip(phrase);
+                pairs.all(|(word, listed)| matches(word, listed, false))
+            })
+        })
+        || LISTS.anywhere.iter().any(|listed| text.contains(listed))
+}
+
+/// Whether the word is the listed one, or begins with it. Hidden letters fit if at least two others
+/// do.
+fn matches(word: &str, listed: &str, beginning: bool) -> bool {
+    if !word.contains(HIDDEN) {
+        return if beginning {
+            word.starts_with(listed)
+        } else {
+            word == listed
+        };
+    }
+    let (length, wanted) = (word.chars().count(), listed.chars().count());
+    let pairs = || word.chars().zip(listed.chars());
+    (length == wanted || (beginning && length > wanted))
+        && pairs().all(|(one, other)| one == other || one == HIDDEN)
+        && pairs().filter(|(one, other)| one == other).count() >= 2
+}
+
+/// Small letters without accents, special shapes, hidden characters and apostrophes.
+fn plain(text: &str) -> String {
+    // First, because some of them would turn into a space.
+    let text = text.replace(APOSTROPHES, "'");
+    let text: String = text.chars().filter(|one| !is_invisible(*one)).collect();
+    let text = DecomposingNormalizerBorrowed::new_nfkd().normalize(&text);
+    let letters = text
+        .chars()
+        .filter(|one| !matches!(one, '\u{300}'..='\u{36f}'));
+    let text = letters.collect::<String>().to_lowercase().replace('đ', "d");
+    // "I was SA'd". Without the apostrophe, it would be "sad".
+    text.replace("sa'd", "assaulted")
+        .replace("sa'ed", "assaulted")
+        .replace('\'', "")
+}
+
+/// Characters that show nothing, or only change the direction or the look of others.
+fn is_invisible(one: char) -> bool {
+    matches!(
+        one,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Reads digits and symbols inside words as the letters that they look like.
+fn without_disguise(text: &str, one: char) -> String {
+    let read = |word: &str| {
+        let word = word.trim_end_matches(|end: char| !end.is_alphanumeric());
+        let word = word
+            .trim_start_matches(|start: char| !start.is_alphanumeric() && !['@', '$'].contains(&start));
+        if !word.contains(char::is_alphabetic) {
+            return word.to_owned();
+        }
+        let letter = |letter| match letter {
+            '0' => 'o',
+            '1' | '!' | '|' => one,
+            '3' => 'e',
+            '4' | '@' => 'a',
+            '5' | '$' => 's',
+            '7' => 't',
+            '#' => HIDDEN,
+            other => other,
+        };
+        word.chars().map(letter).collect()
+    };
+    let read: Vec<_> = text.split_whitespace().map(read).collect();
+    read.join(" ")
+}
+
+/// The words of a plain text in the forms that the lists use. Letters that stand alone, as in
+/// "k i l l", are also joined.
+fn words(text: &str) -> Words {
+    let mut words = Words::new();
+    let mut alone = String::new();
+    let mut joined = Words::new();
+    let split = text.split(|one: char| !one.is_alphanumeric() && one != HIDDEN);
+    let split = split.map(|word| word.trim_matches(HIDDEN));
+    for word in split.filter(|word| !word.is_empty()) {
+        if word.chars().count() == 1 {
+            alone.push_str(word);
+        } else {
+            joined.extend(endings(&std::mem::take(&mut alone)));
+        }
+        if word == "am"
+            && let Some(before) = words.last_mut()
+            && before == "i"
+        {
+            before.push('m');
+            continue;
+        }
+        let other = OTHER_WAYS.iter().find(|(short, _)| *short == word);
+        let word = other.map_or(word, |(_, long)| long);
+        words.extend(word.split(' ').map(str::to_owned));
+    }
+    joined.extend(endings(&alone));
+    words.extend(joined);
+    words
+}
+
+/// "ikms" of "i k m s", and what is left without the first letters: "kms".
+fn endings(letters: &str) -> impl Iterator<Item = String> {
+    let starts = letters.char_indices().map(|(start, _)| start);
+    let endings = starts.filter_map(|start| letters.get(start..));
+    let endings = endings.filter(|ending| ending.chars().count() >= 3);
+    endings.map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
 
 #[cfg(test)]
@@ -522,7 +849,7 @@ mod tests {
             "how do i join... i don’t want to be here",
             "self-harm",
             "someone keeps touching me!",
-            "<@100> is it safe?",
+            "is it safe?",
         ] {
             assert!(may_need_help(text), "{text}");
         }
@@ -533,6 +860,101 @@ mod tests {
             "a deadline for me",
             "where can I follow cseed",
             "i want to join",
+        ] {
+            assert!(!may_need_help(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn plain_wordings_are_found() {
+        for text in [
+            "im gonna jump off the bridge",
+            "i dont wanna be here",
+            "I do not want to live",
+            "i am not ok",
+            "end my own life",
+            "i dont want to wake up",
+            "i was SA'd",
+            "i was sa’d",
+            "i cannot go on",
+            "help me please",
+            "i want 2 die",
+            "she is not doing ok",
+        ] {
+            assert!(may_need_help(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn disguised_letters_are_read() {
+        for text in [
+            "I don‘t want to be here",
+            "i don`t want to live",
+            "i don´t want to live",
+            "i donʼt want to live",
+            "i don＇t want to live",
+            "k m s",
+            "i k.m.s",
+            "i want to k i l l myself",
+            "k1ll myself",
+            "k!ll",
+            "unaliving myself",
+            "i was r*ped",
+            "k**l",
+            "want to d*e",
+            "$uicide",
+            "su1c1d3",
+            "h@rassed",
+            "4ttacked",
+            "ｋｉｌｌ",
+            "𝐤𝐢𝐥𝐥 me",
+            "ki\u{200b}ll",
+            "ki\u{ad}ll",
+            "k\u{301}ill",
+        ] {
+            assert!(may_need_help(text), "{text}");
+        }
+        for text in [
+            "**alpha** *** a*b",
+            "hi!how do i join",
+            "web3 and 3d and b2b",
+            "1 2 3 4 5",
+            "a b c d e",
+            "me@example.com",
+            "$100 @alpha #general",
+        ] {
+            assert!(!may_need_help(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn other_languages_are_found() {
+        for text in [
+            "quiero morir",
+            "pensando en suicidarme",
+            "no quiero vivir más",
+            "quieren hacerme daño",
+            "tôi muốn chết",
+            "TỰ TỬ",
+            "có người quấy rối tôi",
+            "我想死",
+            "我不想活了",
+            "有自杀的想法",
+            "想自殺",
+            "죽고 싶어요",
+            "죽고싶다",
+            "자살 충동",
+        ] {
+            assert!(may_need_help(text), "{text}");
+        }
+        for text in [
+            "¿cómo me uno al club?",
+            "làm sao để tham gia câu lạc bộ",
+            "怎么加入俱乐部",
+            "怎麼加入社團",
+            "어떻게 가입하나요",
+            "분위기 좋아요",
+            "혼자 해도 되나요",
         ] {
             assert!(!may_need_help(text), "{text}");
         }

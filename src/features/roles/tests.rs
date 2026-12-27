@@ -1151,6 +1151,22 @@ async fn an_alert_that_could_not_be_sent_is_sent_later() {
 }
 
 #[tokio::test]
+async fn officers_hear_once_that_mentions_get_no_thread() {
+    let rig = Rig::new(builders([])).await;
+    let alert = thread_alert(rig.roles.signals.clone());
+    for _ in 0..3 {
+        alert(&Err(SendError::Refused("the bot lacks a synthetic permission")));
+        rig.tick().await;
+        rig.fakes.clock.advance(60);
+    }
+    let problem = "Answering mentions in threads**\nthe bot lacks a synthetic permission.";
+    assert_eq!(rig.notices_with(problem), 1);
+    alert(&Ok(()));
+    rig.tick().await;
+    assert_eq!(rig.notices_with("Solved: Answering mentions in threads"), 1);
+}
+
+#[tokio::test]
 async fn officers_hear_about_a_broken_database() {
     let rig = Rig::new(builders([])).await;
     rig.sql(|db| db.execute_batch("DROP TABLE roles_requests"))

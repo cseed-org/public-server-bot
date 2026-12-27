@@ -3,7 +3,7 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, Mail, OfficerNotices,
+        ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, Mail, MESSAGE_GONE, OfficerNotices,
         Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
@@ -16,6 +16,7 @@ use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tracing::Level;
 use twilight_model::{
+    guild::Permissions,
     channel::message::{AllowedMentions, MentionType, MessageFlags},
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
     id::Id,
@@ -70,6 +71,11 @@ async fn practice_mode_changes_nothing_outside() {
         outbound.post(Id::new(CHANNEL), None, &note()).await,
         Ok(Sent::Practice)
     );
+    let channel = Id::new(CHANNEL);
+    let posted = outbound.post_once(channel, None, &note(), 7).await;
+    assert_eq!(posted, Ok(Sent::Practice));
+    let thread = outbound.open_thread(channel, Id::new(500), "name").await;
+    assert_eq!(thread, Ok(None));
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_question(&note(), 7).await, Ok(None));
@@ -177,8 +183,8 @@ async fn a_channel_message_can_reply_without_a_ping() {
     let server = FakeHttp::start(vec![("/channels/300/", 200, message("", &[]))]).await;
     let rest = rest(&server);
     let channel = Id::new(CHANNEL);
-    rest.post(channel, None, &note()).await.unwrap();
-    rest.post(channel, Some(Id::new(500)), &note())
+    rest.post(channel, None, &note(), Some(7)).await.unwrap();
+    rest.post(channel, Some(Id::new(500)), &note(), None)
         .await
         .unwrap();
     let bodies: Vec<Value> = server
@@ -187,6 +193,8 @@ async fn a_channel_message_can_reply_without_a_ping() {
         .map(|request| serde_json::from_str(&request.body).unwrap())
         .collect();
     assert!(bodies[0].get("message_reference").is_none());
+    assert_eq!((&bodies[0]["nonce"], &bodies[0]["enforce_nonce"]), (&json!(7), &json!(true)));
+    assert_eq!(bodies[1].get("nonce"), None);
     let reference = &bodies[1]["message_reference"];
     assert_eq!(reference["message_id"], "500");
     // The person may have deleted the message by now.
@@ -619,4 +627,147 @@ async fn at_most_ten_earlier_messages_are_read_and_bots_are_skipped() {
     let broken = FakeHttp::start(vec![("GET", 200, json!([{"content": "text"}]))]).await;
     let error = rest(&broken).before(Id::new(CHANNEL), Id::new(500)).await;
     assert!(matches!(error, Err(SendError::Temporary(_))));
+}
+
+#[tokio::test]
+async fn a_thread_is_started_from_a_message_or_found_again() {
+    let server = FakeHttp::start(vec![("/threads", 201, json!({}))]).await;
+    let rest = rest(&server);
+    let open = async || rest.open_thread(Id::new(CHANNEL), Id::new(500), "name").await;
+    assert_eq!(open().await, Ok(Id::new(500)));
+    let request = server.requests().remove(0);
+    let line = "POST /api/v10/channels/300/messages/500/threads";
+    assert_eq!(request.line, line);
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body, json!({"name": "name", "auto_archive_duration": 1440}));
+
+    server.answer(("/threads", 400, error(160_004)));
+    assert_eq!(open().await, Ok(Id::new(500)));
+    server.answer(("/threads", 404, error(10_008)));
+    assert_eq!(open().await, Err(MESSAGE_GONE));
+    for (status, code, expected) in [
+        (400, 160_006, "as many active threads"),
+        (400, 50_024, "has no such threads"),
+        (403, 50_013, "permissions"),
+    ] {
+        server.answer(("/threads", status, error(code)));
+        let Err(SendError::Refused(reason)) = open().await else {
+            panic!("{code}");
+        };
+        assert!(reason.contains(expected), "{code}: {reason}");
+    }
+    server.answer(("/threads", 500, json!({})));
+    assert!(matches!(open().await, Err(SendError::Temporary(_))));
+}
+
+#[tokio::test]
+async fn a_thread_names_its_channel() {
+    let server = FakeHttp::start(vec![]).await;
+    let rest = rest(&server);
+    for (channel, expected) in [
+        (json!({"id": "900", "type": 10, "parent_id": "300"}), Ok(Some(Id::new(CHANNEL)))),
+        (json!({"id": "900", "type": 11, "parent_id": "300"}), Ok(Some(Id::new(CHANNEL)))),
+        (json!({"id": "900", "type": 12, "parent_id": "300"}), Ok(Some(Id::new(CHANNEL)))),
+        // The parent of a channel is its category.
+        (json!({"id": "900", "type": 0, "parent_id": "300"}), Ok(None)),
+        (json!({"id": "900", "type": 5, "parent_id": null}), Ok(None)),
+    ] {
+        server.answer(("GET /api/v10/channels/900", 200, channel));
+        assert_eq!(rest.thread_parent(Id::new(900)).await, expected);
+    }
+    for unclear in [json!({"id": "900", "type": 11}), json!({"id": "900"})] {
+        server.answer(("GET /api/v10/channels/900", 200, unclear));
+        assert!(rest.thread_parent(Id::new(900)).await.is_err());
+    }
+    server.answer(("GET /api/v10/channels/900", 403, error(50_001)));
+    assert!(rest.thread_parent(Id::new(900)).await.is_err());
+}
+
+#[tokio::test]
+async fn the_check_of_a_channel_names_the_missing_permission() {
+    const VIEW: Permissions = Permissions::VIEW_CHANNEL;
+    const SEND: Permissions = Permissions::SEND_MESSAGES;
+    const HISTORY: Permissions = Permissions::READ_MESSAGE_HISTORY;
+    const CREATE: Permissions = Permissions::CREATE_PUBLIC_THREADS;
+    const IN_THREADS: Permissions = Permissions::SEND_MESSAGES_IN_THREADS;
+    let all = VIEW | SEND | HISTORY | CREATE | IN_THREADS;
+    let none = Permissions::empty();
+    let setting = |id: u64, allow: Permissions, deny: Permissions| {
+        json!({
+            "id": id.to_string(),
+            "type": 0,
+            "allow": allow.bits().to_string(),
+            "deny": deny.bits().to_string(),
+        })
+    };
+    let server = FakeHttp::start(vec![
+        ("GET /api/v10/users/@me", 200, user(BOT, true)),
+        ("GET /api/v10/guilds/200/members/100", 200, member_json(BOT, &[801, 802])),
+    ])
+    .await;
+    let rest = rest(&server);
+    let check = async |everyone: Permissions, own: Permissions, channel: Value| {
+        let roles = json!([
+            role(GUILD, everyone.bits()),
+            role(801, own.bits()),
+            role(802, 0),
+            // Someone else's.
+            role(803, Permissions::ADMINISTRATOR.bits()),
+        ]);
+        server.answer(("GET /api/v10/guilds/200/roles", 200, roles));
+        server.answer(("GET /api/v10/channels/300", 200, channel));
+        match rest.check(Id::new(CHANNEL)).await {
+            Ok(()) => "",
+            Err(SendError::Refused(reason)) => reason,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    let channel = |settings: Vec<Value>| json!({"type": 0, "permission_overwrites": settings});
+    for (missing, expected) in [
+        (none, ""),
+        (VIEW | CREATE, "lacks View Channel"),
+        (CREATE, "lacks Create Public Threads in"),
+        (IN_THREADS, "lacks Send Messages in Threads in"),
+        (CREATE | IN_THREADS, "lacks Create Public Threads and Send Messages in Threads"),
+        (HISTORY, "lacks Read Message History"),
+        (SEND, "lacks Send Messages in a channel"),
+    ] {
+        let as_expected = |reason: &str| {
+            assert_eq!(reason.is_empty(), expected.is_empty(), "{expected}: {reason}");
+            assert!(reason.contains(expected), "{expected}: {reason}");
+        };
+        // Missing from the roles, or taken away in the channel, for everyone or for the bot.
+        as_expected(check(VIEW - missing, all - missing, channel(vec![])).await);
+        for id in [GUILD, 801, BOT] {
+            let settings = vec![setting(id, none, missing)];
+            as_expected(check(all, none, channel(settings)).await);
+        }
+        // Someone else's settings do not count.
+        let others = vec![setting(803, all, none), setting(PERSON, all, none)];
+        as_expected(check(none, all - missing, channel(others)).await);
+    }
+    // The narrower setting wins: everyone, then roles together, then the bot itself.
+    let ordered = [
+        (setting(GUILD, none, all), setting(801, all, none), true),
+        (setting(801, none, all), setting(802, all, none), true),
+        (setting(801, none, all), setting(BOT, all, none), true),
+        (setting(801, all, none), setting(BOT, none, all), false),
+    ];
+    for (one, other, works) in ordered {
+        for settings in [vec![one.clone(), other.clone()], vec![other, one]] {
+            assert_eq!(check(all, none, channel(settings)).await.is_empty(), works);
+        }
+    }
+    let admin = Permissions::ADMINISTRATOR;
+    let denied = channel(vec![setting(BOT, none, all)]);
+    assert_eq!(check(none, admin, denied).await, "");
+    for (kind, expected) in [(5, ""), (11, "names a thread"), (2, "no such threads"), (15, "no such")] {
+        let channel = json!({"type": kind, "permission_overwrites": []});
+        let reason = check(all, none, channel).await;
+        assert_eq!(reason.is_empty(), expected.is_empty(), "{kind}");
+        assert!(reason.contains(expected), "{kind}: {reason}");
+    }
+    server.answer(("GET /api/v10/channels/300", 403, error(50_001)));
+    let hidden = rest.check(Id::new(CHANNEL)).await.unwrap_err();
+    assert!(hidden.to_string().contains("View Channel"), "{hidden}");
 }

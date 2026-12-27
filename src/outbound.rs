@@ -95,15 +95,31 @@ pub trait DirectMessages: Send + Sync {
 }
 
 pub trait ChannelMessages: Send + Sync {
-    /// Posts in a server channel, as a reply if `reply_to` is set. Must ping nobody, not even
-    /// the person replied to.
+    /// Posts in a server channel or thread, as a reply if `reply_to` is set. Must ping nobody, not
+    /// even the person replied to. For a few minutes after a message with a `marker`, another try
+    /// with the same one posts nothing.
     fn post<'a>(
         &'a self,
         channel: Id<ChannelMarker>,
         reply_to: Option<Id<MessageMarker>>,
         message: &'a Outgoing,
+        marker: Option<u64>,
     ) -> Boxed<'a, Result<(), SendError>>;
+    /// Starts a public thread from a message, and returns it. If the message already has one,
+    /// returns that, so trying again never makes a second one.
+    fn open_thread<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<Id<ChannelMarker>, SendError>>;
+    /// Why the bot cannot answer in threads of this channel, if so. It only reads, so practice
+    /// mode uses it too.
+    fn check(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>>;
 }
+
+/// The message to start a thread from was deleted. Nobody has to fix that.
+pub const MESSAGE_GONE: SendError = SendError::Refused("the message was deleted");
 
 pub trait MailSender: Send + Sync {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
@@ -159,6 +175,12 @@ pub trait ChannelHistory: Send + Sync {
         channel: Id<ChannelMarker>,
         message: Id<MessageMarker>,
     ) -> Boxed<'_, Result<Vec<Earlier>, SendError>>;
+    /// The channel that a thread belongs to, or `None` if this is not a thread. It reads no
+    /// messages.
+    fn thread_parent(
+        &self,
+        channel: Id<ChannelMarker>,
+    ) -> Boxed<'_, Result<Option<Id<ChannelMarker>>, SendError>>;
 }
 
 /// The website's membership service.
@@ -335,9 +357,52 @@ impl Outbound {
         message: &Outgoing,
     ) -> Result<Sent, SendError> {
         self.send("a channel message", || {
-            self.senders.channels.post(channel, reply_to, message)
+            self.senders.channels.post(channel, reply_to, message, None)
         })
         .await
+    }
+
+    /// Like [`Self::post`], but if Discord's answer is lost, trying again within a few minutes with
+    /// the same `marker` does not post it twice.
+    pub async fn post_once(
+        &self,
+        channel: Id<ChannelMarker>,
+        reply_to: Option<Id<MessageMarker>>,
+        message: &Outgoing,
+        marker: u64,
+    ) -> Result<Sent, SendError> {
+        self.send("a channel message", || {
+            let channels = &self.senders.channels;
+            channels.post(channel, reply_to, message, Some(marker))
+        })
+        .await
+    }
+
+    /// Starts a public thread from a message, or finds the one it has. Returns `None` in practice
+    /// mode. Trying again never makes a second one.
+    pub async fn open_thread(
+        &self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+        name: &str,
+    ) -> Result<Option<Id<ChannelMarker>>, SendError> {
+        let id = OnceLock::new();
+        let _ = self
+            .send("a new thread", || {
+                Box::pin(async {
+                    let channels = &self.senders.channels;
+                    let _ = id.set(channels.open_thread(channel, message, name).await?);
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok(id.into_inner())
+    }
+
+    /// Whether the bot can answer in threads of this channel. It only reads, so it also works in
+    /// practice mode.
+    pub async fn check_channel(&self, channel: Id<ChannelMarker>) -> Result<(), SendError> {
+        self.senders.channels.check(channel).await
     }
 
     pub async fn mail(&self, mail: &Mail) -> Result<Sent, SendError> {

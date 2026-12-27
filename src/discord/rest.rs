@@ -6,7 +6,7 @@ use crate::{
     features::OFFICER_PERMISSIONS,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction, RoleChange,
+        InteractionReplies, MESSAGE_GONE, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction, RoleChange,
         RoleChanges, ServerMembers, check_private,
     },
 };
@@ -16,7 +16,10 @@ use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
     application::{command::Command, interaction::Interaction},
-    channel::message::{AllowedMentions, MessageType},
+    channel::{
+        message::{AllowedMentions, MessageType},
+        thread::AutoArchiveDuration,
+    },
     guild::{Member, Permissions},
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
@@ -229,7 +232,7 @@ impl Rest {
         self.own_id.get_or_try_init(read).await.copied()
     }
 
-    async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+    async fn roles(&self) -> Result<Vec<Value>, SendError> {
         let roles = self
             .client
             .roles(self.guild)
@@ -238,7 +241,69 @@ impl Rest {
             .text()
             .await
             .map_err(|_| UNREADABLE)?;
-        let roles: Vec<Value> = serde_json::from_str(&roles).map_err(|_| UNREADABLE)?;
+        serde_json::from_str(&roles).map_err(|_| UNREADABLE)
+    }
+
+    async fn channel(&self, channel: Id<ChannelMarker>) -> Result<Value, SendError> {
+        let found = self
+            .client
+            .channel(channel)
+            .await
+            .map_err(|error| match code(&error) {
+                Some(50_001) => CANNOT_SEE,
+                _ => send_error(&error),
+            })?
+            .text()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        serde_json::from_str(&found).map_err(|_| UNREADABLE)
+    }
+
+    async fn check_channel(&self, channel: Id<ChannelMarker>) -> Result<(), SendError> {
+        let channel = self.channel(channel).await?;
+        match channel["type"].as_u64() {
+            Some(TEXT_CHANNEL | ANNOUNCEMENT_CHANNEL) => {}
+            Some(kind) if THREADS.contains(&kind) => {
+                return Err(SendError::Refused(
+                    "MENTIONS_CHANNEL_IDS names a thread; it needs the channel instead",
+                ));
+            }
+            _ => return Err(NO_THREADS),
+        }
+        let roles = self.roles().await?;
+        let bot = self
+            .fetch(self.own_id().await?)
+            .await?
+            .ok_or(SendError::Refused("the bot is not in the server"))?;
+        let allowed = allowed(&channel, &roles, &bot, self.guild);
+        let lacks = |permission: Permissions| allowed & u128::from(permission.bits()) == 0;
+        let problem = match (
+            lacks(Permissions::CREATE_PUBLIC_THREADS),
+            lacks(Permissions::SEND_MESSAGES_IN_THREADS),
+        ) {
+            _ if lacks(Permissions::VIEW_CHANNEL) => return Err(CANNOT_SEE),
+            (true, true) => {
+                "the bot lacks Create Public Threads and Send Messages in Threads in a channel \
+                 where it answers"
+            }
+            (true, false) => "the bot lacks Create Public Threads in a channel where it answers",
+            (false, true) => {
+                "the bot lacks Send Messages in Threads in a channel where it answers"
+            }
+            _ if lacks(Permissions::READ_MESSAGE_HISTORY) => {
+                "the bot lacks Read Message History in a channel where it answers"
+            }
+            // For the reply in the channel when a thread cannot be made.
+            _ if lacks(Permissions::SEND_MESSAGES) => {
+                "the bot lacks Send Messages in a channel where it answers"
+            }
+            _ => return Ok(()),
+        };
+        Err(SendError::Refused(problem))
+    }
+
+    async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+        let roles = self.roles().await?;
         let role = roles
             .iter()
             .find(|candidate| candidate["id"].as_str() == Some(role.to_string().as_str()))
@@ -296,9 +361,58 @@ impl Rest {
     }
 }
 
+const TEXT_CHANNEL: u64 = 0;
+const ANNOUNCEMENT_CHANNEL: u64 = 5;
+/// In an announcement channel, public and private.
+const THREADS: std::ops::RangeInclusive<u64> = 10..=12;
+
+const CANNOT_SEE: SendError =
+    SendError::Refused("the bot lacks View Channel in a channel where it answers");
+const NO_THREADS: SendError =
+    SendError::Refused("a channel where the bot answers is of a type that has no such threads");
+
+/// What the bot may do in a channel. Wider than today's permissions, like the check of a role.
+fn allowed(channel: &Value, roles: &[Value], bot: &Member, guild: Id<GuildMarker>) -> u128 {
+    let raw = |value: &Value| value.as_str().and_then(|raw| raw.parse().ok()).unwrap_or(0);
+    let is = |value: &Value, id: String| value["id"].as_str() == Some(id.as_str());
+    let everyone = |value: &Value| is(value, guild.to_string());
+    let own_role = |value: &Value| bot.roles.iter().any(|role| is(value, role.to_string()));
+    let of_roles: u128 = roles
+        .iter()
+        .filter(|role| everyone(role) || own_role(role))
+        .fold(0, |all, role| all | raw(&role["permissions"]));
+    if of_roles & u128::from(Permissions::ADMINISTRATOR.bits()) != 0 {
+        return u128::MAX;
+    }
+    // Discord applies the channel's own settings in this order: for everyone, for all the bot's
+    // roles together, and for the bot itself.
+    let settings = channel["permission_overwrites"].as_array();
+    let settings = settings.map_or(&[][..], Vec::as_slice);
+    let apply = |before: u128, chosen: &dyn Fn(&Value) -> bool| {
+        let chosen: Vec<_> = settings.iter().filter(|one| chosen(one)).collect();
+        let denied: u128 = chosen.iter().fold(0, |all, one| all | raw(&one["deny"]));
+        let allowed: u128 = chosen.iter().fold(0, |all, one| all | raw(&one["allow"]));
+        before & !denied | allowed
+    };
+    let with_everyone = apply(of_roles, &everyone);
+    let with_roles = apply(with_everyone, &own_role);
+    apply(with_roles, &|one| is(one, bot.user.id.to_string()))
+}
+
 const UNREADABLE: SendError = SendError::Temporary("Discord's answer could not be read");
 
 const BAD_TOKEN: SendError = SendError::Refused("Discord refused the bot's token");
+
+/// Discord's own number for an error.
+fn code(error: &twilight_http::Error) -> Option<u64> {
+    match error.kind() {
+        ErrorType::Response {
+            error: ApiError::General(general),
+            ..
+        } => Some(general.code),
+        _ => None,
+    }
+}
 
 /// Keeps only Discord's error code: the error's own text can hold the whole answer.
 fn send_error(error: &twilight_http::Error) -> SendError {
@@ -349,16 +463,67 @@ impl ChannelMessages for Rest {
         channel: Id<ChannelMarker>,
         reply_to: Option<Id<MessageMarker>>,
         message: &'a Outgoing,
+        marker: Option<u64>,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
-            self.create(channel, reply_to, message, None)
+            self.create(channel, reply_to, message, marker)
                 .await
                 .map(drop)
         })
     }
+
+    fn open_thread<'a>(
+        &'a self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<Id<ChannelMarker>, SendError>> {
+        Box::pin(async move {
+            let opened = self
+                .client
+                .create_thread_from_message(channel, message, name)
+                .auto_archive_duration(AutoArchiveDuration::Day)
+                .await;
+            // A thread has the same ID as the message it was started from.
+            let thread = message.cast();
+            let Err(error) = opened else {
+                return Ok(thread);
+            };
+            Err(match code(&error) {
+                // It already has one, perhaps from a try whose answer was lost.
+                Some(160_004) => return Ok(thread),
+                Some(10_008) => MESSAGE_GONE,
+                Some(160_006 | 160_007) => {
+                    SendError::Refused("the server has as many active threads as Discord allows")
+                }
+                Some(50_024) => NO_THREADS,
+                _ => send_error(&error),
+            })
+        })
+    }
+
+    fn check(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(self.check_channel(channel))
+    }
 }
 
 impl ChannelHistory for Rest {
+    fn thread_parent(
+        &self,
+        channel: Id<ChannelMarker>,
+    ) -> Boxed<'_, Result<Option<Id<ChannelMarker>>, SendError>> {
+        Box::pin(async move {
+            let channel = self.channel(channel).await?;
+            let kind = channel["type"].as_u64().ok_or(UNREADABLE)?;
+            if !THREADS.contains(&kind) {
+                return Ok(None);
+            }
+            let parent = channel["parent_id"].as_str();
+            let parent = parent.and_then(|id| id.parse().ok());
+            parent.map(Some).ok_or(UNREADABLE)
+        })
+    }
+
     fn before(
         &self,
         channel: Id<ChannelMarker>,

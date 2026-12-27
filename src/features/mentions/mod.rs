@@ -13,11 +13,25 @@ mod words;
 pub use limits::{ALL_PER_DAY, HELP_PER_HOUR, PER_DAY, PER_HOUR, PRESSES_PER_HOUR};
 pub use safety::may_need_help;
 
-use super::{Context, Feature, Incoming, Mention, Registry, custom_id, parse_custom_id};
-use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
+use super::{
+    Context, Feature, Incoming, Mention, Registry, ThreadAlert, custom_id, parse_custom_id,
+};
+use crate::{
+    Boxed,
+    config::Reader,
+    error::{Failure, SendError},
+    outbound::{MESSAGE_GONE, Outgoing, Sent},
+};
 use knowledge::{Entry, Knowledge, Lookup};
 use limits::{Claim, Help};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::{
@@ -45,9 +59,19 @@ const READ_EARLIER: &str = "MENTIONS_READ_EARLIER";
 /// Starts the action of a button. The entry's ID follows.
 const SHOW: &str = "show-";
 
+/// The only log line about a mention or a press, whatever came of it. Any difference would say
+/// something about a person.
+const HANDLED: &str = "handled a mention";
+const HANDLED_PRESS: &str = "handled a button press";
+
 /// Earlier messages count only if they are this new, in seconds.
 const RECENT: i64 = 10 * 60;
-const CLEANUP: Duration = Duration::from_secs(60 * 60);
+/// How often to delete old rows and check the channels.
+const HOURLY: Duration = Duration::from_secs(60 * 60);
+/// How long to wait before each new try, when Discord's answer was lost.
+const PAUSES: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)];
+/// More threads than are used in months. It only keeps the memory small.
+const MOST_KNOWN: usize = 10_000;
 
 /// Without `MENTIONS_CHANNEL_IDS`, the bot answers nowhere and does not ask for messages.
 pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
@@ -78,19 +102,110 @@ fn register_with(answers: &str, reader: &mut Reader<'_>, registry: &mut Registry
         return;
     };
     let Some(knowledge) = knowledge else { return };
-    if !(knowledge.no_answer.approved && knowledge.too_many.approved) {
+    let needed = [
+        &knowledge.no_answer,
+        &knowledge.too_many,
+        &knowledge.closest_reply,
+        &knowledge.help_reply,
+        &knowledge.thread_name,
+    ];
+    // Without the texts about help, the bot would have nothing for someone who may be at risk.
+    if !needed.iter().all(|entry| entry.approved) || knowledge.safety().is_none() {
         reader.problem(
             CHANNELS,
-            "can be set only after officers approve \"No clear answer\" and \
-             \"Too many questions\", as they are now, in knowledge/cseed.md",
+            "can be set only after officers approve \"No clear answer\", \"Too many questions\", \
+             \"Closest questions\", \"Thread name\", \"Someone may need help\" and \"I don't feel \
+             safe\", as they are now, in knowledge/cseed.md",
         );
         return;
     }
-    let mentions = Mentions::new(channels, read_earlier, knowledge);
+    let mut mentions = Mentions::new(channels, read_earlier, knowledge);
+    if let Some(alert) = &registry.thread_alert {
+        mentions = mentions.with_alert(alert.clone());
+    }
     registry.features.push(Arc::new(mentions));
 }
 
-#[derive(Debug)]
+/// What the bot knows about answering in threads.
+#[derive(Clone, Default)]
+struct Threads {
+    alert: Option<ThreadAlert>,
+    /// The last thread could not be opened, for a reason that the check of a channel does not see.
+    blocked: Arc<AtomicBool>,
+    /// The parent of each thread where someone mentioned the bot, and `None` for each other
+    /// channel. Neither ever changes.
+    parents: Arc<Mutex<BTreeMap<Id<ChannelMarker>, Option<Id<ChannelMarker>>>>>,
+}
+
+impl Threads {
+    /// Tells officers. An answer that was only lost is not worth it.
+    fn report(&self, result: &Result<(), SendError>) {
+        if let Some(alert) = &self.alert
+            && !matches!(result, Err(SendError::Temporary(_)))
+        {
+            alert(result);
+        }
+    }
+
+    /// Checks what the bot may do in each channel, at the start and every hour.
+    async fn check(&self, channels: &BTreeSet<Id<ChannelMarker>>, context: &Context) {
+        let mut all = Ok(());
+        for channel in channels {
+            if let Err(error) = context.outbound.check_channel(*channel).await {
+                tracing::warn!(%channel, "answers in threads: {error}");
+                if all.is_ok() {
+                    all = Err(error);
+                }
+            }
+        }
+        if all.is_err() || !self.blocked.load(Ordering::Relaxed) {
+            self.report(&all);
+        }
+    }
+
+    /// The channel that decides whether the bot answers here: this one, or a thread's parent.
+    /// `None` if that is not known.
+    async fn parent(
+        &self,
+        channel: Id<ChannelMarker>,
+        context: &Context,
+    ) -> Option<Id<ChannelMarker>> {
+        let known = || self.parents.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = known().get(&channel).copied();
+        if let Some(parent) = found {
+            return parent;
+        }
+        match insist(|| context.history.thread_parent(channel)).await {
+            Ok(parent) => {
+                let mut known = known();
+                if known.len() >= MOST_KNOWN {
+                    known.clear();
+                }
+                known.insert(channel, parent);
+                parent
+            }
+            Err(error) => {
+                tracing::warn!("a mention got no answer: its channel is unknown: {error}");
+                None
+            }
+        }
+    }
+}
+
+/// Tries again when Discord's answer was lost. Use it only for what cannot happen twice.
+async fn insist<T, Attempt>(attempt: impl Fn() -> Attempt) -> Result<T, SendError>
+where
+    Attempt: Future<Output = Result<T, SendError>>,
+{
+    for pause in PAUSES {
+        match attempt().await {
+            Err(SendError::Temporary(_)) => tokio::time::sleep(pause).await,
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
 pub struct Mentions {
     /// The only channels where the bot answers.
     pub channels: BTreeSet<Id<ChannelMarker>>,
@@ -98,6 +213,7 @@ pub struct Mentions {
     pub read_earlier: bool,
     pub knowledge: Knowledge,
     help: Help,
+    threads: Threads,
 }
 
 /// A button that shows this entry's answer to whoever presses it.
@@ -138,13 +254,26 @@ impl Mentions {
             read_earlier,
             knowledge,
             help: Help::default(),
+            threads: Threads::default(),
         }
     }
 
+    /// Tells officers when the bot cannot answer in threads.
+    #[must_use]
+    pub fn with_alert(mut self, alert: ThreadAlert) -> Self {
+        self.threads.alert = Some(alert);
+        self
+    }
+
     async fn answer(&self, mention: &Mention, context: &Context) -> Result<(), Failure> {
-        if !self.channels.contains(&mention.channel) {
-            return Ok(());
-        }
+        let parent = if self.channels.contains(&mention.channel) {
+            mention.channel
+        } else {
+            match self.threads.parent(mention.channel, context).await {
+                Some(parent) if self.channels.contains(&parent) => parent,
+                _ => return Ok(()),
+            }
+        };
         let now = context.clock.now();
         let claim = limits::claim(&context.store, mention, now).await?;
         // The limits never keep someone from being pointed to help.
@@ -156,16 +285,91 @@ impl Mentions {
             Claim::Answer => self.choose(mention, context).await,
             Claim::Refuse | Claim::Ignore if help() => self.choose(mention, context).await,
             Claim::Refuse => message(&self.knowledge.too_many, &[]),
-            Claim::Ignore | Claim::Repeated => return Ok(()),
+            Claim::Ignore | Claim::Repeated => {
+                tracing::info!("{HANDLED}");
+                return Ok(());
+            }
         };
-        let (channel, reply_to) = (mention.channel, Some(mention.message));
-        let sent = context.outbound.post(channel, reply_to, &reply).await?;
-        tracing::info!(?sent, "answered a mention");
+        if mention.channel == parent {
+            self.reply_in_new_thread(mention, &reply, context).await?;
+        } else {
+            self.reply_in_same_thread(mention, parent, &reply, context)
+                .await?;
+        }
+        tracing::info!("{HANDLED}");
         Ok(())
     }
 
-    /// Picks one of the officers' texts. The logs give its line in the file, and nothing about
-    /// who asked or what they wrote.
+    /// Starts a thread from the mention and answers there. If that is refused, answers in the
+    /// channel.
+    async fn reply_in_new_thread(
+        &self,
+        mention: &Mention,
+        reply: &Outgoing,
+        context: &Context,
+    ) -> Result<Sent, SendError> {
+        let outbound = &context.outbound;
+        let (channel, message) = (mention.channel, mention.message);
+        let name = &self.knowledge.thread_name.answer;
+        // The same for every try, so that no try can add a second reply.
+        let marker = message.get();
+        match insist(|| outbound.open_thread(channel, message, name)).await {
+            Ok(Some(thread)) => {
+                self.threads.blocked.store(false, Ordering::Relaxed);
+                match insist(|| outbound.post_once(thread, None, reply, marker)).await {
+                    Ok(sent) => return Ok(sent),
+                    // It may be there after all, and a second reply is worse than none.
+                    Err(error @ SendError::Temporary(_)) => return Err(error),
+                    Err(error) => match outbound.check_channel(channel).await {
+                        Err(problem @ SendError::Refused(_)) => self.no_thread(channel, problem),
+                        _ => self.no_thread(channel, error),
+                    },
+                }
+            }
+            // Practice mode. The line below logs the reply too.
+            Ok(None) => {}
+            Err(MESSAGE_GONE) => tracing::info!("the mention was deleted, so it has no thread"),
+            Err(error @ SendError::Temporary(_)) => self.no_thread(channel, error),
+            Err(error) => match outbound.check_channel(channel).await {
+                // This names the missing permission.
+                Err(problem @ SendError::Refused(_)) => self.no_thread(channel, problem),
+                _ => {
+                    self.threads.blocked.store(true, Ordering::Relaxed);
+                    self.no_thread(channel, error);
+                }
+            },
+        }
+        insist(|| outbound.post_once(channel, Some(message), reply, marker)).await
+    }
+
+    fn no_thread(&self, channel: Id<ChannelMarker>, error: SendError) {
+        tracing::warn!(%channel, "a reply could not go into a thread: {error}");
+        self.threads.report(&Err(error));
+    }
+
+    /// Discord has no threads inside threads.
+    async fn reply_in_same_thread(
+        &self,
+        mention: &Mention,
+        parent: Id<ChannelMarker>,
+        reply: &Outgoing,
+        context: &Context,
+    ) -> Result<Sent, SendError> {
+        let outbound = &context.outbound;
+        let (thread, message) = (mention.channel, mention.message);
+        let sent =
+            insist(|| outbound.post_once(thread, Some(message), reply, message.get())).await;
+        // A locked thread is no fault, but a missing permission is.
+        if matches!(sent, Err(SendError::Refused(_)))
+            && let Err(problem) = outbound.check_channel(parent).await
+        {
+            self.no_thread(parent, problem);
+        }
+        sent
+    }
+
+    /// Picks one of the officers' texts. Never log which: with the time and the stored rows, that
+    /// would say something about a person.
     async fn choose(&self, mention: &Mention, context: &Context) -> Outgoing {
         let mut found = self.knowledge.look_up(&mention.text);
         if matches!(found, Lookup::NeedsTopic) && self.read_earlier && !may_need_help(&mention.text)
@@ -184,34 +388,27 @@ impl Mentions {
             }
         }
         let Lookup::Clear(entry) = found else {
-            tracing::info!("no answer is clear");
             return self.offer(&mention.text);
         };
-        let line = entry.line;
-        if !entry.approved {
-            tracing::info!(line, "the answer is still a draft");
-            return message(&self.knowledge.no_answer, &[]);
+        if entry.approved {
+            message(entry, &[])
+        } else {
+            message(&self.knowledge.no_answer, &[])
         }
-        tracing::info!(line, "found an answer");
-        message(entry, &[])
     }
 
     /// The closest questions as buttons, or only the way to help for someone who may need it.
     fn offer(&self, question: &str) -> Outgoing {
         let knowledge = &self.knowledge;
         let offers = knowledge.offers(question);
-        let help = may_need_help(question);
-        let text = if help {
+        let text = if offers.is_empty() {
+            &knowledge.no_answer
+        } else if may_need_help(question) {
             &knowledge.help_reply
         } else {
             &knowledge.closest_reply
         };
-        match (offers.is_empty(), text.approved) {
-            (false, true) => message(text, &offers),
-            // Help must not wait for the approval of the nicer text.
-            (false, false) if help => message(&knowledge.no_answer, &offers),
-            _ => message(&knowledge.no_answer, &[]),
-        }
+        message(text, &offers)
     }
 
     /// Answers a button press, visibly only to the person who pressed.
@@ -231,7 +428,10 @@ impl Mentions {
             Claim::Answer => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse | Claim::Ignore if help() => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse => &self.knowledge.too_many,
-            Claim::Ignore | Claim::Repeated => return Ok(()),
+            Claim::Ignore | Claim::Repeated => {
+                tracing::info!("{HANDLED_PRESS}");
+                return Ok(());
+            }
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -242,7 +442,7 @@ impl Mentions {
             }),
         };
         context.interactions.respond(press, &response).await?;
-        tracing::info!("answered a button press");
+        tracing::info!("{HANDLED_PRESS}");
         Ok(())
     }
 }
@@ -282,13 +482,16 @@ impl Feature for Mentions {
                 "this approval is for another text; it counts as a draft"
             );
         }
-        let (store, clock) = (context.store.clone(), context.clock.clone());
+        let context = context.clone();
+        let (threads, channels) = (self.threads.clone(), self.channels.clone());
         vec![Box::pin(async move {
             loop {
-                if let Err(error) = limits::forget(&store, clock.now()).await {
+                let now = context.clock.now();
+                if let Err(error) = limits::forget(&context.store, now).await {
                     tracing::error!("old questions could not be deleted: {error}");
                 }
-                tokio::time::sleep(CLEANUP).await;
+                threads.check(&channels, &context).await;
+                tokio::time::sleep(HOURLY).await;
             }
         })]
     }
@@ -310,14 +513,24 @@ Answer:
 Later.
 
 ## Closest questions
-Status: draft
+Status: approved
 Answer:
 One of these?
 
 ## Someone may need help
-Status: draft
+Status: approved
 Answer:
 Help is here.
+
+## Thread name
+Status: approved
+Answer:
+Bot answers
+
+## I don't feel safe
+Status: approved
+Answer:
+Call.
 
 ## What is alpha?
 Status: approved
@@ -382,17 +595,24 @@ Alpha.
         }
     }
 
-    /// Nothing looks at the status of these two when they are sent, so this is what keeps an
+    /// Nothing looks at the status of these when they are sent, so this is what keeps an
     /// unapproved one from being sent.
     #[test]
-    fn both_fixed_replies_must_be_approved() {
+    fn the_texts_that_are_always_needed_must_be_approved() {
         let approved = approved();
-        for heading in ["No clear answer", "Too many questions"] {
-            let (before, after) = approved.split_once(heading).unwrap();
+        for heading in [
+            "No clear answer",
+            "Too many questions",
+            "Closest questions",
+            "Someone may need help",
+            "Thread name",
+            "I don't feel safe",
+        ] {
+            let (before, after) = approved.split_once(&format!("## {heading}")).unwrap();
             let (_, rest) = after.split_once("Answer:").unwrap();
-            let draft = format!("{before}{heading}\nStatus: draft\nAnswer:{rest}");
+            let draft = format!("{before}## {heading}\nStatus: draft\nAnswer:{rest}");
             let changed = format!(
-                "{before}{heading}{}",
+                "{before}## {heading}{}",
                 after.replacen("Answer:\n", "Answer:\nNo. ", 1)
             );
             for answers in [draft, changed] {
