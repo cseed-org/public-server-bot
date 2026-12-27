@@ -6,8 +6,8 @@ use crate::{
     features::OFFICER_PERMISSIONS,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, MESSAGE_GONE, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
-        RoleChange, RoleChanges, ServerMembers, check_private,
+        InteractionReplies, MESSAGE_GONE, Nicknames, OfficerNotices, Outgoing, REQUEST_TIMEOUT,
+        RoleAction, RoleChange, RoleChanges, ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -617,6 +617,24 @@ impl RoleChanges for Rest {
                 }
             };
             result.map(drop).map_err(|error| send_error(&error))
+        })
+    }
+}
+
+impl Nicknames for Rest {
+    fn set<'a>(
+        &'a self,
+        member: Id<UserMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            self.client
+                .update_guild_member(self.guild, member)
+                .nick(Some(name))
+                .reason("asked for with a button")
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
         })
     }
 }

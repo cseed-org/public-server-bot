@@ -345,3 +345,20 @@ fn record_health(gateway: &Gateway, healthy: bool) {
         tracing::warn!(kind = ?error.kind(), "the health file could not be updated");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Docker kills a bot that takes longer to stop than this.
+    #[test]
+    fn stopping_fits_in_the_grace_period() {
+        let compose = include_str!("../../compose.rust.yaml");
+        let mut lines = compose.lines().map(str::trim);
+        let grace = lines.find_map(|line| line.strip_prefix("stop_grace_period: "));
+        let grace: u64 = grace.unwrap().strip_suffix('s').unwrap().parse().unwrap();
+        // The handlers, then the features. The rest is for the database and slow computers.
+        let longest = CLOSE_TIMEOUT + dispatch::FINISH_LIMIT * 2;
+        assert!(longest + Duration::from_secs(5) <= Duration::from_secs(grace));
+    }
+}

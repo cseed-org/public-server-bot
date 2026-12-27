@@ -155,6 +155,12 @@ pub trait Feature: Send + Sync {
     fn tasks(&self, _context: &Context) -> Vec<Boxed<'static, ()>> {
         Vec::new()
     }
+
+    /// Ends what is under way outside the handlers. It runs when the bot stops, after the jobs were
+    /// dropped and the handlers have finished, and it is cut off after a few seconds.
+    fn finish(&self, _context: &Context) -> Boxed<'static, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Who sees a slash command by default: people who may already give out roles.

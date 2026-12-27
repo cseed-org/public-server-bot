@@ -1696,8 +1696,9 @@ fn quirks(rig: &mut Rig, fault: Fault) -> Arc<Quirks> {
     let senders = Senders {
         direct_messages: world.clone(),
         channels: world.clone(),
-        mail: world,
+        mail: world.clone(),
         roles: quirks.clone(),
+        nicknames: world,
         officers: quirks.clone(),
     };
     let (store, clock) = (context.store.clone(), context.clock.clone());

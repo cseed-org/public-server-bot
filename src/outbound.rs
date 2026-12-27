@@ -132,6 +132,12 @@ pub trait RoleChanges: Send + Sync {
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
 }
 
+pub trait Nicknames: Send + Sync {
+    /// Sets someone's name in the server. Discord allows 32 characters.
+    fn set<'a>(&'a self, member: Id<UserMarker>, name: &'a str)
+    -> Boxed<'a, Result<(), SendError>>;
+}
+
 pub trait OfficerNotices: Send + Sync {
     /// Returns the new message's ID. For a few minutes after a message with a `marker`, another
     /// try with the same one posts nothing and returns the first message's ID.
@@ -283,6 +289,7 @@ pub struct Senders {
     pub channels: Arc<dyn ChannelMessages>,
     pub mail: Arc<dyn MailSender>,
     pub roles: Arc<dyn RoleChanges>,
+    pub nicknames: Arc<dyn Nicknames>,
     pub officers: Arc<dyn OfficerNotices>,
 }
 
@@ -407,6 +414,17 @@ impl Outbound {
 
     pub async fn mail(&self, mail: &Mail) -> Result<Sent, SendError> {
         self.send("an email", || self.senders.mail.send(mail)).await
+    }
+
+    pub async fn set_nickname(
+        &self,
+        member: Id<UserMarker>,
+        name: &str,
+    ) -> Result<Sent, SendError> {
+        self.send("a nickname change", || {
+            self.senders.nicknames.set(member, name)
+        })
+        .await
     }
 
     pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {

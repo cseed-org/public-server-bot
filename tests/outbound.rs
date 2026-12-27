@@ -4,7 +4,8 @@ use public_server_bot::{
     features::officer_command,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, MESSAGE_GONE, Mail,
-        OfficerNotices, Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
+        Nicknames, OfficerNotices, Outgoing, RoleAction, RoleChange, RoleChanges, Sent,
+        ServerMembers,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -77,6 +78,10 @@ async fn practice_mode_changes_nothing_outside() {
     let thread = outbound.open_thread(channel, Id::new(500), "name").await;
     assert_eq!(thread, Ok(None));
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
+    assert_eq!(
+        outbound.set_nickname(person, "Name").await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_question(&note(), 7).await, Ok(None));
     assert_eq!(
@@ -105,6 +110,7 @@ async fn outside_practice_mode_everything_is_sent() {
         Ok(Sent::Yes)
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Yes));
+    assert_eq!(outbound.set_nickname(person, "Name").await, Ok(Sent::Yes));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Yes));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Yes));
     assert_eq!(
@@ -122,6 +128,7 @@ async fn outside_practice_mode_everything_is_sent() {
                 text: "text".into(),
                 idempotency_key: "key-1".into(),
             },
+            Effect::Nickname(person, "Name".into()),
             Effect::OfficerNotice(note()),
             Effect::Role(CHANGE),
         ]
@@ -207,6 +214,7 @@ async fn a_channel_message_can_reply_without_a_ping() {
         assert_eq!(allowed["parse"], json!([]), "{body}");
         // Without this, a reply pings its author.
         assert_ne!(allowed["replied_user"], true, "{body}");
+        assert_eq!(body["content"], "hello @everyone");
     }
 }
 
@@ -405,6 +413,16 @@ async fn practice_mode_says_when_a_role_would_be_refused() {
     );
     assert_eq!(log_statuses(&fakes).await, ["practice", "practice"]);
     assert_eq!(fakes.world.effects(), []);
+}
+
+#[tokio::test]
+async fn a_nickname_is_set() {
+    let route = ("/members/400", 200, member_json(PERSON, &[]));
+    let server = FakeHttp::start(vec![route]).await;
+    rest(&server).set(Id::new(PERSON), "Name").await.unwrap();
+    let request = &server.requests()[0];
+    assert_eq!(request.line, "PATCH /api/v10/guilds/200/members/400");
+    assert_eq!(request.body, r#"{"nick":"Name"}"#);
 }
 
 #[tokio::test]
