@@ -3,10 +3,10 @@ use public_server_bot::{
     app::logging,
     discord::{self, Gateway, GatewayError},
     error::Failure,
-    features::{Context, Feature, Incoming, parse_custom_id},
+    features::{Context, Feature, Incoming, Mention, parse_custom_id},
     health, outbound,
     testing::{
-        BOT, Fakes, GUILD, Logs, PERSON, TOKEN,
+        BOT, CHANNEL, Fakes, GUILD, Logs, PERSON, TOKEN,
         gateway::FakeGateway,
         payloads::{button_json, command_json, form_json, guild, member_json, message, user},
         until, within,
@@ -23,7 +23,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tracing::Level;
-use twilight_model::gateway::Intents;
+use twilight_model::{gateway::Intents, id::Id};
 
 /// Stands for a member's private words. It must never show up in the logs.
 const PRIVATE: &str = "private-words";
@@ -88,9 +88,9 @@ fn intents(identify: &Value) -> u64 {
     identify["d"]["intents"].as_u64().unwrap()
 }
 
-/// Counts mentions.
+/// Keeps the mentions it is given.
 #[derive(Default)]
-struct Mentions(Arc<Mutex<u32>>);
+struct Mentions(Arc<Mutex<Vec<Mention>>>);
 
 impl Feature for Mentions {
     fn name(&self) -> &'static str {
@@ -102,8 +102,8 @@ impl Feature for Mentions {
     }
 
     fn handle<'a>(&'a self, incoming: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
-        if matches!(incoming, Incoming::Mention(_)) {
-            *self.0.lock().unwrap() += 1;
+        if let Incoming::Mention(mention) = incoming {
+            self.0.lock().unwrap().push((*mention).clone());
         }
         Box::pin(async { Ok(()) })
     }
@@ -382,7 +382,7 @@ async fn message_text_and_the_token_never_reach_the_logs() {
     connection
         .dispatch(4, "MESSAGE_CREATE", message(&mention, &[BOT]))
         .await;
-    until(|| *mentions.lock().unwrap() == 1).await;
+    until(|| mentions.lock().unwrap().len() == 1).await;
 
     bot.stop();
     within(connection.closed()).await;
@@ -390,7 +390,7 @@ async fn message_text_and_the_token_never_reach_the_logs() {
     let text = logs.text();
     assert!(text.contains("an event could not be read"), "{text}");
     // Only the message that mentions the bot reached the feature.
-    assert_eq!(*mentions.lock().unwrap(), 1);
+    assert_eq!(mentions.lock().unwrap().len(), 1);
     for secret in [PRIVATE, TOKEN, "user-400"] {
         assert!(!text.contains(secret), "{text}");
     }
@@ -406,4 +406,30 @@ async fn a_wrong_server_is_reported() {
     connection.dispatch(1, "READY", server.ready(201)).await;
     until(|| logs.text().contains("DISCORD_GUILD_ID")).await;
     assert!(!health::is_healthy(&bot.health_file()));
+}
+
+#[tokio::test]
+async fn a_mention_leaves_out_other_peoples_messages() {
+    let server = FakeGateway::start().await;
+    let feature = Arc::new(Mentions::default());
+    let mentions = feature.0.clone();
+    let _bot = Bot::start(&server.url, vec![feature]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+
+    let text = format!("<@{BOT}> what about this?");
+    let mut reply = message(&text, &[BOT]);
+    reply["type"] = json!(19);
+    reply["referenced_message"] = message(PRIVATE, &[]);
+    reply["message_snapshots"] = json!([{"message": message(PRIVATE, &[])}]);
+    connection.dispatch(2, "MESSAGE_CREATE", reply).await;
+    until(|| !mentions.lock().unwrap().is_empty()).await;
+
+    let expected = Mention {
+        message: Id::new(500),
+        channel: Id::new(CHANNEL),
+        author: Id::new(PERSON),
+        text,
+    };
+    assert_eq!(*mentions.lock().unwrap(), std::slice::from_ref(&expected));
+    assert!(!format!("{expected:?}").contains("what about"));
 }

@@ -5,7 +5,7 @@ mod identify;
 pub mod rest;
 
 use crate::{
-    features::{Context, Feature, Incoming},
+    features::{Context, Feature, Incoming, Mention},
     health,
 };
 use dispatch::Dispatcher;
@@ -195,7 +195,12 @@ impl Session {
                     .bot
                     .is_some_and(|bot| mentions_bot(&message, bot, self.guild)) =>
             {
-                return Some(Incoming::Mention(Arc::new(message.message)));
+                return Some(Incoming::Mention(Arc::new(Mention {
+                    message: message.id,
+                    channel: message.channel_id,
+                    author: message.author.id,
+                    text: message.message.content,
+                })));
             }
             Event::MemberAdd(member) if member.guild_id == self.guild => {
                 return Some(Incoming::MemberJoined(member.into()));

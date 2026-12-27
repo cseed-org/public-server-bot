@@ -21,7 +21,6 @@ use twilight_model::{
         command::{Command, CommandOption, CommandType},
         interaction::{Interaction, InteractionData},
     },
-    channel::Message,
     gateway::{
         Intents,
         payload::incoming::{MemberAdd, MemberRemove, MemberUpdate},
@@ -29,7 +28,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     },
 };
 
@@ -84,6 +83,29 @@ pub struct Context {
     pub member_lookup: Arc<dyn MemberLookup>,
 }
 
+/// A message in which a person directly @mentioned the bot.
+///
+/// It holds nothing else from the message. A reply or a forward carries other people's messages
+/// inside it, and they did not mention the bot.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Mention {
+    pub message: Id<MessageMarker>,
+    pub channel: Id<ChannelMarker>,
+    pub author: Id<UserMarker>,
+    /// What the person typed, the @mention included. Never log or store it.
+    pub text: String,
+}
+
+impl fmt::Debug for Mention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mention")
+            .field("message", &self.message)
+            .field("channel", &self.channel)
+            .field("author", &self.author)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Something that happened on Discord, already checked to come from the configured server.
 #[derive(Clone, Debug)]
 pub enum Incoming {
@@ -92,7 +114,7 @@ pub enum Incoming {
     /// change.
     Interaction(Arc<Interaction>),
     /// A person directly @mentioned the bot.
-    Mention(Arc<Message>),
+    Mention(Arc<Mention>),
     MemberJoined(Arc<MemberAdd>),
     MemberUpdated(Arc<MemberUpdate>),
     MemberLeft(Arc<MemberRemove>),

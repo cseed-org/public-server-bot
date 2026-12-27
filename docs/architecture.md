@@ -38,7 +38,7 @@ Discord ──> discord::run ──bounded queue──> feature handlers ──>
 - **Practice mode** is on unless `PRACTICE_MODE=false`. `Outbound` enforces it, and `Context` has no other way to send. In practice mode, DMs, channel messages, emails, role changes and officer notices are logged but not sent, and `Sent::Practice` tells the feature so. Answers to the person who pressed a button still go out. Add any new kind of outside change to `Outbound` through its `send` method.
 - **Role changes** are written to `role_log` before and after they are sent. The bot refuses to give out a role that has admin or moderation powers. The feature must fetch the member and check them again just before a change.
 - **No pings.** Every message is sent with all mentions turned off.
-- **Privacy.** A message reaches a feature only if a person in the server typed an @mention of the bot itself. All others are dropped before anything can log or store them.
+- **Privacy.** A message reaches a feature only if a person in the server typed an @mention of the bot itself. All others are dropped before anything can log or store them. The feature gets a `Mention`: the message, channel and author IDs, and the text that person typed. Replied-to and forwarded messages inside it are left out, because their authors did not mention the bot.
 - **Errors** are `Failure` or `SendError`, which hold fixed text only. Library errors can quote messages, emails or tokens, so never log one.
 - **Sign-ins** are counted in the database and spaced out, because Discord resets the bot's token after 1000 in a day. If Discord refuses the token or the intents, the bot stays up and unhealthy instead of restarting.
 - **Silence.** The bot exits after 5 minutes without hearing from Discord, and Docker restarts it.
