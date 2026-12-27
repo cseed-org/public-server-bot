@@ -3,8 +3,8 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        ChannelMessages, DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing,
-        RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
+        ChannelMessages, DirectMessages, InteractionReplies, Mail, Nicknames, OfficerNotices,
+        Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
         CHANNEL, Effect, Fakes, GUILD, PERSON, TOKEN,
@@ -68,6 +68,10 @@ async fn practice_mode_changes_nothing_outside() {
         Ok(Sent::Practice)
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
+    assert_eq!(
+        outbound.set_nickname(person, "Name").await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
     assert_eq!(fakes.world.effects(), []);
@@ -89,6 +93,7 @@ async fn outside_practice_mode_everything_is_sent() {
         Ok(Sent::Yes)
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Yes));
+    assert_eq!(outbound.set_nickname(person, "Name").await, Ok(Sent::Yes));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Yes));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Yes));
     assert_eq!(
@@ -106,6 +111,7 @@ async fn outside_practice_mode_everything_is_sent() {
                 text: "text".into(),
                 idempotency_key: "key-1".into(),
             },
+            Effect::Nickname(person, "Name".into()),
             Effect::OfficerNotice(note()),
             Effect::Role(CHANGE),
         ]
@@ -280,6 +286,16 @@ async fn only_harmless_roles_are_given_out() {
     };
     rest.change(remove).await.unwrap();
     assert_eq!(changes(&server), 2);
+}
+
+#[tokio::test]
+async fn a_nickname_is_set() {
+    let route = ("/members/400", 200, member_json(PERSON, &[]));
+    let server = FakeHttp::start(vec![route]).await;
+    rest(&server).set(Id::new(PERSON), "Name").await.unwrap();
+    let request = &server.requests()[0];
+    assert_eq!(request.line, "PATCH /api/v10/guilds/200/members/400");
+    assert_eq!(request.body, r#"{"nick":"Name"}"#);
 }
 
 #[tokio::test]

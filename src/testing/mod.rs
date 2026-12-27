@@ -14,7 +14,8 @@ use crate::{
     features::Context,
     outbound::{
         ChannelMessages, DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup,
-        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders,
+        ServerMembers,
     },
     store::Store,
 };
@@ -92,6 +93,7 @@ pub enum Effect {
         idempotency_key: String,
     },
     Role(RoleChange),
+    Nickname(Id<UserMarker>, String),
     OfficerNotice(Outgoing),
     Response(Box<InteractionResponse>),
     Edit(Outgoing),
@@ -179,6 +181,16 @@ impl RoleChanges for FakeWorld {
     }
 }
 
+impl Nicknames for FakeWorld {
+    fn set<'a>(
+        &'a self,
+        member: Id<UserMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::Nickname(member, name.to_owned()))
+    }
+}
+
 impl OfficerNotices for FakeWorld {
     fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
         self.record(Effect::OfficerNotice(message.clone()))
@@ -260,6 +272,7 @@ impl Fakes {
             channels: world.clone(),
             mail: world.clone(),
             roles: world.clone(),
+            nicknames: world.clone(),
             officers: world.clone(),
         };
         let context = Context {

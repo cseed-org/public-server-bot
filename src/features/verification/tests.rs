@@ -1,0 +1,1552 @@
+//! The feature against fakes: every button and form, the limits, restarts and failing services.
+
+use super::*;
+use crate::{
+    app,
+    error::SendError,
+    features::custom_id,
+    outbound::{Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
+    store::Store,
+    testing::{
+        CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
+        payloads::{button, command, form, member, member_json},
+    },
+};
+use codes::Person;
+use jobs::Rounds;
+use serde_json::{Value, json};
+use std::{fs, sync::Mutex};
+use twilight_model::{
+    gateway::payload::incoming::{MemberAdd, MemberRemove, MemberUpdate},
+    guild::Member,
+    http::interaction::InteractionResponseType,
+    util::Timestamp,
+};
+
+const MEMBER_ROLE: u64 = 800;
+const OFFICER_ROLE: u64 = 801;
+const EMAIL: &str = "person@uw.edu";
+const UNKNOWN: &str = "nobody@uw.edu";
+const DAY: i64 = 24 * 60 * 60;
+const BROKEN: SendError = SendError::Temporary("synthetic");
+
+fn feature() -> Verification {
+    Verification(Arc::new(Settings {
+        member_role: Id::new(MEMBER_ROLE),
+        officer_role: Id::new(OFFICER_ROLE),
+        keys: Keys::new(
+            &"synthetic-code-key".into(),
+            &"synthetic-address-key".into(),
+        ),
+        texts: Texts::load(None).unwrap(),
+    }))
+}
+
+struct Bot {
+    feature: Verification,
+    fakes: Fakes,
+    rounds: Rounds,
+}
+
+impl Bot {
+    /// `PERSON` is in the server, and `EMAIL` belongs to member `m-1`.
+    fn new() -> Self {
+        Self::with(Fakes::new())
+    }
+
+    fn with(fakes: Fakes) -> Self {
+        fakes.world.join(member(PERSON, &[]));
+        let bot = Self {
+            feature: feature(),
+            fakes,
+            rounds: Rounds::default(),
+        };
+        bot.membership(EMAIL, "m-1");
+        bot
+    }
+
+    fn membership(&self, email: &str, id: &str) {
+        let mut memberships = self.fakes.world.memberships.lock().unwrap();
+        memberships.insert(email.into(), id.into());
+    }
+
+    /// Sends an event and returns what it caused.
+    async fn send(&self, incoming: Incoming) -> (Result<(), Failure>, Vec<Effect>) {
+        let before = self.fakes.world.effects().len();
+        let result = self.feature.handle(incoming, &self.fakes.context).await;
+        (result, self.fakes.world.effects().split_off(before))
+    }
+
+    async fn act(&self, interaction: Interaction) -> Vec<Effect> {
+        let (result, effects) = self
+            .send(Incoming::Interaction(Arc::new(interaction)))
+            .await;
+        result.unwrap();
+        effects
+    }
+
+    async fn email(&self, who: u64, address: &str) -> Vec<Effect> {
+        self.act(by(who, form("verification:email", &[("value", address)])))
+            .await
+    }
+
+    async fn code(&self, who: u64, code: &str) -> Vec<Effect> {
+        self.act(by(who, form("verification:code", &[("value", code)])))
+            .await
+    }
+
+    async fn round(&mut self) -> Vec<Effect> {
+        let before = self.fakes.world.effects().len();
+        self.feature
+            .round(&mut self.rounds, &self.fakes.context)
+            .await;
+        self.fakes.world.effects().split_off(before)
+    }
+
+    /// Stops the bot and starts it again with the same database file.
+    fn restart(&mut self) {
+        let store = Store::open(&self.fakes.dir.path().join("bot.sqlite3")).unwrap();
+        self.fakes.context.store = store.clone();
+        self.fakes.context.outbound = Outbound::new(
+            senders(&self.fakes.world),
+            false,
+            store,
+            self.fakes.clock.clone(),
+        );
+        self.feature = feature();
+        self.rounds = Rounds::default();
+    }
+
+    async fn number(&self, sql: &'static str) -> i64 {
+        let store = &self.fakes.context.store;
+        store
+            .call(move |db| db.query_row(sql, [], |row| row.get(0)))
+            .await
+            .unwrap()
+    }
+
+    async fn run(&self, sql: &'static str) {
+        let store = &self.fakes.context.store;
+        store.call(move |db| db.execute_batch(sql)).await.unwrap();
+    }
+
+    fn break_mail(&mut self, error: SendError) {
+        let mut senders = senders(&self.fakes.world);
+        senders.mail = Arc::new(Broken(error));
+        self.use_senders(senders);
+    }
+
+    fn use_senders(&mut self, senders: Senders) {
+        self.fakes.context.outbound = Outbound::new(
+            senders,
+            false,
+            self.fakes.context.store.clone(),
+            self.fakes.clock.clone(),
+        );
+    }
+}
+
+fn senders(world: &Arc<FakeWorld>) -> Senders {
+    Senders {
+        direct_messages: world.clone(),
+        channels: world.clone(),
+        mail: world.clone(),
+        roles: world.clone(),
+        nicknames: world.clone(),
+        officers: world.clone(),
+    }
+}
+
+/// Fails at one service while the others work.
+struct Broken(SendError);
+
+impl MailSender for Broken {
+    fn send<'a>(&'a self, _: &'a Mail) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+}
+
+impl MemberLookup for Broken {
+    fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+
+    fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+}
+
+impl crate::outbound::RoleChanges for Broken {
+    fn change(&self, _: crate::outbound::RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+}
+
+impl crate::outbound::DirectMessages for Broken {
+    fn send<'a>(&'a self, _: Person, _: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+}
+
+/// The same press from someone else.
+fn by(who: u64, mut interaction: Interaction) -> Interaction {
+    let user = member(who, &[]).user;
+    if let Some(member) = &mut interaction.member {
+        member.user = Some(user);
+    } else {
+        interaction.user = Some(user);
+    }
+    interaction
+}
+
+fn press(action: &str) -> Interaction {
+    button(&custom_id(NAME, action), true)
+}
+
+fn edits(effects: &[Effect]) -> Vec<&Outgoing> {
+    let edit = |effect| match effect {
+        &Effect::Edit(ref message) => Some(message),
+        _ => None,
+    };
+    effects.iter().filter_map(edit).collect()
+}
+
+/// The one answer that the person saw.
+fn answer(effects: &[Effect]) -> &Outgoing {
+    let edits = edits(effects);
+    assert_eq!(edits.len(), 1, "{effects:?}");
+    edits[0]
+}
+
+fn mailed(effects: &[Effect]) -> Option<(String, String)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Mail { to, text, .. } => {
+            let code: String = text
+                .lines()
+                .find(|line| line.len() == 7 && line.as_bytes()[3] == b' ')
+                .unwrap()
+                .replace(' ', "");
+            Some((to.clone(), code))
+        }
+        _ => None,
+    })
+}
+
+/// A six-digit code that is not `code`.
+fn wrong(code: &str) -> &'static str {
+    if code == "111111" { "222222" } else { "111111" }
+}
+
+fn buttons(message: &Outgoing) -> Vec<String> {
+    let message = serde_json::to_value(&message.components).unwrap();
+    let rows = message.as_array().unwrap().iter();
+    rows.flat_map(|row| row["components"].as_array().unwrap().clone())
+        .map(|button| button["custom_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn roles_given(effects: &[Effect]) -> usize {
+    let is_role = |effect: &&Effect| {
+        matches!(effect, Effect::Role(change)
+            if change.action == RoleAction::Add && change.role == Id::new(MEMBER_ROLE))
+    };
+    effects.iter().filter(is_role).count()
+}
+
+fn notices(effects: &[Effect]) -> Vec<&str> {
+    let notice = |effect| match effect {
+        &Effect::OfficerNotice(ref message) => Some(message.text.as_str()),
+        _ => None,
+    };
+    effects.iter().filter_map(notice).collect()
+}
+
+fn messages(effects: &[Effect]) -> Vec<(u64, Vec<String>)> {
+    let message = |effect: &Effect| match effect {
+        Effect::DirectMessage(to, message) => Some((to.get(), buttons(message))),
+        _ => None,
+    };
+    effects.iter().filter_map(message).collect()
+}
+
+// ---- The journey ----
+
+#[tokio::test]
+async fn a_member_verifies_and_sets_their_name() {
+    let bot = Bot::new();
+    let world = &bot.fakes.world;
+
+    let opened = bot.act(press("start")).await;
+    let [Effect::Response(form)] = opened.as_slice() else {
+        panic!("{opened:?}");
+    };
+    assert_eq!(form.kind, InteractionResponseType::Modal);
+
+    let sent = bot.email(PERSON, "  Person+discord@UW.edu ").await;
+    let [
+        Effect::Response(thinking),
+        Effect::Edit(told),
+        Effect::Mail { .. },
+    ] = sent.as_slice()
+    else {
+        panic!("{sent:?}");
+    };
+    let thinking = serde_json::to_value(thinking).unwrap();
+    assert_eq!(thinking["type"], 5);
+    assert_eq!(thinking["data"]["flags"], 64, "only this person may see it");
+    assert_eq!(
+        buttons(told),
+        [
+            "verification:enter",
+            "verification:start",
+            "roles:help:lapsed",
+            "roles:help:asked"
+        ]
+    );
+    // Never to the text as typed.
+    let (to, code) = mailed(&sent).unwrap();
+    assert_eq!(to, EMAIL);
+
+    let opened = bot.act(press("enter")).await;
+    assert!(matches!(opened.as_slice(), [Effect::Response(form)]
+        if form.kind == InteractionResponseType::Modal));
+
+    let done = bot.code(PERSON, &code).await;
+    assert_eq!(roles_given(&done), 1);
+    let told = answer(&done);
+    let texts = &bot.feature.0.texts;
+    assert!(told.text.starts_with(&texts.verified) && told.text.ends_with(&texts.welcome));
+    assert_eq!(buttons(told), ["verification:nickname"]);
+    let linked = "SELECT count(*) FROM members WHERE discord_id = 400 AND membership_id = 'm-1'";
+    assert_eq!(bot.number(linked).await, 1);
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_codes").await,
+        0
+    );
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_roles_due")
+            .await,
+        0
+    );
+
+    world.join(member(PERSON, &[MEMBER_ROLE]));
+    let named = bot.act(press("nickname")).await;
+    assert!(named.contains(&Effect::Nickname(Id::new(PERSON), "Name of m-1".into())));
+    assert_eq!(answer(&named).text, texts.nickname_set);
+    // Verified people do not get more emails.
+    let again = bot.email(PERSON, EMAIL).await;
+    assert_eq!(answer(&again).text, texts.already_verified);
+    assert!(mailed(&again).is_none());
+}
+
+#[tokio::test]
+async fn in_a_direct_message_the_answers_stay() {
+    let bot = Bot::new();
+    let sent = bot.act(button("verification:remind", false)).await;
+    let Effect::Response(thinking) = &sent[0] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(thinking).unwrap()["data"].get("flags"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_name_needs_a_verified_member() {
+    let bot = Bot::new();
+    let texts = &bot.feature.0.texts;
+    let named = bot.act(press("nickname")).await;
+    assert_eq!(answer(&named).text, texts.nickname_unknown);
+    bot.run("INSERT INTO members VALUES (400, 'm-1', 0), (401, 'm-1b', 0)")
+        .await;
+    bot.membership("other@uw.edu", "m-1b");
+    let gone = bot.act(by(401, press("nickname"))).await;
+    assert_eq!(answer(&gone).text, texts.not_in_server);
+    assert_eq!(gone.len(), 2, "{gone:?}");
+}
+
+#[tokio::test]
+async fn unknown_buttons_do_nothing() {
+    let bot = Bot::new();
+    // A button's `custom_id` in a form, the other way round, and nonsense.
+    for interaction in [
+        press("email"),
+        press("code"),
+        press("other"),
+        press(""),
+        form("verification:start", &[]),
+        form("verification:remind", &[]),
+    ] {
+        let incoming = Incoming::Interaction(Arc::new(interaction));
+        let (result, effects) = bot.send(incoming).await;
+        assert!(result.is_err());
+        assert_eq!(effects, []);
+    }
+}
+
+// ---- What the replies give away ----
+
+/// Everything someone can do with an address, in an order that reaches every limit. Returns
+/// everything they see, buttons included.
+async fn seen_with(address: &str, bot: &Bot) -> Vec<Effect> {
+    let mut seen = Vec::new();
+    for day in 0..4 {
+        seen.push(bot.code(PERSON, "").await);
+        for _ in 0..4 {
+            seen.push(bot.email(PERSON, address).await);
+            seen.push(bot.email(PERSON, address).await);
+            for _ in 0..2 + day {
+                // A real code is random, so no fixed guess can be right each time.
+                seen.push(bot.code(PERSON, "not it").await);
+            }
+            bot.fakes.clock.advance(61);
+        }
+        bot.fakes.clock.advance(601);
+        seen.push(bot.code(PERSON, "123456").await);
+        bot.fakes.clock.advance(DAY);
+    }
+    let visible = |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
+    seen.concat().into_iter().filter(visible).collect()
+}
+
+#[tokio::test]
+async fn known_and_unknown_addresses_get_the_same_replies() {
+    let bot = Bot::new();
+    let known = seen_with(EMAIL, &bot).await;
+    let effects = bot.fakes.world.effects();
+    assert!(
+        mailed(&effects).is_some(),
+        "the known address must be mailed"
+    );
+
+    let bot = Bot::new();
+    let unknown = seen_with(UNKNOWN, &bot).await;
+    assert!(mailed(&bot.fakes.world.effects()).is_none());
+    assert_eq!(known, unknown);
+
+    // The script is worth something only if it met every reply.
+    let texts = &bot.feature.0.texts;
+    for text in [
+        &texts.code_sent,
+        &texts.cooldown,
+        &texts.person_limit,
+        &texts.address_limit,
+        &texts.no_code,
+        &texts.out_of_tries,
+        &texts.wrong_code.replace("{left}", "4"),
+    ] {
+        assert!(
+            edits(&known).iter().any(|edit| edit.text == *text),
+            "{text}"
+        );
+    }
+    // Only a right code may lead to this one.
+    for edit in edits(&known) {
+        assert!(!buttons(edit).contains(&"roles:help:second-account".into()));
+    }
+}
+
+#[tokio::test]
+async fn a_failing_mail_service_gives_nothing_away() {
+    let mut bot = Bot::new();
+    bot.break_mail(SendError::Refused("synthetic"));
+    let incoming = Incoming::Interaction(Arc::new(form("verification:email", &[("value", EMAIL)])));
+    let (result, known) = bot.send(incoming).await;
+    assert!(result.is_err());
+    assert_eq!(
+        notices(&known),
+        ["A verification email could not be sent: synthetic."]
+    );
+    let bot = Bot::new();
+    let unknown = bot.email(PERSON, UNKNOWN).await;
+    assert_eq!(known[..2], unknown[..]);
+}
+
+/// Checks that the person has their answer when the lookup starts.
+struct Watching(Arc<FakeWorld>, Mutex<bool>);
+
+impl MemberLookup for Watching {
+    fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
+        let answered = !edits(&self.0.effects()).is_empty();
+        *self.1.lock().unwrap() = answered;
+        Box::pin(async { Ok(None) })
+    }
+
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn the_answer_comes_before_the_lookup() {
+    let mut bot = Bot::new();
+    let watching = Arc::new(Watching(bot.fakes.world.clone(), Mutex::new(false)));
+    bot.fakes.context.member_lookup = watching.clone();
+    bot.email(PERSON, EMAIL).await;
+    assert!(*watching.1.lock().unwrap());
+}
+
+#[tokio::test]
+async fn the_code_of_an_unknown_address_never_works() {
+    let bot = Bot::new();
+    bot.email(PERSON, UNKNOWN).await;
+    // Make its code known, as if someone had guessed it.
+    let keys = &bot.feature.0.keys;
+    let (request, address_hash): (String, Vec<u8>) = bot
+        .fakes
+        .context
+        .store
+        .call(|db| {
+            db.query_row(
+                "SELECT id, address_hash FROM verification_codes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    let binding = keys::Binding {
+        request: &request,
+        person: Id::new(PERSON),
+        address_hash: &address_hash,
+    };
+    let hash = keys.code_hash(&binding, "123456");
+    let store = &bot.fakes.context.store;
+    store
+        .call(move |db| db.execute("UPDATE verification_codes SET code_hash = ?1", [hash]))
+        .await
+        .unwrap();
+    let guessed = bot.code(PERSON, "123456").await;
+    let expected = bot.feature.0.texts.wrong_code.replace("{left}", "4");
+    assert_eq!(answer(&guessed).text, expected);
+    assert_eq!(roles_given(&guessed), 0);
+}
+
+// ---- Addresses and limits ----
+
+#[tokio::test]
+async fn a_bad_address_goes_nowhere() {
+    let mut bot = Bot::new();
+    // The attack found in review: the lookup would drop the tag and find `vic`.
+    bot.membership("vic@uw.edu", "m-2");
+    // A lookup would fail, and show it.
+    bot.fakes.context.member_lookup = Arc::new(Broken(BROKEN));
+    for address in ["vic+,mal@uw.edu", "vic@example.com", "", "\"vic\"@uw.edu"] {
+        let refused = bot.email(PERSON, address).await;
+        assert_eq!(answer(&refused).text, bot.feature.0.texts.bad_address);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+    }
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_requests")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_new_code_replaces_the_old_one_but_a_refused_request_does_not() {
+    let bot = Bot::new();
+    let texts = &bot.feature.0.texts;
+    let (_, first) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    let early = bot.email(PERSON, EMAIL).await;
+    assert_eq!(answer(&early).text, texts.cooldown);
+    bot.fakes.clock.advance(61);
+    let (_, second) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_codes").await,
+        1
+    );
+    if first != second {
+        assert_eq!(roles_given(&bot.code(PERSON, &first).await), 0);
+    }
+    bot.email(PERSON, EMAIL).await;
+    assert_eq!(roles_given(&bot.code(PERSON, &second).await), 1);
+}
+
+#[tokio::test]
+async fn a_code_lasts_ten_minutes() {
+    let bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.fakes.clock.advance(599);
+    let bot_late = Bot::new();
+    let (_, late) = mailed(&bot_late.email(PERSON, EMAIL).await).unwrap();
+    bot_late.fakes.clock.advance(600);
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+    let expired = bot_late.code(PERSON, &late).await;
+    assert_eq!(answer(&expired).text, bot_late.feature.0.texts.no_code);
+}
+
+#[tokio::test]
+async fn a_code_allows_five_tries() {
+    let bot = Bot::new();
+    let texts = &bot.feature.0.texts;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    for left in (1..5).rev() {
+        let expected = texts.wrong_code.replace("{left}", &left.to_string());
+        assert_eq!(answer(&bot.code(PERSON, wrong(&code)).await).text, expected);
+    }
+    let last = bot.code(PERSON, wrong(&code)).await;
+    assert_eq!(answer(&last).text, texts.out_of_tries);
+    assert_eq!(answer(&bot.code(PERSON, &code).await).text, texts.no_code);
+}
+
+#[tokio::test]
+async fn a_code_works_only_for_the_person_who_asked() {
+    let bot = Bot::new();
+    bot.fakes.world.join(member(401, &[]));
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.email(401, UNKNOWN).await;
+    assert_eq!(roles_given(&bot.code(401, &code).await), 0);
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+}
+
+#[tokio::test]
+async fn people_and_addresses_have_daily_and_monthly_limits() {
+    let bot = Bot::new();
+    let texts = &bot.feature.0.texts;
+    let ask = async |who: u64, address: &str| {
+        bot.fakes.world.join(member(who, &[]));
+        bot.fakes.clock.advance(61);
+        answer(&bot.email(who, address).await).text.clone()
+    };
+    for address in ["a@uw.edu", "b@uw.edu", "c@uw.edu"] {
+        assert_eq!(ask(PERSON, address).await, texts.code_sent);
+    }
+    assert_eq!(ask(PERSON, "d@uw.edu").await, texts.person_limit);
+    for who in [501, 502, 503] {
+        assert_eq!(ask(who, EMAIL).await, texts.code_sent);
+    }
+    // Written differently, it is still the same mailbox.
+    assert_eq!(ask(504, "PERSON+x@uw.edu").await, texts.address_limit);
+    bot.fakes.clock.advance(DAY);
+    assert_eq!(ask(PERSON, "d@uw.edu").await, texts.code_sent);
+    for who in [504, 505, 506] {
+        assert_eq!(ask(who, EMAIL).await, texts.code_sent);
+    }
+    bot.fakes.clock.advance(2 * DAY);
+    assert_eq!(ask(507, EMAIL).await, texts.address_limit);
+    bot.fakes.clock.advance(30 * DAY);
+    assert_eq!(ask(507, EMAIL).await, texts.code_sent);
+}
+
+#[tokio::test]
+async fn twenty_wrong_codes_need_an_officer_even_after_a_restart() {
+    let mut bot = Bot::new();
+    let texts = bot.feature.0.texts.clone();
+    for _ in 0..4 {
+        let (_, last) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+        for _ in 0..5 {
+            bot.code(PERSON, wrong(&last)).await;
+        }
+        bot.fakes.clock.advance(DAY);
+    }
+    bot.restart();
+    let refused = bot.email(PERSON, UNKNOWN).await;
+    assert_eq!(answer(&refused).text, texts.locked);
+    assert_eq!(buttons(answer(&refused)), ["roles:help:too-many-codes"]);
+    // Nor can someone else go on guessing at that address.
+    bot.fakes.world.join(member(401, &[]));
+    assert_eq!(
+        answer(&bot.email(401, EMAIL).await).text,
+        texts.address_limit
+    );
+    // Not even with a code from before.
+    bot.run("DELETE FROM verification_failures WHERE id = 1")
+        .await;
+    let (_, code) = mailed(&bot.email(401, EMAIL).await).unwrap();
+    bot.code(401, wrong(&code)).await;
+    assert_eq!(answer(&bot.code(401, &code).await).text, texts.locked);
+}
+
+#[tokio::test]
+async fn a_right_code_clears_the_wrong_ones() {
+    let bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.code(PERSON, wrong(&code)).await;
+    bot.code(PERSON, &code).await;
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_failures")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_days_emails_are_capped_and_half_is_for_older_accounts() {
+    let bot = Bot::new();
+    let texts = &bot.feature.0.texts;
+    // Made at the fake clock's time, so brand new.
+    let young = ((1_800_000_000_000_u64 - 1_420_070_400_000) << 22) + 1;
+    bot.fakes.world.join(member(young, &[]));
+    let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 19)
+         INSERT INTO verification_requests SELECT 'x' || hex(randomblob(8)), 1800000000, 1, x'00', 1
+         FROM n";
+    bot.run(fill).await;
+    let half = bot.email(PERSON, EMAIL).await;
+    assert!(mailed(&half).is_some());
+    assert!(notices(&half)[0].starts_with("Half"), "{half:?}");
+    assert_eq!(
+        answer(&bot.email(young, UNKNOWN).await).text,
+        texts.capacity
+    );
+
+    bot.run(fill).await;
+    bot.fakes.clock.advance(61);
+    let last = bot.email(PERSON, EMAIL).await;
+    assert!(mailed(&last).is_some());
+    assert!(notices(&last)[0].starts_with("All of"), "{last:?}");
+    bot.fakes.clock.advance(61);
+    for address in [EMAIL, UNKNOWN] {
+        let full = bot.email(PERSON, address).await;
+        assert_eq!(answer(&full).text, texts.capacity);
+        assert!(mailed(&full).is_none());
+    }
+    bot.fakes.clock.advance(DAY);
+    assert!(mailed(&bot.email(PERSON, EMAIL).await).is_some());
+}
+
+#[tokio::test]
+async fn many_wrong_codes_alert_the_officers_once() {
+    let bot = Bot::new();
+    bot.run(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+         INSERT INTO verification_failures (at, discord_id) SELECT 1800000000, 1 FROM n",
+    )
+    .await;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    let alerted = bot.code(PERSON, wrong(&code)).await;
+    assert!(notices(&alerted)[0].contains("guessing"));
+    assert!(notices(&bot.code(PERSON, wrong(&code)).await).is_empty());
+}
+
+#[tokio::test]
+async fn address_hashes_are_deleted_after_thirty_days() {
+    let mut bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.code(PERSON, wrong(&code)).await;
+    bot.fakes.clock.advance(30 * DAY - 1);
+    bot.round().await;
+    let hashes = "SELECT (SELECT count(*) FROM verification_requests)
+         + (SELECT count(address_hash) FROM verification_failures)";
+    assert_eq!(bot.number(hashes).await, 2);
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_codes").await,
+        0
+    );
+    bot.fakes.clock.advance(DAY);
+    bot.round().await;
+    assert_eq!(bot.number(hashes).await, 0);
+    // The count of wrong codes stays.
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_failures")
+            .await,
+        1
+    );
+}
+
+// ---- Two at once, and two accounts ----
+
+#[tokio::test]
+async fn two_clicks_at_once_count_once() {
+    let bot = Bot::new();
+    let (one, two) = tokio::join!(bot.email(PERSON, EMAIL), bot.email(PERSON, EMAIL));
+    drop((one, two));
+    let effects = bot.fakes.world.effects();
+    let mails = effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::Mail { .. }));
+    assert_eq!(mails.count(), 1);
+
+    let (_, code) = mailed(&effects).unwrap();
+    tokio::join!(bot.code(PERSON, &code), bot.code(PERSON, &code));
+    let effects = bot.fakes.world.effects();
+    assert_eq!(roles_given(&effects), 1);
+    let texts: Vec<_> = edits(&effects)
+        .iter()
+        .map(|edit| edit.text.clone())
+        .collect();
+    assert!(
+        texts.contains(&bot.feature.0.texts.already_verified),
+        "{texts:?}"
+    );
+    assert_eq!(bot.number("SELECT count(*) FROM members").await, 1);
+}
+
+#[tokio::test]
+async fn one_membership_links_to_one_account() {
+    let bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    let refused = bot.code(PERSON, &code).await;
+    assert_eq!(roles_given(&refused), 0);
+    assert_eq!(answer(&refused).text, bot.feature.0.texts.other_account);
+    assert_eq!(buttons(answer(&refused)), ["roles:help:second-account"]);
+    let notice = notices(&refused)[0];
+    assert!(
+        notice.contains("<@400>") && notice.contains("<@401>"),
+        "{notice}"
+    );
+    assert!(!notice.contains("uw.edu"), "{notice}");
+    assert_eq!(bot.number("SELECT discord_id FROM members").await, 401);
+
+    // And one account to one membership.
+    let bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (400, 'm-9', 0)").await;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    let refused = bot.code(PERSON, &code).await;
+    assert_eq!(roles_given(&refused), 0);
+    assert!(notices(&refused)[0].contains("second membership"));
+}
+
+#[tokio::test]
+async fn someone_who_came_back_gets_the_role_again() {
+    let bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (400, 'm-1', 0)").await;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+}
+
+// ---- People who cannot verify now ----
+
+#[tokio::test]
+async fn only_people_who_finished_joining_can_verify() {
+    let bot = Bot::new();
+    let texts = &bot.feature.0.texts;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    let mut pending = member(PERSON, &[]);
+    pending.pending = true;
+    bot.fakes.world.join(pending);
+    assert_eq!(answer(&bot.code(PERSON, &code).await).text, texts.screening);
+    bot.fakes.world.members.lock().unwrap().clear();
+    assert_eq!(
+        answer(&bot.code(PERSON, &code).await).text,
+        texts.not_in_server
+    );
+    assert_eq!(
+        answer(&bot.email(PERSON, EMAIL).await).text,
+        texts.not_in_server
+    );
+    assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
+}
+
+fn joined(member: &Member) -> Incoming {
+    let id = Id::new(crate::testing::GUILD);
+    let member = member.clone();
+    Incoming::MemberJoined(Arc::new(MemberAdd {
+        guild_id: id,
+        member,
+    }))
+}
+
+fn updated(member: &Member) -> Incoming {
+    let mut update = serde_json::to_value(member).unwrap();
+    update["guild_id"] = json!(crate::testing::GUILD.to_string());
+    let update: MemberUpdate = serde_json::from_value(update).unwrap();
+    Incoming::MemberUpdated(Arc::new(update))
+}
+
+fn left(who: u64) -> Incoming {
+    let user = member(who, &[]).user;
+    let guild_id = Id::new(crate::testing::GUILD);
+    Incoming::MemberLeft(Arc::new(MemberRemove { guild_id, user }))
+}
+
+#[tokio::test]
+async fn leaving_ends_a_verification() {
+    let bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.send(left(PERSON)).await.0.unwrap();
+    // Back again at once, but the code is gone.
+    let old = bot.code(PERSON, &code).await;
+    assert_eq!(answer(&old).text, bot.feature.0.texts.no_code);
+}
+
+// ---- Restarts ----
+
+#[tokio::test]
+async fn a_code_survives_a_restart() {
+    let mut bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.code(PERSON, wrong(&code)).await;
+    bot.restart();
+    let retried = bot.code(PERSON, wrong(&code)).await;
+    let expected = bot.feature.0.texts.wrong_code.replace("{left}", "3");
+    assert_eq!(answer(&retried).text, expected, "tries are not given back");
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+    assert_eq!(
+        bot.fakes
+            .world
+            .effects()
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Mail { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_role_that_was_owed_is_given_after_a_restart() {
+    let mut bot = Bot::new();
+    // As if the bot had stopped between accepting the code and giving the role.
+    bot.run(
+        "INSERT INTO members VALUES (400, 'm-1', 0);
+         INSERT INTO verification_roles_due (discord_id, due_at) VALUES (400, 0)",
+    )
+    .await;
+    bot.restart();
+    assert_eq!(roles_given(&bot.round().await), 1);
+    bot.fakes.clock.advance(DAY);
+    assert_eq!(roles_given(&bot.round().await), 0);
+}
+
+// ---- Failing services ----
+
+#[tokio::test]
+async fn a_failing_lookup_is_said_and_costs_nothing() {
+    for address in [EMAIL, UNKNOWN] {
+        let mut bot = Bot::new();
+        let working = bot.fakes.context.member_lookup.clone();
+        let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+        bot.fakes.clock.advance(61);
+        bot.fakes.context.member_lookup = Arc::new(Broken(BROKEN));
+        let try_it = || {
+            let form = form("verification:email", &[("value", address)]);
+            bot.send(Incoming::Interaction(Arc::new(form)))
+        };
+        let (result, failed) = try_it().await;
+        assert_eq!(result, Err(Failure("synthetic")));
+        let shown = edits(&failed);
+        assert_eq!(shown[1].text, bot.feature.0.texts.trouble);
+        assert_eq!(notices(&failed).len(), 1);
+        // No limit was used, and officers hear of it once.
+        for _ in 0..5 {
+            let (_, again) = try_it().await;
+            assert_eq!(edits(&again)[0].text, bot.feature.0.texts.code_sent);
+            assert!(notices(&again).is_empty());
+        }
+        // The earlier code still works.
+        bot.fakes.context.member_lookup = working;
+        assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+    }
+}
+
+#[tokio::test]
+async fn when_discord_fails_the_role_comes_later() {
+    let mut bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    let mut broken = senders(&bot.fakes.world);
+    broken.roles = Arc::new(Broken(BROKEN));
+    bot.use_senders(broken);
+    let done = bot.code(PERSON, &code).await;
+    assert!(
+        answer(&done)
+            .text
+            .starts_with(&bot.feature.0.texts.role_delayed)
+    );
+    assert!(notices(&done)[0].contains("Member role"));
+    // Still failing: tried again, but less and less often.
+    for _ in 0..200 {
+        bot.fakes.clock.advance(60);
+        bot.round().await;
+    }
+    let tries = bot
+        .number("SELECT count(*) FROM role_log WHERE status = 'failed'")
+        .await;
+    assert!((4..8).contains(&tries), "{tries}");
+    bot.use_senders(senders(&bot.fakes.world));
+    bot.fakes.clock.advance(6 * 60 * 60);
+    assert_eq!(roles_given(&bot.round().await), 1);
+    bot.fakes.clock.advance(DAY);
+    assert_eq!(roles_given(&bot.round().await), 0);
+}
+
+#[tokio::test]
+async fn when_everything_fails_nothing_is_counted_or_sent() {
+    let mut bot = Bot::new();
+    bot.fakes.world.fail_with(Some(BROKEN));
+    for interaction in [
+        press("start"),
+        press("remind"),
+        form("verification:email", &[("value", EMAIL)]),
+        form("verification:code", &[("value", "123456")]),
+        command(BUTTON_COMMAND),
+    ] {
+        let (result, _) = bot.send(Incoming::Interaction(Arc::new(interaction))).await;
+        assert_eq!(result, Err(Failure("synthetic")));
+    }
+    bot.round().await;
+    bot.fakes.world.fail_with(None);
+    assert_eq!(bot.fakes.world.effects(), []);
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_requests")
+            .await,
+        0
+    );
+}
+
+/// Answers the first response, then fails, like an interaction that was lost midway.
+struct LosesEdits(Arc<FakeWorld>);
+
+impl crate::outbound::InteractionReplies for LosesEdits {
+    fn respond<'a>(
+        &'a self,
+        to: &'a Interaction,
+        response: &'a twilight_model::http::interaction::InteractionResponse,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.0.respond(to, response)
+    }
+
+    fn edit<'a>(&'a self, _: &'a Interaction, _: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Err(BROKEN) })
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_could_not_be_answered_sends_nothing() {
+    let mut bot = Bot::new();
+    bot.fakes.context.interactions = Arc::new(LosesEdits(bot.fakes.world.clone()));
+    let form = form("verification:email", &[("value", EMAIL)]);
+    let (result, effects) = bot.send(Incoming::Interaction(Arc::new(form))).await;
+    assert!(result.is_err());
+    assert!(mailed(&effects).is_none());
+    assert_eq!(
+        bot.number("SELECT count(*) FROM verification_requests")
+            .await,
+        0
+    );
+}
+
+// ---- Invitations and reminders ----
+
+/// Someone who joined this many seconds after the fake clock's start.
+fn newcomer(who: u64, after: i64) -> Member {
+    let mut member = member(who, &[]);
+    member.joined_at = Some(Timestamp::from_secs(1_800_000_000 + after).unwrap());
+    member
+}
+
+const INVITE: [&str; 3] = [
+    "verification:start",
+    "verification:remind",
+    "verification:decline",
+];
+
+fn invite(who: u64) -> Vec<(u64, Vec<String>)> {
+    vec![(who, INVITE.map(str::to_owned).to_vec())]
+}
+
+impl Bot {
+    /// Joins and gets the invitation.
+    async fn invited(&mut self, who: u64) {
+        self.round().await;
+        self.fakes.clock.advance(60);
+        let member = newcomer(who, 60);
+        self.fakes.world.join(member.clone());
+        self.send(joined(&member)).await.0.unwrap();
+        assert_eq!(messages(&self.round().await), invite(who));
+    }
+
+    /// Every message in this many days, with three rounds a day.
+    async fn days(&mut self, days: i64) -> Vec<(u64, Vec<String>)> {
+        let mut effects = Vec::new();
+        for _ in 0..days * 3 {
+            self.fakes.clock.advance(DAY / 3);
+            effects.extend(self.round().await);
+        }
+        messages(&effects)
+    }
+}
+
+#[tokio::test]
+async fn people_who_were_here_first_are_never_contacted() {
+    let mut bot = Bot::new();
+    bot.fakes.world.join(member(401, &[MEMBER_ROLE]));
+    assert_eq!(bot.days(10).await, []);
+    bot.restart();
+    assert_eq!(bot.days(10).await, []);
+}
+
+#[tokio::test]
+async fn a_new_person_gets_one_invitation() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    assert_eq!(bot.days(10).await, []);
+    // Neither a restart, a repeated event nor joining again brings another one.
+    bot.restart();
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    bot.send(left(401)).await.0.unwrap();
+    bot.send(joined(&newcomer(401, 11 * DAY))).await.0.unwrap();
+    assert_eq!(bot.days(10).await, []);
+}
+
+#[tokio::test]
+async fn an_invitation_waits_for_join_screening() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    for who in [401, 402] {
+        let mut pending = newcomer(who, 60);
+        pending.pending = true;
+        bot.fakes.world.join(pending.clone());
+        bot.send(joined(&pending)).await.0.unwrap();
+        bot.send(updated(&pending)).await.0.unwrap();
+    }
+    bot.fakes.clock.advance(120);
+    assert_eq!(messages(&bot.round().await), []);
+    // One event arrives. The other is lost, and the regular check finds it.
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.fakes.world.join(newcomer(402, 60));
+    bot.send(updated(&newcomer(401, 60))).await.0.unwrap();
+    assert_eq!(messages(&bot.round().await), invite(401));
+    assert_eq!(messages(&bot.round().await), []);
+    bot.fakes.clock.advance(6 * 60 * 60);
+    assert_eq!(messages(&bot.round().await), invite(402));
+}
+
+#[tokio::test]
+async fn people_missed_during_downtime_are_invited_one_at_a_time() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    bot.fakes.clock.advance(DAY);
+    for who in 401..=405 {
+        bot.fakes.world.join(newcomer(who, 60));
+    }
+    bot.fakes.world.join({
+        let mut verified = newcomer(406, 60);
+        verified.roles.push(Id::new(MEMBER_ROLE));
+        verified
+    });
+    let mut other_bot = member_json(407, &[]);
+    other_bot["user"]["bot"] = json!(true);
+    let mut other_bot: Member = serde_json::from_value::<Value>(other_bot)
+        .and_then(serde_json::from_value)
+        .unwrap();
+    other_bot.joined_at = newcomer(407, 60).joined_at;
+    bot.fakes.world.join(other_bot);
+    bot.restart();
+    for who in 401..=405 {
+        assert_eq!(messages(&bot.round().await), invite(who));
+    }
+    assert_eq!(bot.days(5).await, []);
+}
+
+/// After officers deleted what the bot knew about someone, it must not greet them again.
+#[tokio::test]
+async fn a_forgotten_person_is_not_contacted_again() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    // What the officers' command does: every table with a person, except those ending in _met.
+    let tables = "SELECT group_concat(name) FROM sqlite_schema AS t WHERE type = 'table'
+         AND EXISTS (SELECT 1 FROM pragma_table_info(t.name) WHERE name = 'discord_id')
+         AND name LIKE 'verification%' AND name NOT LIKE '%\\_met' ESCAPE '\\'";
+    bot.fakes
+        .context
+        .store
+        .call(move |db| {
+            let tables: String = db.query_row(tables, [], |row| row.get(0))?;
+            assert_eq!(tables.split(',').count(), 5, "{tables}");
+            for table in tables.split(',') {
+                db.execute(&format!("DELETE FROM {table} WHERE discord_id = 401"), [])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    bot.restart();
+    assert_eq!(bot.days(5).await, []);
+    let kept = "SELECT count(*) FROM verification_people WHERE discord_id = 401";
+    assert_eq!(bot.number(kept).await, 0, "nothing is stored about them again");
+}
+
+#[tokio::test]
+async fn a_reminder_comes_once_and_only_if_asked_for() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    let texts = bot.feature.0.texts.clone();
+    for _ in 0..2 {
+        let asked = bot.act(by(401, button("verification:remind", false))).await;
+        assert_eq!(answer(&asked).text, texts.reminder_set);
+    }
+    bot.fakes.clock.advance(3 * DAY - 60);
+    assert_eq!(messages(&bot.round().await), []);
+    bot.restart();
+    bot.fakes.clock.advance(60);
+    let reminder = vec![(401, vec!["verification:start".to_owned()])];
+    assert_eq!(messages(&bot.round().await), reminder);
+    let asked = bot.act(by(401, button("verification:remind", false))).await;
+    assert_eq!(answer(&asked).text, texts.reminder_used);
+    assert_eq!(bot.days(10).await, []);
+}
+
+#[tokio::test]
+async fn no_thanks_and_verifying_both_cancel_the_reminder() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    bot.act(by(401, press("remind"))).await;
+    let declined = bot.act(by(401, press("decline"))).await;
+    assert_eq!(answer(&declined).text, bot.feature.0.texts.declined);
+    assert_eq!(bot.days(5).await, []);
+
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    bot.act(by(401, press("remind"))).await;
+    let mut verified = newcomer(401, 60);
+    verified.roles.push(Id::new(MEMBER_ROLE));
+    bot.fakes.world.join(verified);
+    assert_eq!(bot.days(5).await, []);
+}
+
+/// Lets a new person join while direct messages fail, and returns the bot.
+async fn joined_with_broken_messages(error: SendError) -> Bot {
+    let mut bot = Bot::new();
+    bot.round().await;
+    let mut broken = senders(&bot.fakes.world);
+    broken.direct_messages = Arc::new(Broken(error));
+    bot.use_senders(broken);
+    bot.fakes.clock.advance(60);
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    bot
+}
+
+#[tokio::test]
+async fn closed_messages_are_never_tried_again() {
+    let mut bot = joined_with_broken_messages(SendError::Closed).await;
+    bot.round().await;
+    bot.use_senders(senders(&bot.fakes.world));
+    assert_eq!(bot.days(5).await, []);
+}
+
+#[tokio::test]
+async fn when_discord_limits_messages_all_of_them_stop_for_a_day() {
+    let mut bot = joined_with_broken_messages(SendError::Limited).await;
+    let limited = bot.round().await;
+    assert!(notices(&limited)[0].contains("paused"), "{limited:?}");
+    bot.use_senders(senders(&bot.fakes.world));
+    bot.restart();
+    bot.fakes.clock.advance(DAY - 1);
+    assert_eq!(messages(&bot.round().await), []);
+    bot.fakes.clock.advance(1);
+    assert_eq!(messages(&bot.round().await), invite(401));
+}
+
+#[tokio::test]
+async fn a_passing_failure_is_tried_three_times() {
+    for (failures, expected) in [(2, invite(401)), (3, vec![])] {
+        let mut bot = joined_with_broken_messages(BROKEN).await;
+        for _ in 0..failures {
+            bot.round().await;
+            // Not before its time.
+            bot.round().await;
+            bot.fakes.clock.advance(10 * 60);
+        }
+        bot.use_senders(senders(&bot.fakes.world));
+        assert_eq!(messages(&bot.round().await), expected, "{failures}");
+        assert_eq!(bot.days(5).await, []);
+    }
+}
+
+#[tokio::test]
+async fn an_outage_before_sending_does_not_use_up_the_invitation() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    bot.fakes.clock.advance(60);
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    bot.fakes.world.fail_with(Some(BROKEN));
+    for _ in 0..10 {
+        bot.round().await;
+        bot.fakes.clock.advance(10 * 60);
+    }
+    bot.fakes.world.fail_with(None);
+    assert_eq!(messages(&bot.round().await), invite(401));
+}
+
+#[tokio::test]
+async fn a_message_that_may_have_been_sent_is_not_repeated_after_a_restart() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    bot.run(
+        "INSERT INTO verification_people VALUES
+         (401, 'inviting', 0, 1), (402, 'reminding', 0, 1)",
+    )
+    .await;
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.fakes.world.join(newcomer(402, 60));
+    bot.restart();
+    assert_eq!(bot.days(5).await, []);
+}
+
+#[tokio::test]
+async fn someone_who_left_is_not_contacted() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    // The event about leaving was lost.
+    assert_eq!(messages(&bot.round().await), []);
+    // Never contacted, so coming back starts over.
+    bot.fakes.clock.advance(DAY);
+    bot.fakes.world.join(newcomer(401, DAY));
+    bot.send(joined(&newcomer(401, DAY))).await.0.unwrap();
+    assert_eq!(messages(&bot.round().await), invite(401));
+}
+
+// ---- Practice mode, the command and settings ----
+
+#[tokio::test]
+async fn practice_mode_contacts_nobody() {
+    let mut bot = Bot::with(Fakes::with_practice_mode(true));
+    bot.round().await;
+    bot.fakes.clock.advance(60);
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    bot.round().await;
+    assert_eq!(bot.fakes.world.effects(), []);
+    // The person who pressed is answered, but gets no email.
+    let sent = bot.email(PERSON, EMAIL).await;
+    assert_eq!(answer(&sent).text, bot.feature.0.texts.code_sent);
+    assert_eq!(sent.len(), 2);
+    let posted = bot.act(officer_command_press()).await;
+    assert!(answer(&posted).text.contains("Practice mode"));
+    assert_eq!(posted.len(), 2);
+}
+
+fn officer_command_press() -> Interaction {
+    let mut press = command(BUTTON_COMMAND);
+    press.member.as_mut().unwrap().roles = vec![Id::new(OFFICER_ROLE)];
+    press
+}
+
+#[tokio::test]
+async fn only_officers_can_post_the_button() {
+    let bot = Bot::new();
+    let refused = bot.act(command(BUTTON_COMMAND)).await;
+    assert!(answer(&refused).text.contains("Only officers"));
+    assert_eq!(refused.len(), 2);
+    let posted = bot.act(officer_command_press()).await;
+    let Effect::ChannelMessage {
+        channel,
+        reply_to: None,
+        message,
+    } = &posted[1]
+    else {
+        panic!("{posted:?}");
+    };
+    assert_eq!(channel.get(), CHANNEL);
+    assert_eq!(buttons(message), ["verification:start", "roles:help:asked"]);
+    let [command] = bot.feature.commands().try_into().unwrap();
+    assert_eq!(command.name, BUTTON_COMMAND);
+}
+
+/// Registers with these settings. A value that starts with `file:` is written to a file.
+fn register_with(changes: &[(&'static str, &str)]) -> (Registry, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings: std::collections::HashMap<&str, String> = [
+        ("VERIFICATION_MEMBER_ROLE_ID", "800"),
+        ("VERIFICATION_OFFICER_ROLE_ID", "801"),
+        ("VERIFICATION_LOOKUP_URL", "https://example.com/"),
+        ("VERIFICATION_LOOKUP_TOKEN_FILE", "file:lookup"),
+        ("VERIFICATION_RESEND_KEY_FILE", "file:resend"),
+        ("VERIFICATION_EMAIL_FROM", "cseed <bot@example.com>"),
+        (
+            "VERIFICATION_CODE_KEY_FILE",
+            "file:synthetic-code-key-0123456789abcdef",
+        ),
+        (
+            "VERIFICATION_ADDRESS_KEY_FILE",
+            "file:synthetic-address-key-0123456789abc",
+        ),
+    ]
+    .into_iter()
+    .chain(changes.iter().copied())
+    .map(|(name, value)| (name, value.to_owned()))
+    .collect();
+    for (name, value) in &mut settings {
+        if let Some(contents) = value.strip_prefix("file:") {
+            let path = dir.path().join(name);
+            fs::write(&path, contents).unwrap();
+            *value = path.to_str().unwrap().to_owned();
+        }
+    }
+    let get = |name: &str| settings.get(name).cloned();
+    let mut reader = Reader::new(&get);
+    let mut registry = Registry::default();
+    register(&mut reader, &mut registry);
+    (registry, reader.finish().to_string())
+}
+
+const NO_PROBLEMS: &str = "invalid settings:";
+
+#[test]
+fn it_is_on_with_all_settings_and_off_with_none() {
+    let (registry, problems) = register_with(&[]);
+    assert_eq!(problems, NO_PROBLEMS);
+    assert_eq!(registry.features.len(), 1);
+    assert!(registry.mail.is_some() && registry.member_lookup.is_some());
+
+    let nothing = |_: &str| None;
+    let mut reader = Reader::new(&nothing);
+    let mut registry = Registry::default();
+    register(&mut reader, &mut registry);
+    assert_eq!(reader.finish().to_string(), NO_PROBLEMS);
+    assert!(registry.features.is_empty() && registry.mail.is_none());
+}
+
+#[test]
+fn bad_settings_are_named() {
+    for (name, value) in [
+        ("VERIFICATION_MEMBER_ROLE_ID", ""),
+        ("VERIFICATION_OFFICER_ROLE_ID", "wrong"),
+        ("VERIFICATION_LOOKUP_URL", "http://example.com"),
+        ("VERIFICATION_LOOKUP_TOKEN_FILE", "missing"),
+        ("VERIFICATION_RESEND_KEY_FILE", ""),
+        ("VERIFICATION_EMAIL_FROM", "wrong"),
+        ("VERIFICATION_CODE_KEY_FILE", "file:short"),
+        // The same as the other key.
+        (
+            "VERIFICATION_ADDRESS_KEY_FILE",
+            "file:synthetic-code-key-0123456789abcdef",
+        ),
+        ("VERIFICATION_MESSAGES_FILE", "missing"),
+    ] {
+        let (_, problems) = register_with(&[(name, value)]);
+        assert_eq!(problems.lines().count(), 2, "{problems}");
+        assert!(problems.contains(name), "{problems}");
+    }
+}
+
+// ---- Privacy ----
+
+#[tokio::test]
+async fn no_address_or_code_is_logged_or_stored() {
+    let logs = Logs::default();
+    let _guard =
+        tracing::subscriber::set_default(app::logging(tracing::Level::DEBUG, logs.clone()));
+    let mut bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
+    bot.email(PERSON, "nobody@example.com").await;
+    let (_, first) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.code(PERSON, wrong(&first)).await;
+    bot.code(PERSON, &first).await;
+    bot.fakes.clock.advance(61);
+    bot.break_mail(SendError::Refused("synthetic"));
+    let incoming = Incoming::Interaction(Arc::new(form("verification:email", &[("value", EMAIL)])));
+    bot.send(incoming).await.0.unwrap_err();
+    bot.round().await;
+
+    tracing::info!("the logs work");
+    let texts = logs.text();
+    let mut files = Vec::new();
+    for file in fs::read_dir(bot.fakes.dir.path()).unwrap() {
+        files.extend(fs::read(file.unwrap().path()).unwrap());
+    }
+    let contains = |bytes: &[u8], text: &str| {
+        bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    // The check itself must be able to find something.
+    assert!(contains(&files, "verification_codes"));
+    assert!(texts.contains("the logs work"), "{texts}");
+    for secret in [
+        EMAIL,
+        "person",
+        "nobody",
+        first.as_str(),
+        "synthetic-code-key",
+    ] {
+        assert!(!contains(&files, secret), "{secret} is in the database");
+        assert!(!texts.contains(secret), "{secret} is in the logs");
+    }
+}
+
+// ---- Random order ----
+
+/// Two people do the same random things, one with a member's address and one without. Until a
+/// right code is entered they must see the same, and no limit may ever be passed.
+#[test]
+fn random_sequences_keep_the_limits_and_give_nothing_away() {
+    use codes::{Mailing, Request, begin, enter, ready};
+    let keys = Keys::new(
+        &"synthetic-code-key".into(),
+        &"synthetic-address-key".into(),
+    );
+    let address = keys.address_hash(&address::Address::parse(EMAIL).unwrap());
+    for seed in 1..=60_u64 {
+        let mut state = seed;
+        let mut next = |limit: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % limit
+        };
+        let mut worlds = [Some("m-1"), None].map(|membership| {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(include_str!("../../../migrations/0001_base.sql"))
+                .unwrap();
+            db.execute_batch(MIGRATIONS[0]).unwrap();
+            (db, membership)
+        });
+        let mut now = 1_800_000_000;
+        let mut asked: Vec<i64> = Vec::new();
+        for step in 0..150 {
+            now += [1, 30, 61, 300, 3600, DAY / 2][usize::try_from(next(6)).unwrap()];
+            let person: Person = Id::new(PERSON + next(3));
+            let asks = next(3) == 0;
+            let results = worlds.each_mut().map(|(db, membership)| {
+                if !asks {
+                    return format!("{:?}", enter(db, &keys, person, "000000", now).unwrap());
+                }
+                let id = format!("{seed}-{step}");
+                let binding = keys::Binding {
+                    request: &id,
+                    person,
+                    address_hash: &address,
+                };
+                let request = Request {
+                    // Not the code that is tried above, so a try is always wrong.
+                    code_hash: keys.code_hash(&binding, "999999"),
+                    id: id.clone(),
+                    person,
+                    address_hash: address.clone(),
+                };
+                let begun = begin(db, &request, 40, now).unwrap();
+                if begun.is_ok() {
+                    let mailing = ready(db, &id, *membership, 40, now).unwrap();
+                    assert_eq!(membership.is_some(), matches!(mailing, Mailing::Send(_)));
+                }
+                format!("{begun:?}")
+            });
+            assert_eq!(results[0], results[1], "seed {seed}, step {step}");
+            if asks && results[0].starts_with("Ok") {
+                asked.push(now);
+            }
+        }
+        for (index, at) in asked.iter().enumerate() {
+            let within = |period: i64| {
+                asked[..=index]
+                    .iter()
+                    .filter(|other| **other > at - period)
+                    .count()
+            };
+            assert!(within(DAY) <= 3 && within(30 * DAY) <= 6, "seed {seed}");
+        }
+        for (db, _) in &worlds {
+            let wrong: i64 = db
+                .query_row("SELECT count(*) FROM verification_failures", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(wrong <= 20, "seed {seed}: {wrong}");
+        }
+    }
+}

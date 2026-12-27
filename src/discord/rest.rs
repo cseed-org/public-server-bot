@@ -5,7 +5,7 @@ use crate::{
     error::SendError,
     features::OFFICER_PERMISSIONS,
     outbound::{
-        ChannelMessages, DirectMessages, InteractionReplies, OfficerNotices, Outgoing,
+        ChannelMessages, DirectMessages, InteractionReplies, Nicknames, OfficerNotices, Outgoing,
         REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers,
     },
 };
@@ -229,6 +229,24 @@ impl RoleChanges for Rest {
                 }
             };
             result.map(drop).map_err(|error| send_error(&error))
+        })
+    }
+}
+
+impl Nicknames for Rest {
+    fn set<'a>(
+        &'a self,
+        member: Id<UserMarker>,
+        name: &'a str,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            self.client
+                .update_guild_member(self.guild, member)
+                .nick(Some(name))
+                .reason("asked for with a button")
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
         })
     }
 }

@@ -832,6 +832,7 @@ dependencies = [
 name = "public-server-bot"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-util",
  "public-server-bot",
  "reqwest",
