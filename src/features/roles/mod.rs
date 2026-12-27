@@ -14,6 +14,7 @@ use crate::{
     Boxed,
     config::Reader,
     error::{Failure, SendError},
+    officer_channel::HELD_BACK,
     outbound::Sent,
 };
 use alerts::{Alerts, Service, Signals, Watched};
@@ -103,6 +104,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         return;
     };
     registry.officer_channel = Some(channel);
+    registry.member_roles = vec![member, builder, mentor];
     let settings = Settings {
         member,
         builder,
@@ -228,7 +230,10 @@ impl Feature for RolesFeature {
         vec![Box::pin(async move {
             loop {
                 roles.tick(&context).await;
-                tokio::time::sleep(TICK).await;
+                tokio::select! {
+                    () = tokio::time::sleep(TICK) => {}
+                    () = context.outbound.officer_channel_opened() => {}
+                }
             }
         })]
     }
@@ -349,7 +354,8 @@ impl Roles {
                     };
                     state::mark_posted(store, posted, now).await?;
                 }
-                Ok(None) => {
+                // It was not even tried, so the next try need not wait.
+                Ok(None) | Err(HELD_BACK) => {
                     state::not_tried(store, request.id).await?;
                     break;
                 }

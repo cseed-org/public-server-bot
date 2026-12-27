@@ -26,7 +26,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -56,6 +56,9 @@ pub struct Registry {
     pub member_lookup: Option<Arc<dyn MemberLookup>>,
     /// Where officer notices go. Without one, a notice fails with a clear error.
     pub officer_channel: Option<Id<ChannelMarker>>,
+    /// Roles whose members are not officers. Notices are held back while one of them, or everyone,
+    /// can see the officer channel.
+    pub member_roles: Vec<Id<RoleMarker>>,
 }
 
 impl fmt::Debug for Registry {

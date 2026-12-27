@@ -4,7 +4,8 @@ use public_server_bot::testing::{
     BOT, CHANNEL, GUILD, PERSON,
     app::{Setup, TestApp, channel_line},
     http::{FakeHttp, Route},
-    payloads::{button_json, command_json, member_json, role, user},
+    payloads::{button_json, channel, command_json, member_json, overwrite, role, user},
+    until,
 };
 use serde_json::{Value, json};
 
@@ -35,13 +36,26 @@ fn everyone(roles: &[u64]) -> Route {
     ("GET /api/v10/guilds/200/members?limit=1000", 200, people)
 }
 
+const VIEW: u64 = 1 << 10;
+const CHANNEL_LINE: &str = "GET /api/v10/channels/300";
+
+/// The officer channel, which only officers can see unless `open`.
+fn officer_channel(open: bool) -> Value {
+    let hidden = overwrite(GUILD, 0, if open { 0 } else { VIEW });
+    channel(CHANNEL, &[hidden, overwrite(OFFICER_ROLE, VIEW, 0)])
+}
+
 fn discord() -> Vec<Route> {
     let mut bot_role = role(BOT_ROLE, 1 << 28);
     bot_role["position"] = json!(5);
-    let roles = json!([role(MEMBER, 0), role(BUILDER, 0), role(MENTOR, 0), bot_role]);
+    let everyone_role = role(GUILD, VIEW);
+    let given = [MEMBER, BUILDER, MENTOR].map(|id| role(id, 0));
+    let [member, builder, mentor] = given;
+    let roles = json!([everyone_role, member, builder, mentor, bot_role]);
     vec![
         ("GET /api/v10/users/@me", 200, user(BOT, true)),
         ("GET /api/v10/guilds/200/roles", 200, roles),
+        (CHANNEL_LINE, 200, officer_channel(false)),
         (
             "GET /api/v10/guilds/200/members/100",
             200,
@@ -102,7 +116,7 @@ fn notices(app: &TestApp, text: &str) -> usize {
 }
 
 async fn notice(app: &TestApp, text: &str) {
-    public_server_bot::testing::until(|| notices(app, text) > 0).await;
+    until(|| notices(app, text) > 0).await;
 }
 
 #[tokio::test]
@@ -194,10 +208,7 @@ async fn practice_mode_changes_nothing_and_can_be_read() {
         ..setup(&dashboard)
     })
     .await;
-    public_server_bot::testing::until(|| {
-        app.logs().matches("would send a role change").count() == 2
-    })
-    .await;
+    until(|| app.logs().matches("would send a role change").count() == 2).await;
     let command = by_officer(command_json("roles-summary"));
     app.event("INTERACTION_CREATE", command).await;
     let answer = app.discord.wait_for("/callback", 1).await;
@@ -258,4 +269,40 @@ async fn an_officer_learns_which_message_to_delete_by_hand() {
     assert_eq!(notices(&app, "by hand"), 0, "told once");
     let changes = app.discord.matching("PATCH /api/v10/channels/300");
     assert_eq!(changes.len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_posted_while_everyone_can_see_the_officer_channel() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    app.discord
+        .answer((CHANNEL_LINE, 200, officer_channel(true)));
+    app.event("CHANNEL_UPDATE", officer_channel(true)).await;
+    until(|| !app.is_healthy()).await;
+    let ask = button_json("roles:help:asked", false);
+    app.event("INTERACTION_CREATE", ask).await;
+    let told = app.discord.wait_for("PATCH /api/v10/webhooks/", 1).await;
+    assert!(told.body.contains("have your request"), "{}", told.body);
+    assert_eq!(notices(&app, ""), 0);
+
+    // Private again. The request goes out without waiting for the next minute.
+    app.discord
+        .answer((CHANNEL_LINE, 200, officer_channel(false)));
+    app.event("CHANNEL_UPDATE", officer_channel(false)).await;
+    notice(&app, "Help request 1").await;
+    until(|| app.is_healthy()).await;
+
+    // Now through a role, which everyone has.
+    let admin = role(GUILD, 1 << 3);
+    app.discord
+        .answer(("GET /api/v10/guilds/200/roles", 200, json!([admin])));
+    let update = json!({"guild_id": GUILD.to_string(), "role": role(GUILD, 1 << 3)});
+    app.event("GUILD_ROLE_UPDATE", update).await;
+    until(|| !app.is_healthy()).await;
+    app.stop().await;
+    assert_eq!(notices(&app, ""), 1);
+    let logs = app.logs();
+    let reason = "held back: everyone can see the officer channel";
+    assert_eq!(logs.matches(reason).count(), 2, "once each time");
+    app.assert_private(&[NAME]);
 }

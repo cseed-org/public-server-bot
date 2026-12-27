@@ -15,6 +15,8 @@ Every test runs offline with synthetic values. None needs a secret, or contacts 
 
 `cargo test --locked` runs everything except the last two.
 
+The full-disk tests fill a small file system for real, and need its path in `SMALL_DISK`. GitHub sets it. Without it they pass without checking anything. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`.
+
 ## Rules
 
 - No sleeps, and no dependence on speed. Move time with `FakeClock`. Wait for something to happen with `until` or `FakeHttp::wait_for`, which give up after 20 seconds.

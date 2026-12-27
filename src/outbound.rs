@@ -5,6 +5,7 @@ use crate::{
     Boxed,
     clock::Clock,
     error::{Failure, SendError},
+    officer_channel::{HELD_BACK, OfficerChannel},
     store::Store,
 };
 use rusqlite::params;
@@ -237,6 +238,7 @@ pub struct Outbound {
     practice_mode: bool,
     store: Store,
     clock: Arc<dyn Clock>,
+    officer_channel: Option<Arc<OfficerChannel>>,
 }
 
 impl fmt::Debug for Outbound {
@@ -255,6 +257,26 @@ impl Outbound {
             practice_mode,
             store,
             clock,
+            officer_channel: None,
+        }
+    }
+
+    /// Holds officer notices back while this channel is not known to be private.
+    #[must_use]
+    pub fn with_officer_channel(mut self, channel: Arc<OfficerChannel>) -> Self {
+        self.officer_channel = Some(channel);
+        self
+    }
+
+    pub(crate) const fn officer_channel(&self) -> Option<&Arc<OfficerChannel>> {
+        self.officer_channel.as_ref()
+    }
+
+    /// Resolves when officer notices that were held back may go out. Only one job can wait for it.
+    pub async fn officer_channel_opened(&self) {
+        match &self.officer_channel {
+            Some(channel) => channel.opened().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -297,6 +319,8 @@ impl Outbound {
         self.send("an email", || self.senders.mail.send(mail)).await
     }
 
+    /// Fails with [`HELD_BACK`] while others than officers may see the channel. Keep the notice then,
+    /// and try again later.
     pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {
         Ok(match self.post_notice(message, None).await? {
             Some(_) => Sent::Yes,
@@ -324,6 +348,10 @@ impl Outbound {
         let _ = self
             .send("an officer notice", || {
                 Box::pin(async {
+                    let channel = self.officer_channel.as_ref();
+                    if channel.is_some_and(|channel| !channel.is_open()) {
+                        return Err(HELD_BACK);
+                    }
                     let _ = id.set(self.senders.officers.notify(message, marker).await?);
                     Ok(())
                 })
@@ -332,6 +360,7 @@ impl Outbound {
         Ok(id.into_inner())
     }
 
+    /// This is not held back: use it only to take text away, as after a deletion.
     pub async fn edit_officer_notice(
         &self,
         notice: Id<MessageMarker>,

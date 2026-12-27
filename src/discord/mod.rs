@@ -7,6 +7,7 @@ pub mod rest;
 use crate::{
     features::{Context, Feature, Incoming, Mention},
     health,
+    officer_channel::OfficerChannel,
     store::Store,
 };
 use dispatch::Dispatcher;
@@ -46,6 +47,9 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
     .union(EventTypeFlags::RESUMED)
     .union(EventTypeFlags::GUILD_CREATE)
     .union(EventTypeFlags::GUILD_DELETE)
+    .union(EventTypeFlags::CHANNEL_UPDATE)
+    .union(EventTypeFlags::CHANNEL_DELETE)
+    .union(EventTypeFlags::ROLE_UPDATE)
     .union(EventTypeFlags::INTERACTION_CREATE)
     .union(EventTypeFlags::MEMBER_ADD)
     .union(EventTypeFlags::MEMBER_UPDATE)
@@ -226,6 +230,29 @@ impl Session {
     }
 }
 
+/// Whether an event may have changed who can see the officer channel. A category passes its
+/// settings on by changing its channels, so its own events do not matter.
+fn concerns(event: &Event, channel: &OfficerChannel, guild: Id<GuildMarker>) -> bool {
+    match event {
+        // A new connection: earlier events may be lost.
+        Event::GuildCreate(created) => created.id() == guild,
+        Event::ChannelUpdate(updated) => updated.id == channel.id,
+        Event::ChannelDelete(deleted) => deleted.id == channel.id,
+        // Everyone has the role that shares the server's ID.
+        Event::RoleUpdate(updated) => {
+            updated.role.id == guild.cast() || channel.roles.contains(&updated.role.id)
+        }
+        _ => false,
+    }
+}
+
+async fn check_officer_channel(channel: Option<&OfficerChannel>) {
+    match channel {
+        Some(channel) => channel.check_when_due().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Waits, then asks the database whether it works.
 async fn check_database(store: &Store, wait: Duration) -> bool {
     time::sleep(wait).await;
@@ -262,6 +289,10 @@ pub async fn run(
     tokio::pin!(checking);
     let mut answered = (true, Instant::now());
     let mut database_works = true;
+    let officer_channel = context.outbound.officer_channel().cloned();
+    let officer_channel = officer_channel.as_deref();
+    let watching = check_officer_channel(officer_channel);
+    tokio::pin!(watching);
     let mut dispatcher = Dispatcher::start(features, context);
     let mut healthy = false;
     let mut heard = Instant::now();
@@ -288,18 +319,31 @@ pub async fn run(
                 answered = (works, Instant::now());
                 checking.set(check_database(&store, gateway.health_interval));
             }
+            () = &mut watching => watching.set(check_officer_channel(officer_channel)),
             item = shard.next() => match item {
                 None => break Err(GatewayError::Refused),
                 Some(Ok(Frame::Text(text))) => {
                     heard = Instant::now();
                     match twilight_gateway::parse(text, EVENTS) {
                         Ok(Some(event)) => {
-                            if let Some(incoming) = session.read(event.into()) {
+                            let event = event.into();
+                            if let Some(channel) = officer_channel
+                                && concerns(&event, channel, session.guild)
+                            {
+                                channel.note_change();
+                            }
+                            if let Some(incoming) = session.read(event) {
                                 dispatcher.dispatch(incoming);
                             }
                         }
                         Ok(None) => {}
-                        Err(error) => tracing::warn!("{}", describe(&error)),
+                        Err(error) => {
+                            tracing::warn!("{}", describe(&error));
+                            // It may have been about the officer channel.
+                            if let Some(channel) = officer_channel {
+                                channel.note_change();
+                            }
+                        }
                     }
                 }
                 Some(Ok(Frame::Close(frame))) => {
@@ -315,8 +359,10 @@ pub async fn run(
             tracing::error!("the database does not answer");
         }
         database_works = works;
-        let now_healthy =
-            shard.state().is_identified() && session.guild_available && database_works;
+        let now_healthy = shard.state().is_identified()
+            && session.guild_available
+            && database_works
+            && officer_channel.is_none_or(OfficerChannel::is_private);
         if ticked || now_healthy != healthy {
             healthy = now_healthy;
             record_health(gateway, healthy);

@@ -188,6 +188,12 @@ impl TestApp {
         self.run().await;
     }
 
+    /// What the container's health check would say.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        health::is_healthy(&self.dir.path().join("health"))
+    }
+
     /// Everything logged so far, at the most detailed level.
     #[must_use]
     pub fn logs(&self) -> String {

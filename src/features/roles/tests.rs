@@ -11,13 +11,14 @@ use super::{
 use crate::{
     clock::Clock as _,
     config::ConfigError,
+    officer_channel::OfficerChannel,
     outbound::{
         Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp, OfficerNotices,
         Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders, ServerMembers,
     },
     store::Store,
     testing::{
-        CHANNEL, Effect, FakeWorld, Fakes, GUILD, PERSON,
+        CHANNEL, Effect, FakeWorld, Fakes, GUILD, Logs, PERSON,
         http::{self, FakeHttp},
         payloads::{button_json, command_json, member, member_json},
     },
@@ -28,6 +29,7 @@ use proptest::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tracing::Level;
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::{Component, MessageFlags},
@@ -2652,6 +2654,169 @@ async fn a_confirmation_does_not_cover_a_shorter_list() {
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
     assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+}
+
+/// Says that the officer channel is private, or why not.
+struct Privacy(Mutex<Result<(), SendError>>);
+
+impl crate::officer_channel::ChannelPrivacy for Privacy {
+    fn check<'a>(&'a self, _: &'a [Id<RoleMarker>]) -> Boxed<'a, Result<(), SendError>> {
+        let answer = *self.0.lock().unwrap();
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_lost_while_notices_are_held_back() {
+    let mut rig = Rig::with(Fakes::new(), 401, refusal()).await;
+    rig.join(PERSON, &[]);
+    let privacy = Arc::new(Privacy(Mutex::new(Err(SendError::Refused("synthetic")))));
+    let channel = OfficerChannel::new(Id::new(CHANNEL), vec![], privacy.clone());
+    let channel = Arc::new(channel);
+    let outbound = rig.fakes.context.outbound.clone();
+    rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+
+    // Before the first check, and after one that failed.
+    for _ in 0..2 {
+        rig.press(&press_by(PERSON, &[], "help:asked"))
+            .await
+            .unwrap();
+        rig.minutes(90).await;
+        assert_eq!(rig.notices().len(), 0);
+        channel.check_when_due().await;
+    }
+    let change = RoleChange {
+        member: Id::new(PERSON),
+        role: Id::new(MEMBER),
+        action: RoleAction::Add,
+        reason: "synthetic",
+    };
+    let outbound = &rig.fakes.context.outbound;
+    assert_eq!(outbound.change_role(change).await, Ok(Sent::Yes));
+    rig.minutes(5).await;
+    assert_eq!(rig.notices().len(), 0);
+
+    *privacy.0.lock().unwrap() = Ok(());
+    channel.note_change();
+    channel.check_when_due().await;
+    // One look is enough, although the dashboard is not asked again now.
+    rig.tick().await;
+    for text in ["Help request 1", "**Role log**", "expired or was revoked"] {
+        assert_eq!(rig.notices_with(text), 1, "{text}");
+    }
+    rig.minutes(30).await;
+    assert_eq!(rig.notices().len(), 3, "nothing twice, and no false alert");
+}
+
+/// A disk that is really full. Use it in one test only, because tests run at the same time. A limit inside `SQLite` would not do: it fails earlier than a disk.
+struct SmallDisk(tempfile::TempDir);
+
+impl SmallDisk {
+    /// `None` without `SMALL_DISK`, which names a small file system. See `docs/testing.md`.
+    fn new() -> Option<Self> {
+        let place = std::env::var_os("SMALL_DISK")?;
+        Some(Self(tempfile::tempdir_in(place).unwrap()))
+    }
+
+    fn fill(&self) {
+        let mut file = std::fs::File::create(self.0.path().join("ballast")).unwrap();
+        for size in [4096, 1] {
+            let mut written = 0;
+            while std::io::Write::write_all(&mut file, &vec![1; size]).is_ok() {
+                written += size;
+                assert!(written < 16 << 20, "SMALL_DISK is not small");
+            }
+        }
+    }
+
+    fn free(&self) {
+        std::fs::remove_file(self.0.path().join("ballast")).unwrap();
+    }
+
+    /// Lets the bot use this disk from now on. The disk is full from the next role change on.
+    fn hold(self: &Arc<Self>, rig: &mut Rig) {
+        let world = rig.fakes.world.clone();
+        let senders = Senders {
+            direct_messages: world.clone(),
+            mail: world.clone(),
+            roles: self.clone(),
+            officers: world,
+        };
+        let context = &mut rig.fakes.context;
+        context.store = Store::open(&self.0.path().join("bot.sqlite3")).unwrap();
+        let (store, clock) = (context.store.clone(), context.clock.clone());
+        context.outbound = Outbound::new(senders, false, store, clock);
+    }
+}
+
+impl RoleChanges for SmallDisk {
+    fn change(&self, _: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        self.fill();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_is_never_taken_for_success() {
+    let Some(disk) = SmallDisk::new().map(Arc::new) else {
+        return;
+    };
+    let mut rig = Rig::new(builders([])).await;
+    disk.hold(&mut rig);
+    let store = rig.fakes.context.store.clone();
+    let now = rig.fakes.clock.now();
+    rig.join(PERSON, &[]);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    let role = Id::new(MEMBER);
+    let asked = state::ask_for_help(&store, Id::new(7), role, "asked", now).await;
+    asked.unwrap();
+    let shape = state::Shape {
+        total: 1,
+        missing: vec![],
+    };
+    let list = state::question_list(&store, List::Launchpad, shape, now).await;
+    assert_eq!(list.unwrap(), Some(1));
+
+    // Without room for the next change.
+    state::clear_log(&store).await;
+    disk.fill();
+    state::next_unposted(&store, now).await.unwrap_err();
+    for action in ["yes:1", "no:1", "accept:launchpad:1", "forget:400"] {
+        rig.press(&officer(action)).await.unwrap_err();
+        let (_, text, private) = rig.last_response();
+        assert_eq!((text.as_str(), private), (messages::FAILED, true));
+    }
+    disk.free();
+    assert_eq!(rig.requests().await, ["help 400 open", "help 7 open"]);
+    let next = state::next_unposted(&store, now).await.unwrap();
+    assert_eq!(next.unwrap().person, Id::new(7));
+
+    // Full only after the role has changed.
+    state::clear_log(&store).await;
+    rig.press(&officer("yes:1")).await.unwrap_err();
+    let told = rig.last_edit();
+    assert!(told.text.contains("**Not saved.**"), "{}", told.text);
+    assert_eq!(buttons(&told), ["roles:yes:1", "roles:no:1"]);
+    disk.free();
+    rig.join(PERSON, &[MEMBER]);
+    rig.fakes.clock.advance(5 * 60);
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert!(rig.last_edit().text.contains("Nothing left to change"));
+
+    // More than the database file has room for, and only in the log so far.
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    state::clear_log(&store).await;
+    assert_eq!(logs.text(), "");
+    let write = "CREATE TABLE synthetic AS SELECT zeroblob(100000) AS x";
+    store.call(|db| db.execute_batch(write)).await.unwrap();
+    disk.fill();
+    state::clear_log(&store).await;
+    assert!(logs.text().contains("may stay in the database's log"));
 }
 
 // Registration.

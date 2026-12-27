@@ -86,7 +86,8 @@ fn request(row: &Row<'_>) -> rusqlite::Result<Request> {
     })
 }
 
-/// Ends a change of requests, for [`request`] to read.
+/// Ends a change of requests, for [`request`] to read. Commit it in a transaction: `query_row` hides
+/// it if saving fails.
 const RETURNING: &str = "RETURNING *, EXISTS (SELECT 1 FROM members
     WHERE members.discord_id = roles_requests.discord_id) AS linked";
 
@@ -435,17 +436,21 @@ pub async fn claim(
 ) -> Result<Option<Request>, Failure> {
     let claimed = store
         .call(move |db| {
-            db.query_row(
-                &format!(
+            let transaction = db.transaction()?;
+            let claimed = transaction
+                .query_row(
+                    &format!(
                     "UPDATE roles_requests SET status = 'claimed', officer_id = ?2, decided_at = ?3
                      WHERE id = ?1
                      AND (status = 'open' OR (status = 'claimed' AND decided_at <= ?3 - ?4))
                      {RETURNING}"
                 ),
-                params![id, stored(officer), now, CLAIM_SECONDS],
-                request,
-            )
-            .optional()
+                    params![id, stored(officer), now, CLAIM_SECONDS],
+                    request,
+                )
+                .optional()?;
+            transaction.commit()?;
+            Ok(claimed)
         })
         .await?;
     Ok(claimed)
@@ -519,19 +524,23 @@ pub async fn exists(store: &Store, id: i64) -> Result<bool, Failure> {
 pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Request>, Failure> {
     let next = store
         .call(move |db| {
-            db.query_row(
-                &format!(
-                    "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
+            let transaction = db.transaction()?;
+            let next = transaction
+                .query_row(
+                    &format!(
+                        "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
                         SELECT id FROM roles_requests
                         WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
                             tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
                         ORDER BY id LIMIT 1
                      ) {RETURNING}"
-                ),
-                [now],
-                request,
-            )
-            .optional()
+                    ),
+                    [now],
+                    request,
+                )
+                .optional()?;
+            transaction.commit()?;
+            Ok(next)
         })
         .await?;
     Ok(next)
@@ -809,13 +818,22 @@ pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, 
             transaction.pragma_update(None, "defer_foreign_keys", true)?;
             let forgotten = delete_person(&transaction, stored(person))?;
             transaction.commit()?;
-            // Otherwise the rows stay readable in the write-ahead log for a while. This can fail
-            // while a backup runs; the log is then cleared later.
-            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             Ok(forgotten)
         })
         .await?;
+    clear_log(store).await;
     Ok(forgotten)
+}
+
+/// Clears the write-ahead log, where deleted rows otherwise stay readable for a while. While a
+/// backup runs this does nothing, without an error, and the log is cleared later.
+pub async fn clear_log(store: &Store) {
+    let cleared = store
+        .call(|db| db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
+        .await;
+    if let Err(error) = cleared {
+        tracing::error!("deleted data may stay in the database's log for longer: {error}");
+    }
 }
 
 fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result<Forgotten> {

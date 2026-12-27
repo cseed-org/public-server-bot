@@ -135,6 +135,15 @@ pub fn try_again(request: &Request, problem: &str) -> Outgoing {
     message
 }
 
+/// The question again, because the decision could not be saved. Its role may have changed by then.
+pub fn not_saved(request: &Request, officer: Id<UserMarker>) -> Outgoing {
+    let problem = format!(
+        "**Not saved.** The bot could not record the decision by <@{officer}>. The role may \
+         already have changed, so check it in Discord. Press the button again in 5 minutes."
+    );
+    try_again(request, &problem)
+}
+
 pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {
     let mut message = text(format!(
         "**Problem: {}**\n{}.",

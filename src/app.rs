@@ -5,6 +5,7 @@ use crate::{
     discord::{self, Gateway, GatewayError, rest::Rest},
     features::{Context, Registry},
     health,
+    officer_channel::OfficerChannel,
     outbound::{self, NotSetUp, Outbound, Senders},
     store::Store,
 };
@@ -144,9 +145,15 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
         roles: discord.clone(),
         officers: discord.clone(),
     };
+    let mut outbound = Outbound::new(senders, config.practice_mode, store.clone(), clock.clone());
+    if let Some(channel) = registry.officer_channel {
+        let roles = registry.member_roles.clone();
+        let channel = OfficerChannel::new(channel, roles, discord.clone());
+        outbound = outbound.with_officer_channel(Arc::new(channel));
+    }
     Context {
         guild: config.guild_id,
-        outbound: Outbound::new(senders, config.practice_mode, store.clone(), clock.clone()),
+        outbound,
         store,
         clock,
         interactions: discord.clone(),

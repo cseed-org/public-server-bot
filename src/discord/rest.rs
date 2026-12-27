@@ -4,6 +4,7 @@ use crate::{
     Boxed,
     error::SendError,
     features::OFFICER_PERMISSIONS,
+    officer_channel::ChannelPrivacy,
     outbound::{
         DirectMessages, InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
         RoleChange, RoleChanges, ServerMembers, check_private,
@@ -222,7 +223,8 @@ impl Rest {
         self.own_id.get_or_try_init(read).await.copied()
     }
 
-    async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+    /// The server's roles as Discord sent them: the library drops permissions it does not know.
+    async fn roles(&self) -> Result<Vec<Value>, SendError> {
         let roles = self
             .client
             .roles(self.guild)
@@ -231,7 +233,54 @@ impl Rest {
             .text()
             .await
             .map_err(|_| UNREADABLE)?;
-        let roles: Vec<Value> = serde_json::from_str(&roles).map_err(|_| UNREADABLE)?;
+        serde_json::from_str(&roles).map_err(|_| UNREADABLE)
+    }
+
+    /// Fails if everyone, or someone with one of `hidden_from`, can see the officer channel, or if
+    /// that cannot be found out.
+    async fn check_officer_channel(&self, hidden_from: &[Id<RoleMarker>]) -> Result<(), SendError> {
+        let id = self.officer_channel.ok_or(NO_CHANNEL)?;
+        let channel = self
+            .client
+            .channel(id)
+            .await
+            .map_err(|error| send_error(&error))?
+            .text()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        let channel: Value = serde_json::from_str(&channel).map_err(|_| UNREADABLE)?;
+        let everyone = self.guild.to_string();
+        if channel["guild_id"] != everyone.as_str() {
+            return Err(SendError::Refused(
+                "the officer channel is not in this server",
+            ));
+        }
+        // Text and announcement channels. A thread, for example, has no settings of its own.
+        if channel["type"] != 0 && channel["type"] != 5 {
+            return Err(SendError::Refused(
+                "the officer channel is not a text channel",
+            ));
+        }
+        let overwrites = channel["permission_overwrites"]
+            .as_array()
+            .ok_or(UNREADABLE)?;
+        let roles = self.roles().await?;
+        let can_see = |role: &str| can_view(&roles, overwrites, &everyone, role).ok_or(UNREADABLE);
+        if can_see(&everyone)? {
+            return Err(SendError::Refused("everyone can see the officer channel"));
+        }
+        for role in hidden_from {
+            if can_see(&role.to_string())? {
+                return Err(SendError::Refused(
+                    "people with the Member role or a Launchpad role can see the officer channel",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+        let roles = self.roles().await?;
         let role = roles
             .iter()
             .find(|candidate| candidate["id"].as_str() == Some(role.to_string().as_str()))
@@ -287,6 +336,36 @@ impl Rest {
         }
         Ok(())
     }
+}
+
+/// Whether someone whose only role is `role` can see a channel, worked out as Discord documents it.
+/// `None` if something needed for that cannot be read. `everyone` is the role that all have.
+///
+/// This also covers people with several of the roles: if they can see it, one of the roles alone
+/// is enough. A category's settings do not count: Discord copies them to the channel if they apply.
+fn can_view(roles: &[Value], overwrites: &[Value], everyone: &str, role: &str) -> Option<bool> {
+    let bits = |value: &Value| value.as_str()?.parse::<u128>().ok();
+    let find = |all: &[Value], id: &str| all.iter().find(|one| one["id"] == id).cloned();
+    let base = bits(&find(roles, everyone)?["permissions"])?;
+    let Some(own) = find(roles, role) else {
+        // Nobody has a role that does not exist.
+        return Some(false);
+    };
+    let all = base | bits(&own["permissions"])?;
+    // Administrators see every channel, whatever its settings say.
+    if all & u128::from(Permissions::ADMINISTRATOR.bits()) != 0 {
+        return Some(true);
+    }
+    let view = u128::from(Permissions::VIEW_CHANNEL.bits());
+    let mut can = all & view != 0;
+    // First what the channel says about everyone, then about the role. Allowing beats denying.
+    for id in [everyone, role] {
+        if let Some(overwrite) = find(overwrites, id) {
+            can &= bits(&overwrite["deny"])? & view == 0;
+            can |= bits(&overwrite["allow"])? & view != 0;
+        }
+    }
+    Some(can)
 }
 
 const UNREADABLE: SendError = SendError::Temporary("Discord's answer could not be read");
@@ -365,6 +444,12 @@ impl OfficerNotices for Rest {
                 .map(drop)
                 .map_err(|error| send_error(&error))
         })
+    }
+}
+
+impl ChannelPrivacy for Rest {
+    fn check<'a>(&'a self, roles: &'a [Id<RoleMarker>]) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(self.check_officer_channel(roles))
     }
 }
 

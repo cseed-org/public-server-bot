@@ -50,6 +50,19 @@ impl Action {
     }
 }
 
+/// Tells the officer if what they pressed could not be saved. Nothing has happened by then.
+async fn told<T>(
+    press: &Interaction,
+    saved: Result<T, Failure>,
+    context: &Context,
+) -> Result<T, Failure> {
+    if saved.is_err() {
+        let answer = messages::private_text(messages::FAILED);
+        context.interactions.respond(press, &answer).await?;
+    }
+    saved
+}
+
 impl Roles {
     pub(super) async fn interaction(
         &self,
@@ -77,8 +90,8 @@ impl Roles {
             }
             Some(Action::Accept(list, question)) => {
                 let confirmed =
-                    state::confirm_list(&context.store, list, question, context.clock.now())
-                        .await?;
+                    state::confirm_list(&context.store, list, question, context.clock.now()).await;
+                let confirmed = told(press, confirmed, context).await?;
                 reply(if confirmed {
                     messages::replace(&format!(
                         "<@{who}> confirmed the shorter list. The bot checks it again."
@@ -94,7 +107,8 @@ impl Roles {
                 alerts.answered(service(list), &context.store).await?;
             }
             Some(Action::Forget(person)) => {
-                let forgotten = state::forget(&context.store, person).await?;
+                let forgotten = state::forget(&context.store, person).await;
+                let forgotten = told(press, forgotten, context).await?;
                 self.waiting().retain(|(waiting, _), _| *waiting != person);
                 let text = messages::forgotten(person, &forgotten, self.settings.channel);
                 reply(messages::replace(&text)).await?;
@@ -238,7 +252,8 @@ impl Roles {
     ) -> Result<(), Failure> {
         let store = &context.store;
         let now = context.clock.now();
-        let Some(request) = state::claim(store, id, officer, now).await? else {
+        let claimed = state::claim(store, id, officer, now).await;
+        let Some(request) = told(press, claimed, context).await? else {
             let answer =
                 messages::private_text("Another officer already handled this, or it was closed.");
             context.interactions.respond(press, &answer).await?;
@@ -264,12 +279,21 @@ impl Roles {
         let message = match result {
             Ok((decision, outcome)) => {
                 let text = format!("**{outcome}** by <@{officer}>.");
-                let finished = state::finish(store, id, decision, now).await?;
-                finished.then(|| messages::settled(&request, &text))
+                let finished = state::finish(store, id, decision, now).await;
+                finished.map(|done| done.then(|| messages::settled(&request, &text)))
             }
             Err(problem) => {
-                let released = state::release(store, id).await?;
-                released.then(|| messages::try_again(&request, &format!("Not done: {problem}.")))
+                let text = format!("Not done: {problem}.");
+                let released = state::release(store, id).await;
+                released.map(|done| done.then(|| messages::try_again(&request, &text)))
+            }
+        };
+        let message = match message {
+            Ok(message) => message,
+            Err(error) => {
+                let message = messages::not_saved(&request, officer);
+                context.interactions.edit(press, &message).await?;
+                return Err(error);
             }
         };
         if let Some(message) = message {
