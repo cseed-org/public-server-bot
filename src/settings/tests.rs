@@ -873,6 +873,21 @@ async fn an_answer_or_a_list_that_is_too_large_is_not_used() {
     }
 }
 
+/// The Discord library asks again and again after this answer, and never says so.
+#[tokio::test]
+async fn too_many_requests_to_discord_do_not_hold_up_practice_mode() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    follower.check_limit = Duration::from_millis(300);
+    let limited = ("guilds/200/roles", 429, json!({}));
+    rig.discord.answer(limited);
+    rig.save(1, json!({"practiceMode": true}));
+    let checked = tokio::time::timeout(Duration::from_secs(20), follower.check());
+    assert!(checked.await.expect("it waits for Discord"));
+    assert!(practice(&follower));
+    assert_eq!((follower.revision, &follower.refused), (0, &None));
+}
+
 /// Every check in Discord ends here.
 #[test]
 fn only_a_clear_no_from_discord_refuses() {

@@ -65,6 +65,10 @@ const LIST_MAX: u64 = 20;
 /// Many times what the largest settings need.
 const ANSWER_MAX: usize = 64 * 1024;
 
+/// The checks in Discord take a few seconds. But the Discord library waits as long as Discord says
+/// after too many requests, and turning practice mode on must not wait with it.
+const CHECK_LIMIT: Duration = Duration::from_secs(120);
+
 /// How many of those who can see the officer channel a refusal names. Discord takes 2000 characters.
 const NAMED: usize = 10;
 
@@ -372,6 +376,7 @@ pub struct Follower {
     told: String,
     /// The same for one that was only logged, because practice mode is on.
     rehearsed: String,
+    check_limit: Duration,
     /// The last trouble that was logged, so that each is logged once.
     logged: Option<String>,
 }
@@ -417,6 +422,7 @@ impl Follower {
             refused_key: String::new(),
             told,
             rehearsed: String::new(),
+            check_limit: CHECK_LIMIT,
             logged: None,
         })
     }
@@ -568,9 +574,12 @@ impl Follower {
                 if let Err(refused) = known.check(&chosen.over(&self.files)) {
                     return refused;
                 }
-                match check_discord(&chosen.over(&self.files), &config, &registry).await {
-                    Ok(()) => Answer::Good(chosen),
-                    Err(answer) => answer,
+                let files = chosen.over(&self.files);
+                let checks = check_discord(&files, &config, &registry);
+                match tokio::time::timeout(self.check_limit, checks).await {
+                    Ok(Ok(())) => Answer::Good(chosen),
+                    Ok(Err(answer)) => answer,
+                    Err(_) => Answer::Unclear("Discord took too long to check them"),
                 }
             }
         }
