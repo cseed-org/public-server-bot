@@ -12,12 +12,13 @@ pub mod privacy;
 
 use crate::{
     Boxed,
+    app::logging,
     clock::Clock,
     error::SendError,
     features::Context,
     outbound::{
         DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup, OfficerNotices,
-        Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers, check_private,
     },
     store::Store,
 };
@@ -25,16 +26,20 @@ use secrecy::{ExposeSecret as _, SecretString};
 use std::{
     collections::BTreeMap,
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
+use tracing::{Dispatch, Level, subscriber::DefaultGuard};
 use tracing_subscriber::fmt::MakeWriter;
 use twilight_model::{
     application::interaction::Interaction,
     guild::Member,
     http::interaction::InteractionResponse,
-    id::{Id, marker::UserMarker},
+    id::{
+        Id,
+        marker::{RoleMarker, UserMarker},
+    },
 };
 
 pub const BOT: u64 = 100;
@@ -160,6 +165,10 @@ impl MailSender for FakeWorld {
 }
 
 impl RoleChanges for FakeWorld {
+    fn check(&self, _: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        self.answer(())
+    }
+
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         self.record(Effect::Role(change))
     }
@@ -174,9 +183,12 @@ impl OfficerNotices for FakeWorld {
 impl InteractionReplies for FakeWorld {
     fn respond<'a>(
         &'a self,
-        _: &'a Interaction,
+        to: &'a Interaction,
         response: &'a InteractionResponse,
     ) -> Boxed<'a, Result<(), SendError>> {
+        if let Err(refused) = check_private(to, response) {
+            return Box::pin(async move { Err(refused) });
+        }
         self.record(Effect::Response(Box::new(response.clone())))
     }
 
@@ -276,6 +288,20 @@ impl Default for Fakes {
 pub struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl Logs {
+    /// Collects this thread's logs until the guard is dropped. Always collect with this: with
+    /// `tracing::subscriber::set_default` alone, a check of the logs can miss lines.
+    #[must_use]
+    pub fn collect(level: Level) -> (Self, DefaultGuard) {
+        // While only one collector exists, `tracing` turns a log line off for good if a thread
+        // that collects nothing reaches it first, such as another test's. So one more always exists.
+        static SECOND: LazyLock<Dispatch> =
+            LazyLock::new(|| Dispatch::new(logging(Level::DEBUG, io::sink)));
+        LazyLock::force(&SECOND);
+        let logs = Self::default();
+        let guard = tracing::subscriber::set_default(logging(level, logs.clone()));
+        (logs, guard)
+    }
+
     #[must_use]
     pub fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()

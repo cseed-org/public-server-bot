@@ -88,6 +88,8 @@ pub enum GatewayError {
     Silent,
     /// A feature's long-running job ended.
     TaskEnded,
+    /// The database thread ended. Only a restart brings it back.
+    DatabaseEnded,
 }
 
 impl fmt::Display for GatewayError {
@@ -99,6 +101,7 @@ impl fmt::Display for GatewayError {
             }
             Self::Silent => "nothing was heard from Discord for too long",
             Self::TaskEnded => "a background job stopped",
+            Self::DatabaseEnded => "the database stopped",
         })
     }
 }
@@ -240,6 +243,8 @@ pub async fn run(
         bot: None,
         guild_available: false,
     };
+    let store = context.store.clone();
+    let mut database_works = true;
     let mut dispatcher = Dispatcher::start(features, context);
     let mut healthy = false;
     let mut heard = Instant::now();
@@ -254,12 +259,18 @@ pub async fn run(
                 close(&mut shard).await;
                 break Ok(());
             }
+            () = store.ended() => break Err(GatewayError::DatabaseEnded),
             () = dispatcher.task_ended() => break Err(GatewayError::TaskEnded),
             _ = tick.tick() => {
                 ticked = true;
                 if heard.elapsed() >= gateway.silence_limit {
                     break Err(GatewayError::Silent);
                 }
+                let works = store.is_working().await;
+                if database_works && !works {
+                    tracing::error!("the database does not answer");
+                }
+                database_works = works;
             }
             item = shard.next() => match item {
                 None => break Err(GatewayError::Refused),
@@ -282,7 +293,8 @@ pub async fn run(
                 Some(Err(error)) => tracing::warn!("{}", describe(&error)),
             },
         }
-        let now_healthy = shard.state().is_identified() && session.guild_available;
+        let now_healthy =
+            shard.state().is_identified() && session.guild_available && database_works;
         if ticked || now_healthy != healthy {
             healthy = now_healthy;
             record_health(gateway, healthy);

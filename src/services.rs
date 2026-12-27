@@ -62,3 +62,22 @@ impl Services {
         self.fakes.as_ref().map(|fakes| fakes.discord_host.as_str())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_replaced_service_gets_another_address() {
+        let services = Services {
+            fakes: Some(FakeAddresses {
+                gateway_url: String::new(),
+                discord_host: String::new(),
+                urls: vec![("https://one.example".into(), "http://127.0.0.1:1".into())],
+            }),
+            ..Services::default()
+        };
+        assert_eq!(services.url("https://one.example"), "http://127.0.0.1:1");
+        assert_eq!(services.url("https://two.example"), "https://two.example");
+    }
+}
