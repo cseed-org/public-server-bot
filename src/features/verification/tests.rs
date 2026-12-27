@@ -820,16 +820,115 @@ async fn a_right_code_clears_the_wrong_ones() {
     let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
     bot.code(PERSON, wrong(&code)).await;
     bot.code(PERSON, &code).await;
-    let counted = "SELECT count(*) FROM verification_failures
-         WHERE cleared = 0 OR address_hash IS NOT NULL";
+    let counted = "SELECT count(*) FROM verification_failures WHERE cleared = 0";
     assert_eq!(bot.number(counted).await, 0);
     // The officers' alert about a day's wrong codes still sees it.
     let rows = "SELECT count(*) FROM verification_failures";
     assert_eq!(bot.number(rows).await, 1);
     let mut bot = bot;
-    bot.fakes.clock.advance(DAY);
+    bot.fakes.clock.advance(30 * DAY);
     bot.round().await;
     assert_eq!(bot.number(rows).await, 0);
+}
+
+/// Several people try the same address while its owner verifies. They see what they would see
+/// with any other address.
+#[tokio::test]
+async fn verifying_changes_no_answer_to_others() {
+    let texts = feature().0.texts.clone();
+    let mut all = Vec::new();
+    for address in [EMAIL, UNKNOWN] {
+        let bot = Bot::new();
+        let mut seen = Vec::new();
+        for n in 0..5 {
+            let who = 1000 + n;
+            bot.fakes.world.join(member(who, &[]));
+            if n == 3 {
+                let owner = bot.email(PERSON, address).await;
+                if let Some((_, code)) = mailed(&owner) {
+                    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+                }
+            }
+            if n == 2 || n == 4 {
+                bot.fakes.clock.advance(DAY);
+            }
+            seen.push(answer(&bot.email(who, address).await).text.clone());
+            for _ in 0..5 {
+                seen.push(answer(&bot.code(who, "not it").await).text.clone());
+            }
+        }
+        assert!(seen.contains(&texts.address_limit));
+        all.push(seen);
+    }
+    assert_eq!(all[0], all[1]);
+}
+
+/// The same when the owner had typed a wrong code too.
+#[tokio::test]
+async fn the_owners_own_wrong_code_still_counts_for_the_address() {
+    for address in [EMAIL, UNKNOWN] {
+        let bot = Bot::new();
+        let parsed = address::Address::parse(address).unwrap();
+        let hash = bot.feature.0.keys.address_hash(&parsed);
+        // Three people with six each count as 18.
+        let others = move |db: &mut rusqlite::Connection| {
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 17)
+                 INSERT INTO verification_failures (at, discord_id, address_hash)
+                 SELECT 1800000000, 501 + i % 3, ?1 FROM n",
+                [hash],
+            )
+        };
+        bot.fakes.context.store.call(others).await.unwrap();
+        let owner = bot.email(PERSON, address).await;
+        bot.code(PERSON, "not it").await;
+        if let Some((_, code)) = mailed(&owner) {
+            assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+        }
+        bot.fakes.world.join(member(401, &[]));
+        bot.email(401, address).await;
+        let twentieth = bot.code(401, "not it").await;
+        let texts = &bot.feature.0.texts;
+        assert_eq!(
+            answer(&twentieth).text,
+            texts.wrong_code.replace("{left}", "4")
+        );
+        let next = bot.code(401, "not it").await;
+        assert_eq!(answer(&next).text, texts.locked, "{address}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_counts_for_exactly_a_day() {
+    for (who, places) in [(PERSON, 40), (YOUNG, 20)] {
+        let bot = Bot::new();
+        bot.fakes.world.join(member(who, &[]));
+        fill(&bot, places).await;
+        bot.fakes.clock.advance(DAY - 60);
+        let texts = &bot.feature.0.texts;
+        assert_eq!(answer(&bot.email(who, EMAIL).await).text, texts.capacity);
+        bot.fakes.clock.advance(60);
+        assert_eq!(answer(&bot.email(who, EMAIL).await).text, texts.code_sent);
+    }
+}
+
+#[tokio::test]
+async fn officers_hear_when_several_accounts_use_up_an_address() {
+    for address in [EMAIL, UNKNOWN] {
+        let bot = Bot::new();
+        for who in 501..=505 {
+            bot.fakes.world.join(member(who, &[]));
+            let seen = bot.email(who, address).await;
+            let told = notices(&seen);
+            if who < 505 {
+                assert_eq!(told, [""; 0]);
+                continue;
+            }
+            assert_eq!(answer(&seen).text, bot.feature.0.texts.address_limit);
+            assert_eq!(told.len(), 1);
+            assert!(told[0].starts_with("Several Discord accounts"), "{told:?}");
+        }
+    }
 }
 
 #[tokio::test]

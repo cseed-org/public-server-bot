@@ -299,7 +299,7 @@ pub(super) fn enter(
     // Nobody was sent the code of an unknown address, so guessing it is as wrong as any other.
     let entry = if let (true, Some(membership)) = (right, membership) {
         tx.execute("DELETE FROM verification_codes WHERE id = ?1", [&request])?;
-        link(&tx, who, &membership, &address_hash, now)?
+        link(&tx, who, &membership, now)?
     } else {
         tx.execute(
             "INSERT INTO verification_failures (at, discord_id, address_hash)
@@ -318,13 +318,7 @@ pub(super) fn enter(
 }
 
 /// Links the account and records that it is owed the role, so that a restart cannot lose it.
-fn link(
-    tx: &Transaction<'_>,
-    who: Person,
-    membership: &str,
-    address_hash: &[u8],
-    now: i64,
-) -> rusqlite::Result<Entry> {
+fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqlite::Result<Entry> {
     let owner: Option<i64> = tx
         .query_row(
             "SELECT discord_id FROM members WHERE membership_id = ?1",
@@ -349,15 +343,11 @@ fn link(
         if added == 0 {
             return Ok(Entry::OtherAccount(None));
         }
-        // Only now, and only this address and this person. Otherwise a member could guess at
-        // someone else's address, clear the count with their own, and go on.
+        // Only now, and only for this person. For the address, every wrong code counts for 30 days,
+        // whoever verifies.
         tx.execute(
             "UPDATE verification_failures SET cleared = 1 WHERE discord_id = ?1",
             [sql(who)],
-        )?;
-        tx.execute(
-            "UPDATE verification_failures SET address_hash = NULL WHERE address_hash = ?1",
-            [address_hash],
         )?;
     }
     tx.execute(

@@ -49,14 +49,13 @@ CREATE TABLE verification_codes (
 
 CREATE INDEX verification_codes_by_person ON verification_codes (discord_id);
 
--- Every wrong code. It counts for the person until they verify, and for the address until its
--- owner verifies or 30 days have passed.
+-- Every wrong code. It counts for the person until they verify, and for the address for 30 days.
 CREATE TABLE verification_failures (
     id INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
     discord_id INTEGER NOT NULL,
     address_hash BLOB,
-    -- 1 once the person verified. The row can still count for someone else's address.
+    -- 1 once the person verified. The row can still count for the address.
     cleared INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
