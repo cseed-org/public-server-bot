@@ -34,10 +34,10 @@ Lost access to your school address? Press **Can't use that address**. For anythi
 That doesn't look like a school address. Please use the one you joined cseed with, ending in @uw.edu or @cs.washington.edu.
 
 === cooldown ===
-You asked for a code less than a minute ago. Please wait a moment and try again. The last code you were sent still works.
+You asked for a code less than a minute ago. Please wait a moment and try again. If you still have tries left, your last code works.
 
 === person_limit ===
-You've asked for 3 codes today, which is the most I can send you in a day. The last one works for 10 minutes. You can try again tomorrow, or press **Get help**.
+You've asked for 3 codes today, which is the most I can send you in a day. If you still have tries left, the last one works until 10 minutes after it was sent. You can try again tomorrow, or press **Get help**.
 
 === address_limit ===
 Too many codes have been requested for that address lately, so I can't send another one. Press **Get help** and an officer will sort it out.
@@ -46,13 +46,13 @@ Too many codes have been requested for that address lately, so I can't send anot
 There have been too many wrong codes, so I can't check any more for you. Press **Get help** and an officer will sort it out.
 
 === capacity ===
-I've sent all the emails I can for today. Please try again tomorrow, or press **Get help**.
+I can't send you a code today. Please try again tomorrow, or press **Get help**.
 
 === wrong_code ===
 That code isn't right. Tries left: {left}. Please check it and press **Enter code** again. Only the newest code works.
 
 === out_of_tries ===
-That code isn't right, and it was the last try. Press **Resend code** to start again.
+That code isn't right, and it was the last try. Wait a minute, then press **Resend code**.
 
 === no_code ===
 There's no code waiting for you. Codes last 10 minutes and work once. Press **Resend code** to get another one.

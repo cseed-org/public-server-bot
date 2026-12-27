@@ -1779,6 +1779,22 @@ async fn someone_linked_without_the_role_can_ask_for_a_new_code() {
 }
 
 #[tokio::test]
+async fn after_the_last_try_nobody_is_told_that_the_code_still_works() {
+    let bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    for _ in 0..5 {
+        bot.code(PERSON, wrong(&code)).await;
+    }
+    let early = bot.email(PERSON, EMAIL).await;
+    let texts = &bot.feature.0.texts;
+    assert_eq!(answer(&early).text, texts.cooldown);
+    // The code may have no tries left, so both of these must say so.
+    for text in [&texts.cooldown, &texts.person_limit] {
+        assert!(text.contains("If you still have tries left"), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn emails_that_were_refused_do_not_use_up_the_day() {
     let mut bot = Bot::new();
     bot.break_mail(SendError::Refused("synthetic"));
