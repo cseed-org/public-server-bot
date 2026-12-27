@@ -6,43 +6,115 @@ use crate::{
     features::OFFICER_PERMISSIONS,
     outbound::{
         DirectMessages, InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
-        RoleChange, RoleChanges, ServerMembers,
+        RoleChange, RoleChanges, ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
     application::{command::Command, interaction::Interaction},
     channel::message::AllowedMentions,
     guild::{Member, Permissions},
-    http::interaction::InteractionResponse,
+    http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
-/// The bot never gives out a role with any of these, whatever its settings say.
-const POWERS: Permissions = Permissions::ADMINISTRATOR
-    .union(Permissions::MANAGE_GUILD)
-    .union(Permissions::MANAGE_ROLES)
-    .union(Permissions::MANAGE_CHANNELS)
-    .union(Permissions::MANAGE_WEBHOOKS)
-    .union(Permissions::KICK_MEMBERS)
-    .union(Permissions::BAN_MEMBERS)
-    .union(Permissions::MODERATE_MEMBERS)
-    .union(Permissions::MANAGE_MESSAGES)
-    .union(Permissions::MANAGE_THREADS)
-    .union(Permissions::MENTION_EVERYONE)
-    .union(Permissions::MANAGE_NICKNAMES)
-    .union(Permissions::MANAGE_GUILD_EXPRESSIONS)
-    .union(Permissions::MANAGE_EVENTS)
-    .union(Permissions::MUTE_MEMBERS)
-    .union(Permissions::DEAFEN_MEMBERS)
-    .union(Permissions::MOVE_MEMBERS)
-    .union(Permissions::VIEW_AUDIT_LOG);
+/// What a role that the bot gives out may allow: taking part, and nothing that acts on others.
+/// Everything else is refused, whatever the settings say, and so is a permission that Discord
+/// adds later.
+const ALLOWED: Permissions = Permissions::CREATE_INVITE
+    .union(Permissions::ADD_REACTIONS)
+    .union(Permissions::STREAM)
+    .union(Permissions::VIEW_CHANNEL)
+    .union(Permissions::SEND_MESSAGES)
+    .union(Permissions::SEND_TTS_MESSAGES)
+    .union(Permissions::EMBED_LINKS)
+    .union(Permissions::ATTACH_FILES)
+    .union(Permissions::READ_MESSAGE_HISTORY)
+    .union(Permissions::USE_EXTERNAL_EMOJIS)
+    .union(Permissions::CONNECT)
+    .union(Permissions::SPEAK)
+    .union(Permissions::USE_VAD)
+    .union(Permissions::CHANGE_NICKNAME)
+    .union(Permissions::USE_SLASH_COMMANDS)
+    .union(Permissions::REQUEST_TO_SPEAK)
+    .union(Permissions::CREATE_PUBLIC_THREADS)
+    .union(Permissions::CREATE_PRIVATE_THREADS)
+    .union(Permissions::USE_EXTERNAL_STICKERS)
+    .union(Permissions::SEND_MESSAGES_IN_THREADS)
+    .union(Permissions::USE_EMBEDDED_ACTIVITIES)
+    .union(Permissions::USE_SOUNDBOARD)
+    .union(Permissions::USE_EXTERNAL_SOUNDS)
+    .union(Permissions::SEND_VOICE_MESSAGES)
+    .union(Permissions::SEND_POLLS)
+    .union(Permissions::USE_EXTERNAL_APPS);
+
+/// Names the kinds of refused permissions, so that an officer can fix the role.
+const REFUSED: [(Permissions, &str); 6] = [
+    (
+        Permissions::ADMINISTRATOR,
+        "the role has the Administrator permission",
+    ),
+    (
+        Permissions::MANAGE_GUILD
+            .union(Permissions::MANAGE_ROLES)
+            .union(Permissions::MANAGE_CHANNELS)
+            .union(Permissions::MANAGE_WEBHOOKS)
+            .union(Permissions::VIEW_AUDIT_LOG)
+            .union(Permissions::VIEW_GUILD_INSIGHTS)
+            .union(Permissions::VIEW_CREATOR_MONETIZATION_ANALYTICS),
+        "the role can manage the server, its roles, channels or webhooks, or see its audit log or \
+         insights",
+    ),
+    (
+        Permissions::KICK_MEMBERS
+            .union(Permissions::BAN_MEMBERS)
+            .union(Permissions::MODERATE_MEMBERS)
+            .union(Permissions::MANAGE_NICKNAMES),
+        "the role can kick, ban, time out or rename members",
+    ),
+    (
+        Permissions::MANAGE_MESSAGES
+            .union(Permissions::MANAGE_THREADS)
+            .union(Permissions::PIN_MESSAGES)
+            .union(Permissions::BYPASS_SLOWMODE)
+            .union(Permissions::MENTION_EVERYONE),
+        "the role can manage or pin messages, manage threads, bypass slowmode or mention everyone",
+    ),
+    (
+        Permissions::MUTE_MEMBERS
+            .union(Permissions::DEAFEN_MEMBERS)
+            .union(Permissions::MOVE_MEMBERS)
+            .union(Permissions::PRIORITY_SPEAKER),
+        "the role can mute, deafen or move members, or is a priority speaker",
+    ),
+    (
+        Permissions::MANAGE_EVENTS
+            .union(Permissions::CREATE_EVENTS)
+            .union(Permissions::MANAGE_GUILD_EXPRESSIONS)
+            .union(Permissions::CREATE_GUILD_EXPRESSIONS),
+        "the role can create or manage events, emoji, stickers or sounds",
+    ),
+];
+
+/// `None` when a role with these permissions may be given out. Takes the raw number, because the
+/// library drops permissions that it does not know.
+fn refusal(permissions: u64) -> Option<&'static str> {
+    if permissions & !ALLOWED.bits() == 0 {
+        return None;
+    }
+    let known = REFUSED
+        .iter()
+        .find(|(kind, _)| permissions & kind.bits() != 0);
+    Some(known.map_or(UNKNOWN_PERMISSION, |(_, reason)| reason))
+}
+
+const UNKNOWN_PERMISSION: &str = "the role has a permission that this bot does not know";
 
 #[derive(Debug)]
 pub struct Rest {
@@ -156,17 +228,25 @@ impl Rest {
             .roles(self.guild)
             .await
             .map_err(|error| send_error(&error))?
-            .models()
+            .text()
             .await
             .map_err(|_| UNREADABLE)?;
+        let roles: Vec<Value> = serde_json::from_str(&roles).map_err(|_| UNREADABLE)?;
         let role = roles
             .iter()
-            .find(|candidate| candidate.id == role)
+            .find(|candidate| candidate["id"].as_str() == Some(role.to_string().as_str()))
             .ok_or(SendError::Refused("the role does not exist"))?;
-        if role.managed || role.permissions.intersects(POWERS) {
+        if role["managed"] != false {
             return Err(SendError::Refused(
-                "the role has admin or moderation powers, or is managed",
+                "the role is managed by Discord or an integration",
             ));
+        }
+        let permissions = role["permissions"]
+            .as_str()
+            .and_then(|raw| raw.parse().ok());
+        // A number too large to read holds a permission from the future.
+        if let Some(reason) = permissions.map_or(Some(UNKNOWN_PERMISSION), refusal) {
+            return Err(SendError::Refused(reason));
         }
         let bot = self
             .fetch(self.own_id().await?)
@@ -175,16 +255,29 @@ impl Rest {
         // Everyone has the role that shares the server's ID.
         let own: Vec<_> = roles
             .iter()
-            .filter(|role| bot.roles.contains(&role.id) || role.id == self.guild.cast())
+            .filter(|role| {
+                let id = role["id"].as_str().and_then(|id| id.parse().ok());
+                id.is_some_and(|id| bot.roles.contains(&id) || id == self.guild.cast())
+            })
             .collect();
-        let able = Permissions::ADMINISTRATOR.union(Permissions::MANAGE_ROLES);
-        if !own.iter().any(|role| role.permissions.intersects(able)) {
+        let able = (Permissions::ADMINISTRATOR | Permissions::MANAGE_ROLES).bits();
+        let is_able = own.iter().any(|role| {
+            let permissions = role["permissions"].as_str();
+            let bits = permissions.and_then(|raw| raw.parse::<u128>().ok());
+            bits.is_some_and(|bits| bits & u128::from(able) != 0)
+        });
+        if !is_able {
             return Err(SendError::Refused(
                 "the bot lacks the Manage Roles permission",
             ));
         }
         // At the same position, Discord ranks the older role higher. Treat that as too high.
-        if own.iter().all(|own| own.position <= role.position) {
+        let position = role["position"].as_i64().ok_or(UNREADABLE)?;
+        let highest = own
+            .iter()
+            .filter_map(|role| role["position"].as_i64())
+            .max();
+        if highest <= Some(position) {
             return Err(SendError::Refused(
                 "the role is not below the bot's highest role",
             ));
@@ -273,6 +366,10 @@ impl OfficerNotices for Rest {
 }
 
 impl RoleChanges for Rest {
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(self.check_role(role))
+    }
+
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         Box::pin(async move {
             let RoleChange { member, role, .. } = change;
@@ -293,10 +390,6 @@ impl RoleChanges for Rest {
             };
             result.map(drop).map_err(|error| send_error(&error))
         })
-    }
-
-    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
-        Box::pin(self.check_role(role))
     }
 }
 
@@ -336,9 +429,17 @@ impl InteractionReplies for Rest {
         response: &'a InteractionResponse,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
+            check_private(to, response)?;
+            // Unlike for other messages, the library does not add the client's default here.
+            let mut response = response.clone();
+            if let Some(data) = &mut response.data
+                && response.kind != InteractionResponseType::Modal
+            {
+                data.allowed_mentions = Some(AllowedMentions::default());
+            }
             self.client
                 .interaction(to.application_id)
-                .create_response(to.id, &to.token, response)
+                .create_response(to.id, &to.token, &response)
                 .await
                 .map(drop)
                 .map_err(|error| send_error(&error))

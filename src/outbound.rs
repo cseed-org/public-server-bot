@@ -16,9 +16,9 @@ use std::{
 };
 use twilight_model::{
     application::interaction::Interaction,
-    channel::message::Component,
+    channel::message::{Component, MessageFlags},
     guild::Member,
-    http::interaction::InteractionResponse,
+    http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
         Id,
         marker::{MessageMarker, RoleMarker, UserMarker},
@@ -146,7 +146,7 @@ pub trait ServerMembers: Send + Sync {
 }
 
 /// Answers a button or form. These also work in practice mode, because only the person who
-/// pressed sees them. A feature must make them private in a server channel.
+/// pressed sees them: in a server channel, a new message must be private, or it is refused.
 pub trait InteractionReplies: Send + Sync {
     /// The first response, due within 3 seconds.
     fn respond<'a>(
@@ -160,6 +160,30 @@ pub trait InteractionReplies: Send + Sync {
         to: &'a Interaction,
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>>;
+}
+
+/// Refuses a first response that would post a message for everyone in a server channel. Discord
+/// decides from the first response whether later edits are private too.
+pub(crate) fn check_private(
+    to: &Interaction,
+    response: &InteractionResponse,
+) -> Result<(), SendError> {
+    let new_message = matches!(
+        response.kind,
+        InteractionResponseType::ChannelMessageWithSource
+            | InteractionResponseType::DeferredChannelMessageWithSource
+    );
+    let private = response
+        .data
+        .as_ref()
+        .and_then(|data| data.flags)
+        .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
+    if new_message && to.guild_id.is_some() && !private {
+        return Err(SendError::Refused(
+            "a response in a server channel must be private",
+        ));
+    }
+    Ok(())
 }
 
 /// Stands in for a service that no feature has set up.
@@ -231,6 +255,16 @@ impl Outbound {
             practice_mode,
             store,
             clock,
+        }
+    }
+
+    /// Says in practice mode what would go wrong for real. It only reads.
+    async fn rehearse(&self, change: RoleChange) {
+        if self.practice_mode
+            && change.action == RoleAction::Add
+            && let Err(error) = self.senders.roles.check(change.role).await
+        {
+            tracing::warn!("practice mode: this role would not be given: {error}");
         }
     }
 
@@ -318,6 +352,7 @@ impl Outbound {
     /// Changes a role and records it in `role_log`, before and after.
     pub async fn change_role(&self, change: RoleChange) -> Result<Sent, SendError> {
         let id = self.log_role_change(change).await?;
+        self.rehearse(change).await;
         let result = self
             .send("a role change", || self.senders.roles.change(change))
             .await;

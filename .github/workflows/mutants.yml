@@ -6,7 +6,6 @@ on:
   schedule:
     - cron: '13 9 * * 0'
   workflow_dispatch:
-  pull_request: # TEMPORARY: one run to read the first report
 
 permissions:
   contents: read
@@ -17,9 +16,14 @@ concurrency:
 
 jobs:
   mutants:
-    name: cargo-mutants
+    name: cargo-mutants (${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each shard takes its own part of the changes. Keep the number in --shard equal.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,14 +41,41 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/mutants"
           find "$RUNNER_TEMP/mutants" -name cargo-mutants -type f -exec cp {} ~/.cargo/bin/ \;
       - name: Break the code and run the tests
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           status=0
-          cargo mutants --jobs 3 --timeout 90 --exclude 'src/testing/**' -- --locked || status=$?
-          {
-            echo "## Changes that no test noticed"
-            echo '```text'
-            cat mutants.out/missed.txt mutants.out/timeout.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          cargo mutants --shard "$SHARD/8" --jobs 2 --timeout 90 --exclude 'src/testing/**' -- --locked || status=$?
           # 2: some were missed. 3: some ran out of time. Anything else is a broken run.
           case "$status" in 0 | 2 | 3) ;; *) exit "$status" ;; esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            mutants.out/caught.txt
+            mutants.out/missed.txt
+            mutants.out/timeout.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  report:
+    name: mutation report
+    needs: mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-*
+      - name: Join the shards' results
+        run: |
+          {
+            echo "## $(cat mutants-*/caught.txt | wc -l) changes noticed, $(cat mutants-*/missed.txt | wc -l) missed"
+            echo '```text'
+            sort mutants-*/missed.txt
+            echo '```'
+            echo "### Ran out of time, which also counts as noticed"
+            echo '```text'
+            sort mutants-*/timeout.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

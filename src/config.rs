@@ -256,6 +256,15 @@ mod tests {
         }
     }
 
+    /// A typo must not be ignored: the bot would start with a setting that nobody chose.
+    #[test]
+    fn one_bad_setting_stops_the_start() {
+        for setting in [("PRACTICE_MODE", "no"), ("LOG_LEVEL", "loud")] {
+            let error = load_with(&[setting]).unwrap_err().to_string();
+            assert!(error.contains(setting.0), "{error}");
+        }
+    }
+
     #[test]
     fn debug_hides_the_token() {
         let shown = format!("{:?}", load_with(&[]).unwrap());

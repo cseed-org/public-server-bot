@@ -1,6 +1,6 @@
 //! Runs the real program. None of these runs reaches the network.
 
-use public_server_bot::{health, testing::TOKEN};
+use public_server_bot::{app, health, privacy_check, testing::TOKEN};
 use std::{
     path::Path,
     process::{Command, Output},
@@ -54,4 +54,35 @@ fn an_unusable_database_stops_the_start() {
     let text = stderr(&output);
     assert!(text.contains("cannot open the database"), "{text}");
     assert!(!text.contains(TOKEN), "{text}");
+}
+
+/// Tells this test program to crash instead of testing, after one program's own start.
+const CRASH: &str = "TEST_CRASH_AFTER";
+
+#[tokio::test]
+async fn a_crash_logs_only_its_place() {
+    const PRIVATE: &str = "private-words";
+    let nothing = |_: &str| None;
+    match std::env::var(CRASH).as_deref() {
+        Ok("bot") => drop(app::main(Some("healthcheck"), &nothing).await),
+        Ok("privacy_check") => drop(privacy_check::main(&nothing).await),
+        _ => {
+            for program in ["bot", "privacy_check"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "a_crash_logs_only_its_place", "--nocapture"])
+                    .env(CRASH, program)
+                    .output()
+                    .unwrap();
+                let text = stderr(&output) + &String::from_utf8(output.stdout).unwrap();
+                assert!(
+                    text.contains("the program crashed at tests/bot.rs:"),
+                    "{text}"
+                );
+                assert!(!text.contains(PRIVATE), "{text}");
+            }
+            return;
+        }
+    }
+    let crashed = tokio::spawn(async { panic!("{PRIVATE}") });
+    assert!(crashed.await.is_err());
 }

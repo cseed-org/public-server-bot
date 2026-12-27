@@ -3,7 +3,10 @@
 use crate::{error::Failure, features};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use std::{fmt, path::Path, thread, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time,
+};
 
 /// Numbered by position. Add to the end and never edit an old one.
 const BASE: &[&str] = &[include_str!("../migrations/0001_base.sql")];
@@ -12,6 +15,9 @@ const BASE: &[&str] = &[include_str!("../migrations/0001_base.sql")];
 const APPLICATION_ID: i32 = 0x6362_6f74;
 
 const QUEUE: usize = 64;
+
+/// The gateway loop waits this long for the health query, so it must stay far below a heartbeat.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// A feature's name and its migrations. Each feature has its own numbering, so branches that
 /// add migrations to different features cannot collide.
@@ -80,6 +86,21 @@ impl Store {
             })
             .map_err(|_| StoreError::Stopped)?;
         Ok(Self { jobs })
+    }
+
+    /// Resolves when the database thread has ended, which only a job that panics can cause.
+    pub async fn ended(&self) {
+        self.jobs.closed().await;
+    }
+
+    /// Whether the database answers a small query in time.
+    pub async fn is_working(&self) -> bool {
+        let query = self.call(|db| {
+            db.query_row("SELECT max(at) FROM identifies", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+        });
+        matches!(time::timeout(ANSWER_LIMIT, query).await, Ok(Ok(_)))
     }
 
     /// Runs `work` on the database thread. Keep it short, and use a transaction for several
