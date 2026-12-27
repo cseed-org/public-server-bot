@@ -66,9 +66,12 @@ const LIST_MAX: u64 = 20;
 /// Many times what the largest settings need.
 const ANSWER_MAX: usize = 64 * 1024;
 
-/// The checks in Discord take a few seconds. But the Discord library waits as long as Discord says
-/// after too many requests, and turning practice mode on must not wait with it.
-const CHECK_LIMIT: Duration = Duration::from_secs(120);
+/// The checks in Discord and a notice to officers take a few seconds each. But the Discord library
+/// waits as long as Discord says after too many requests, and turning practice mode on must not wait
+/// with it.
+const DISCORD_LIMIT: Duration = Duration::from_secs(120);
+
+const TOO_SLOW: SendError = SendError::Temporary("Discord took too long");
 
 /// How many of the roles that can see the officer channel a refusal names. Discord takes 2000
 /// characters.
@@ -378,7 +381,7 @@ pub struct Follower {
     told: String,
     /// The same for one that was only logged, because practice mode is on.
     rehearsed: String,
-    check_limit: Duration,
+    discord_limit: Duration,
     /// The last report that the dashboard took.
     reported: Option<Value>,
     report_failed: bool,
@@ -427,7 +430,7 @@ impl Follower {
             refused_key: String::new(),
             told,
             rehearsed: String::new(),
-            check_limit: CHECK_LIMIT,
+            discord_limit: DISCORD_LIMIT,
             reported: None,
             report_failed: false,
             logged: None,
@@ -587,7 +590,7 @@ impl Follower {
                 }
                 let files = chosen.over(&self.files);
                 let checks = check_discord(&files, &config, &registry);
-                match tokio::time::timeout(self.check_limit, checks).await {
+                match tokio::time::timeout(self.discord_limit, checks).await {
                     Ok(Ok(())) => Answer::Good(chosen),
                     Ok(Err(answer)) => answer,
                     Err(_) => Answer::Unclear("Discord took too long to check them"),
@@ -625,11 +628,10 @@ impl Follower {
         if key == self.told || key == self.rehearsed {
             return false;
         }
-        match context
-            .outbound
-            .officer_notice(&notice(*revision, refusal))
-            .await
-        {
+        let notice = notice(*revision, refusal);
+        let telling = context.outbound.officer_notice(&notice);
+        let told = tokio::time::timeout(self.discord_limit, telling).await;
+        match told.unwrap_or(Err(TOO_SLOW)) {
             Ok(Sent::Yes) => {}
             Ok(Sent::Practice) => {
                 self.rehearsed = key;

@@ -880,7 +880,7 @@ async fn an_answer_or_a_list_that_is_too_large_is_not_used() {
 async fn too_many_requests_to_discord_do_not_hold_up_practice_mode() {
     let rig = Rig::new(OFF).await;
     let mut follower = rig.follower().await;
-    follower.check_limit = Duration::from_millis(300);
+    follower.discord_limit = Duration::from_millis(300);
     let limited = ("guilds/200/roles", 429, json!({}));
     rig.discord.answer(limited);
     rig.save(1, json!({"practiceMode": true}));
@@ -1100,4 +1100,21 @@ async fn a_mix_up_in_practice_mode_can_be_corrected() {
         assert!(follower.check().await, "{:?}", follower.refused);
         assert!(!practice(&follower));
     }
+}
+
+/// The bot asks the dashboard again only after it tried to tell officers.
+#[tokio::test]
+async fn a_notice_that_gets_no_answer_does_not_hold_up_the_rest() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    follower.discord_limit = Duration::from_millis(300);
+    rig.save(1, json!({"memberRoleId": POWERFUL.to_string()}));
+    follower.check().await;
+    let fakes = Fakes::new();
+    *fakes.world.officers_wait.lock().unwrap() = true;
+    let told = tokio::time::timeout(Duration::from_secs(20), follower.tell(&fakes.context));
+    assert!(told.await.expect("it waits for Discord"), "not told yet");
+    *fakes.world.officers_wait.lock().unwrap() = false;
+    assert!(!follower.tell(&fakes.context).await);
+    assert_eq!(officer_notices(&fakes), 1);
 }
