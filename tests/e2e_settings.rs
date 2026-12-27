@@ -268,3 +268,21 @@ async fn saved_settings_without_a_dashboard_keep_the_bot_in_practice_mode() {
     assert!(!app.is_healthy());
     app.stop().await;
 }
+
+/// Members may still have it, although the files no longer name it.
+#[tokio::test]
+async fn a_role_that_the_files_named_before_never_makes_an_officer() {
+    let dashboard = dashboard().await;
+    let mut setup = setup(&dashboard);
+    let mentor = NEW_MENTOR.to_string();
+    // Nobody is a mentor, so the role log does not know this role.
+    let named = ("ROLES_MENTOR_ID", mentor.clone());
+    setup.settings.push(named);
+    let mut app = TestApp::start(setup).await;
+    app.restart_with("ROLES_MENTOR_ID", MENTOR.to_string())
+        .await;
+    save(&dashboard, 1, json!({"officerRoleId": mentor}));
+    let refused = "officerRoleId cannot be used: the bot gives this role to members";
+    until(|| app.logs().contains(refused)).await;
+    app.stop().await;
+}

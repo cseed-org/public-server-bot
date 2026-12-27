@@ -206,6 +206,10 @@ fn practice(follower: &Follower) -> bool {
     follower.settings().unwrap().0.practice_mode
 }
 
+fn fits(follower: &Follower) -> bool {
+    follower.settings().unwrap().0.settings_fit
+}
+
 fn officer_channel(follower: &Follower) -> u64 {
     follower
         .settings()
@@ -482,12 +486,13 @@ async fn saved_settings_that_no_longer_fit_leave_practice_mode_on() {
     rig.files = files(rig._dir.path(), &builder);
     let mut follower = rig.follower().await;
     assert!(practice(&follower));
+    assert!(!fits(&follower), "the bot has to be unhealthy");
     assert!(!follower.check().await);
     assert_eq!(refused_field(&follower), "officerRoleId");
     // The same revision counts again once it fits.
     rig.files = files(rig._dir.path(), OFF);
     let follower = rig.follower().await;
-    assert!(!practice(&follower));
+    assert!(!practice(&follower) && fits(&follower));
 
     let damage = "UPDATE settings_dashboard SET settings = '{\"practiceMode\": 0}'";
     rig.store
@@ -1189,4 +1194,17 @@ async fn nothing_goes_out_while_a_revision_with_practice_mode_is_checked() {
     crate::testing::until(|| fakes.context.outbound.is_practicing()).await;
     assert!(!following.is_finished());
     following.abort();
+}
+
+/// Practice mode from a refused revision counts too when the dashboard is no longer set up.
+#[tokio::test]
+async fn what_the_dashboard_changed_is_left_over_without_it() {
+    let rig = Rig::new(OFF).await;
+    assert!(!left_over(&rig.store).await.unwrap());
+    let mut follower = rig.follower().await;
+    let bad = json!({"practiceMode": true, "memberRoleId": POWERFUL.to_string()});
+    rig.save(1, bad);
+    assert!(follower.check().await);
+    assert_eq!(follower.revision, 0, "nothing was accepted");
+    assert!(left_over(&rig.store).await.unwrap());
 }

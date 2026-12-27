@@ -229,6 +229,12 @@ impl TestApp {
         self.run().await;
     }
 
+    /// Restarts it with another value for one setting in its files.
+    pub async fn restart_with(&mut self, name: &'static str, value: String) {
+        self.setup.settings.push((name, value));
+        self.restart().await;
+    }
+
     /// Restarts it without the settings and secrets whose names start like this. Unlike the other
     /// starts, it only waits until the bot has read that the server is there, not for its health.
     pub async fn restart_without(&mut self, prefix: &str) {
