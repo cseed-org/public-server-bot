@@ -189,8 +189,28 @@ mod tests {
     use super::*;
     use std::{pin::pin, process::Command};
 
+    /// Tells this test program to wait for the signal to stop, instead of testing.
+    const WAIT: &str = "TEST_WAIT_TO_BE_STOPPED";
+
+    /// In a program of its own: once a program has listened for the signal, the signal no longer
+    /// ends it. A test that never ends could then not be stopped.
+    #[test]
+    fn the_bot_runs_until_it_is_told_to_stop() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::waits_to_be_stopped"])
+            .env(WAIT, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
     #[tokio::test]
-    async fn the_bot_runs_until_it_is_told_to_stop() {
+    async fn waits_to_be_stopped() {
+        if std::env::var_os(WAIT).is_none() {
+            return;
+        }
         let mut stopped = pin!(shutdown());
         // Asking once also starts listening, so the signal cannot end the test program.
         let early = tokio::select! {

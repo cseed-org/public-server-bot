@@ -785,6 +785,8 @@ async fn a_bot_that_cannot_save_is_unhealthy_until_it_can() {
     let row = "INSERT INTO members VALUES (400, 'private-words', 0)";
     let failed = store.call(move |db| db.execute(row, [])).await;
     failed.unwrap_err();
+    // On a very busy computer the database can also be too slow to answer. Wait for the reason.
+    until(|| logs.text().contains("does not work: it is read-only")).await;
     until_healthy(&bot.health_file(), false).await;
     assert!(!bot.task.is_finished());
 
@@ -796,8 +798,7 @@ async fn a_bot_that_cannot_save_is_unhealthy_until_it_can() {
         .lines()
         .filter_map(|line| line.split_once("the database "));
     let said: Vec<&str> = said.map(|(_, what)| what).collect();
-    // On a very busy computer it can also be too slow to answer. Each change is logged once.
-    assert!(said.contains(&"does not work: it is read-only"), "{text}");
+    // Each change is logged once.
     assert_eq!(said.last(), Some(&"works again"), "{text}");
     let mut changes = said.clone();
     changes.dedup();

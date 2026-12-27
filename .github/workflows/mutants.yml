@@ -54,7 +54,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           status=0
-          cargo mutants --shard "$SHARD/$PARTS" --sharding round-robin --jobs 2 --timeout 90 --exclude 'src/testing/**' -- --locked || status=$?
+          # A change can make a test eat memory without end. Then only that test ends, instead of
+          # the whole runner. In KiB, for each program.
+          ulimit -v 6291456
+          # Left out: `skip` with an endless list, which does just that.
+          cargo mutants --shard "$SHARD/$PARTS" --sharding round-robin --jobs 2 --timeout 90 --exclude 'src/testing/**' --exclude-re 'replace skip .*Vec::leak' -- --locked || status=$?
           # 2: some were missed. 3: some ran out of time. Anything else is a broken run.
           case "$status" in 0 | 2 | 3) ;; *) exit "$status" ;; esac
           # The report counts only parts with this file as done.
