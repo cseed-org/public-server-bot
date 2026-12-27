@@ -2,10 +2,12 @@
 //! other knows and says.
 
 use public_server_bot::testing::{
-    BOT, CHANNEL, PERSON,
+    BOT, CHANNEL, GUILD, PERSON,
     app::{Setup, TellsWhenStopping, TestApp, channel_line, dm_line},
     http::{FakeHttp, Request, Route},
-    payloads::{button_json, command_json, form_json, member_json, message, role, user},
+    payloads::{
+        button_json, channel, command_json, form_json, member_json, message, overwrite, role, user,
+    },
     until, within,
 };
 use serde_json::{Value, json};
@@ -23,6 +25,7 @@ const BOT_ROLE: u64 = 805;
 const OFFICER: u64 = 901;
 const OTHER: u64 = 401;
 const DAY: i64 = 24 * 60 * 60;
+const VIEW: u64 = 1 << 10;
 
 const LOOKUP: &str = "https://lookup.example.com";
 const DASHBOARD: &str = "https://dashboard.example.com";
@@ -113,14 +116,25 @@ impl Services {
     }
 }
 
+/// The officer channel, which only officers can see unless `open`.
+fn officer_channel(open: bool) -> Route {
+    let hidden = overwrite(GUILD, 0, if open { 0 } else { VIEW });
+    let channel = channel(CHANNEL, &[hidden, overwrite(OFFICER_ROLE, VIEW, 0)]);
+    ("GET /api/v10/channels/300", 200, channel)
+}
+
 fn discord() -> Vec<Route> {
     let mut bot_role = role(BOT_ROLE, 1 << 28);
     bot_role["position"] = json!(5);
-    let roles = json!([role(MEMBER, 0), role(BUILDER, 0), role(MENTOR, 0), bot_role]);
+    let given = [MEMBER, BUILDER, MENTOR, OFFICER_ROLE].map(|id| role(id, 0));
+    let mut roles = vec![role(GUILD, VIEW), bot_role];
+    roles.extend(given);
+    let roles = json!(roles);
     let own = member_json(BOT, &[BOT_ROLE]);
     vec![
         ("GET /api/v10/users/@me", 200, user(BOT, true)),
         ("GET /api/v10/guilds/200/roles", 200, roles),
+        officer_channel(false),
         ("GET /api/v10/guilds/200/members/100", 200, own),
         ("PUT /api/v10/guilds/200/members/", 204, Value::Null),
         ("GET /api/v10/guilds/200/members?", 200, json!([])),
@@ -203,9 +217,10 @@ async fn a_code_gives_the_role_and_officers_see_it_in_the_role_log() {
     has_role(&app);
 
     // The officer tools look at every start, and a day later also at the membership list.
-    app.clock.advance(DAY);
-    app.restart().await;
+    app.restart_after(DAY).await;
     notice(&app, &["<@400> got <@&801> (verified by email)."]).await;
+    let shown = "SELECT 1 FROM roles_state WHERE name = 'role-log-shown' AND value > 0";
+    app.saved(shown).await;
     services.website.wait_for("/members-present", 1).await;
     app.event("INTERACTION_CREATE", button_json("roles:help:asked", true))
         .await;
@@ -315,7 +330,7 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     let says = "<@400> says their membership is linked to another Discord account";
     notice(&app, &["**Help request 1**", says]).await;
     // The membership is linked to the other account, so it must not say that this one is.
-    assert_eq!(notices(&app, &["This account is linked"]), 0);
+    assert_eq!(notices(&app, &["This account was linked"]), 0);
     assert!(app.discord.matching(GIVE_PERSON).is_empty());
 
     app.event("INTERACTION_CREATE", officer_presses("yes:1"))
@@ -344,6 +359,51 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     // The link did not move.
     assert!(app.tables_about(OTHER).contains(&"members".to_owned()));
     assert!(!app.tables_about(PERSON).contains(&"members".to_owned()));
+}
+
+#[tokio::test]
+async fn a_second_account_waits_for_a_private_channel_and_can_be_deleted() {
+    for deleted in [None, Some(PERSON), Some(OTHER)] {
+        let services = Services::start().await;
+        let mut app = TestApp::start(services.setup()).await;
+        let first = services.code(&mut app, OTHER, 1).await;
+        app.event("INTERACTION_CREATE", by(OTHER, form("code", &first)))
+            .await;
+        told(&app, "Welcome to cseed").await;
+        let public = officer_channel(true);
+        app.discord.answer(public.clone());
+        app.event("CHANNEL_UPDATE", public.2).await;
+        until(|| !app.is_healthy()).await;
+        let second = services.code(&mut app, PERSON, 2).await;
+        app.event("INTERACTION_CREATE", form("code", &second)).await;
+        told(&app, "can't be linked").await;
+        app.saved("SELECT 1 FROM verification_notices").await;
+        if let Some(person) = deleted {
+            let forget = officer_presses(&format!("forget:{person}"));
+            app.event("INTERACTION_CREATE", forget).await;
+            told(&app, "stored records about").await;
+            app.saved("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM verification_notices)")
+                .await;
+        }
+        app.stop().await;
+        assert_eq!(notices(&app, &["entered the right code"]), 0);
+        if deleted.is_none() {
+            app.discord.answer(officer_channel(false));
+            app.restart_stopped().await;
+            let told = ["<@400> entered the right code", "linked to <@401>"];
+            // If the first round came before the channel was checked, this takes a second one.
+            for _ in 0..30 {
+                if notices(&app, &told) > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            app.restart().await;
+            until(|| app.is_healthy()).await;
+            app.stop().await;
+            assert_eq!(notices(&app, &told), 1);
+        }
+    }
 }
 
 /// Runs until the reminder is due, and returns how many direct messages the person got.
