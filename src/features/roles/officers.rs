@@ -159,10 +159,13 @@ impl Roles {
                 messages::summary(&counts, &self.alerts.lock().await.failing())
             }
             FORGET => {
-                let person = command.options.iter().find_map(|option| match option.value {
-                    CommandOptionValue::User(person) => Some(person),
-                    _ => None,
-                });
+                let person = command
+                    .options
+                    .iter()
+                    .find_map(|option| match option.value {
+                        CommandOptionValue::User(person) => Some(person),
+                        _ => None,
+                    });
                 messages::confirm_forget(person.ok_or(Failure("a command came without a person"))?)
             }
             _ => return Err(Failure("a command of the roles feature is not known")),

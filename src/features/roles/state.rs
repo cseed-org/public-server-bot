@@ -85,7 +85,8 @@ fn request(row: &Row<'_>) -> rusqlite::Result<Request> {
 const LAST_DELETED: &str = "last-deleted-request";
 
 /// Never uses an ID again: an old message's buttons would then decide about someone else.
-const INSERT: &str = "INSERT INTO roles_requests (id, kind, discord_id, role_id, reason, created_at)
+const INSERT: &str =
+    "INSERT INTO roles_requests (id, kind, discord_id, role_id, reason, created_at)
     VALUES (1 + max(
         (SELECT coalesce(max(id), 0) FROM roles_requests),
         (SELECT coalesce(max(value), 0) FROM roles_state WHERE name = 'last-deleted-request')
@@ -212,12 +213,7 @@ pub async fn claim(
 }
 
 /// Records the officer's decision. Returns `false` if the request was deleted meanwhile.
-pub async fn finish(
-    store: &Store,
-    id: i64,
-    decision: Decision,
-    now: i64,
-) -> Result<bool, Failure> {
+pub async fn finish(store: &Store, id: i64, decision: Decision, now: i64) -> Result<bool, Failure> {
     let status = match decision {
         Decision::Yes => "yes",
         Decision::No => "no",
@@ -328,10 +324,7 @@ pub async fn number(store: &Store, name: &'static str) -> Result<Option<i64>, Fa
     Ok(value)
 }
 
-pub async fn set_numbers(
-    store: &Store,
-    numbers: Vec<(&'static str, i64)>,
-) -> Result<(), Failure> {
+pub async fn set_numbers(store: &Store, numbers: Vec<(&'static str, i64)>) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;

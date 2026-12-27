@@ -38,12 +38,7 @@ fn everyone(roles: &[u64]) -> Route {
 fn discord() -> Vec<Route> {
     let mut bot_role = role(BOT_ROLE, 1 << 28);
     bot_role["position"] = json!(5);
-    let roles = json!([
-        role(MEMBER, 0),
-        role(BUILDER, 0),
-        role(MENTOR, 0),
-        bot_role
-    ]);
+    let roles = json!([role(MEMBER, 0), role(BUILDER, 0), role(MENTOR, 0), bot_role]);
     vec![
         ("GET /api/v10/users/@me", 200, user(BOT, true)),
         ("GET /api/v10/guilds/200/roles", 200, roles),
@@ -69,7 +64,10 @@ fn setup(dashboard: &FakeHttp) -> Setup {
             ("ROLES_MENTOR_ID", id(MENTOR)),
             ("ROLES_OFFICER_ID", id(OFFICER_ROLE)),
             ("ROLES_OFFICER_CHANNEL_ID", id(CHANNEL)),
-            ("ROLES_DASHBOARD_URL", "https://dashboard.example.com".into()),
+            (
+                "ROLES_DASHBOARD_URL",
+                "https://dashboard.example.com".into(),
+            ),
         ],
         secrets: vec![
             ("ROLES_DASHBOARD_TOKEN_FILE", "synthetic-dashboard-token"),
@@ -83,12 +81,7 @@ fn setup(dashboard: &FakeHttp) -> Setup {
 }
 
 async fn dashboard(kinds: &[&str]) -> FakeHttp {
-    FakeHttp::start(vec![(
-        "GET /api/bot/launchpad-roles",
-        200,
-        list(kinds),
-    )])
-    .await
+    FakeHttp::start(vec![("GET /api/bot/launchpad-roles", 200, list(kinds))]).await
 }
 
 fn by_officer(mut interaction: Value) -> Value {
@@ -137,7 +130,8 @@ async fn a_builder_gets_the_role_and_loses_it_only_when_an_officer_says_so() {
 
     // A restart repeats neither the question nor the log.
     app.restart().await;
-    app.event("INTERACTION_CREATE", officer_presses("yes:1")).await;
+    app.event("INTERACTION_CREATE", officer_presses("yes:1"))
+        .await;
     let removed = app.discord.wait_for(CHANGE_LINE, 2).await;
     assert!(removed.line.starts_with("DELETE "), "{}", removed.line);
     app.stop().await;
@@ -157,9 +151,12 @@ async fn a_help_request_survives_a_restart_and_is_answered_once() {
     app.restart().await;
 
     // Someone else tries first, and then the officer presses twice.
-    app.event("INTERACTION_CREATE", button_json("roles:yes:1", true)).await;
-    app.event("INTERACTION_CREATE", officer_presses("yes:1")).await;
-    app.event("INTERACTION_CREATE", officer_presses("yes:1")).await;
+    app.event("INTERACTION_CREATE", button_json("roles:yes:1", true))
+        .await;
+    app.event("INTERACTION_CREATE", officer_presses("yes:1"))
+        .await;
+    app.event("INTERACTION_CREATE", officer_presses("yes:1"))
+        .await;
     app.stop().await;
     let changes = app.discord.matching(CHANGE_LINE);
     assert_eq!(changes.len(), 1);
@@ -218,9 +215,17 @@ async fn deletion_takes_the_person_out_of_the_database_and_the_question() {
     let ask = button_json("roles:help:asked", false);
     app.event("INTERACTION_CREATE", ask).await;
     notice(&app, "Help request 1").await;
-    app.event("INTERACTION_CREATE", officer_presses(&format!("forget:{PERSON}"))).await;
+    app.event(
+        "INTERACTION_CREATE",
+        officer_presses(&format!("forget:{PERSON}")),
+    )
+    .await;
     let edited = app.discord.wait_for("PATCH /api/v10/channels/300", 1).await;
-    assert!(!edited.body.contains(&PERSON.to_string()), "{}", edited.body);
+    assert!(
+        !edited.body.contains(&PERSON.to_string()),
+        "{}",
+        edited.body
+    );
     app.stop().await;
     let answers = app.discord.matching("/callback");
     let answer = &answers.last().unwrap().body;

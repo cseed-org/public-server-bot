@@ -106,7 +106,12 @@ impl Rig {
     }
 
     fn leave(&self, id: u64) {
-        self.fakes.world.members.lock().unwrap().remove(&Id::new(id));
+        self.fakes
+            .world
+            .members
+            .lock()
+            .unwrap()
+            .remove(&Id::new(id));
     }
 
     async fn press(&self, interaction: &Interaction) -> Result<(), Failure> {
@@ -253,10 +258,7 @@ async fn reviewed_builder() -> Rig {
     rig.tick().await;
     assert_eq!(
         rig.changes(),
-        [
-            (1, BUILDER, RoleAction::Add),
-            (2, BUILDER, RoleAction::Add)
-        ]
+        [(1, BUILDER, RoleAction::Add), (2, BUILDER, RoleAction::Add)]
     );
     rig.join(1, &[BUILDER]);
     rig.join(2, &[BUILDER]);
@@ -271,7 +273,9 @@ async fn reviewed_builder() -> Rig {
 async fn waiting_help() -> Rig {
     let rig = Rig::new(builders([])).await;
     rig.join(PERSON, &[]);
-    rig.press(&press_by(PERSON, &[], "help:asked")).await.unwrap();
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
     assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
     assert_eq!(rig.notices_with("Help request 1"), 1);
     rig
@@ -378,7 +382,9 @@ async fn a_role_that_the_bot_did_not_give_is_never_reviewed() {
     rig.join(3, &[MEMBER]);
     rig.tick().await;
     rig.join(2, &[BUILDER]);
-    let rig = rig.restart(200, json!({"roles": [entry(9, "mentor")]})).await;
+    let rig = rig
+        .restart(200, json!({"roles": [entry(9, "mentor")]}))
+        .await;
     rig.next_day().await;
     // Only 2 got the role from the bot. Nothing was taken away.
     assert_eq!(rig.requests().await, ["review 2 open"]);
@@ -396,7 +402,11 @@ async fn an_error_or_an_empty_list_reviews_nobody() {
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("The Launchpad list"), "{}", alert.text);
-    assert_eq!(buttons(&alert), [""; 0], "an empty list cannot be confirmed");
+    assert_eq!(
+        buttons(&alert),
+        [""; 0],
+        "an empty list cannot be confirmed"
+    );
 
     let rig = rig.restart(500, json!({})).await;
     rig.next_day().await;
@@ -471,7 +481,11 @@ async fn a_lapsed_membership_is_reviewed() {
     assert_eq!(rig.changes(), [(120, MEMBER, RoleAction::Remove)]);
     assert_eq!(rig.requests().await, ["review 120 yes"]);
     let settled = rig.last_edit();
-    assert!(settled.text.contains(&format!("**Removed** by <@{OFFICER}>")));
+    assert!(
+        settled
+            .text
+            .contains(&format!("**Removed** by <@{OFFICER}>"))
+    );
     assert_eq!(settled.components, []);
 }
 
@@ -519,7 +533,9 @@ async fn a_broken_membership_list_reviews_nobody() {
 
     assert_eq!(rig.requests().await, [""; 0]);
     assert_eq!(rig.changes(), []);
-    rig.press(&officer("accept:members-linked:12")).await.unwrap();
+    rig.press(&officer("accept:members-linked:12"))
+        .await
+        .unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await.len(), 8);
 }
@@ -671,7 +687,9 @@ async fn a_decision_cut_short_can_be_made_again() {
     let store = rig.fakes.context.store.clone();
     let claim = async |officer| {
         let now = rig.fakes.clock.now();
-        state::claim(&store, 1, Id::new(officer), now).await.unwrap()
+        state::claim(&store, 1, Id::new(officer), now)
+            .await
+            .unwrap()
     };
     assert!(claim(OFFICER).await.is_some());
     // The bot stops here and starts again.
@@ -692,7 +710,9 @@ async fn help_works_from_a_direct_message_and_can_be_denied() {
     let rig = Rig::new(builders([])).await;
     rig.join(PERSON, &[]);
     let press = button_json("roles:help:lapsed", false);
-    rig.press(&serde_json::from_value(press).unwrap()).await.unwrap();
+    rig.press(&serde_json::from_value(press).unwrap())
+        .await
+        .unwrap();
     assert!(rig.last_edit().text.contains("Officers have your request"));
     assert!(rig.last_response().2, "only the person sees it");
     let question = rig.notices().pop().unwrap();
@@ -706,7 +726,9 @@ async fn help_works_from_a_direct_message_and_can_be_denied() {
 async fn help_is_limited_and_only_for_those_who_need_it() {
     let rig = Rig::new(builders([])).await;
     let ask = async || {
-        rig.press(&press_by(PERSON, &[], "help:asked")).await.unwrap();
+        rig.press(&press_by(PERSON, &[], "help:asked"))
+            .await
+            .unwrap();
         rig.last_edit().text
     };
     assert!(ask().await.contains("Join the server"));
@@ -741,7 +763,9 @@ async fn a_request_waits_until_officers_can_be_told() {
     let rig = Rig::with(Fakes::with_practice_mode(true), 200, builders([1])).await;
     rig.join(1, &[]);
     rig.join(PERSON, &[]);
-    rig.press(&press_by(PERSON, &[], "help:asked")).await.unwrap();
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
     rig.tick().await;
     rig.fakes.clock.advance(LAUNCHPAD_EVERY);
     rig.tick().await;
@@ -749,9 +773,13 @@ async fn a_request_waits_until_officers_can_be_told() {
     assert_eq!(rig.changes(), []);
 
     // Officers can read what would have happened. The bot noted the same role only once.
-    rig.press(&from(command_json(officers::SUMMARY), OFFICER, &[OFFICER_ROLE]))
-        .await
-        .unwrap();
+    rig.press(&from(
+        command_json(officers::SUMMARY),
+        OFFICER,
+        &[OFFICER_ROLE],
+    ))
+    .await
+    .unwrap();
     let (_, text, private) = rig.last_response();
     assert!(private);
     let expected = format!("Practice mode: would have given <@&{BUILDER}>: 1");
@@ -795,11 +823,15 @@ async fn an_officer_can_delete_a_person_from_every_table() {
     let mut command = command_json(officers::FORGET);
     command["data"]["options"] =
         json!([{"name": "person", "type": 6, "value": PERSON.to_string()}]);
-    rig.press(&from(command, OFFICER, &[OFFICER_ROLE])).await.unwrap();
+    rig.press(&from(command, OFFICER, &[OFFICER_ROLE]))
+        .await
+        .unwrap();
     assert!(rig.last_response().1.contains("cannot be undone"));
     assert_eq!(rig.requests().await.len(), 1, "it asks first");
 
-    rig.press(&officer(&format!("forget:{PERSON}"))).await.unwrap();
+    rig.press(&officer(&format!("forget:{PERSON}")))
+        .await
+        .unwrap();
     let answer = rig.last_response().1;
     for expected in [
         "Deleted 5 stored records",
@@ -830,11 +862,15 @@ async fn an_officer_can_delete_a_person_from_every_table() {
         .await;
     assert_eq!(others, 1);
     // An old button must not reach a newer request that got the same number.
-    rig.press(&press_by(PERSON, &[], "help:asked")).await.unwrap();
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
     assert_eq!(rig.notices_with("Help request 2"), 1);
     // The person was also an officer who decided things.
     rig.press(&officer("no:2")).await.unwrap();
-    rig.press(&officer(&format!("forget:{OFFICER}"))).await.unwrap();
+    rig.press(&officer(&format!("forget:{OFFICER}")))
+        .await
+        .unwrap();
     let officers: i64 = rig
         .sql(|db| {
             db.query_row("SELECT count(officer_id) FROM roles_requests", [], |row| {
@@ -879,7 +915,10 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
         let known = column == "discord_id"
             || NOT_A_PERSON.contains(&column.as_str())
             || [CLEARED, FEATURE].contains(&format!("{table}.{column}").as_str());
-        assert!(!suspect || known, "{table}.{column}: does it hold a person's Discord ID?");
+        assert!(
+            !suspect || known,
+            "{table}.{column}: does it hold a person's Discord ID?"
+        );
     }
 }
 
@@ -922,12 +961,17 @@ async fn officers_learn_which_messages_to_delete_by_hand() {
     assert_eq!(by_hand.len(), 1);
     assert_eq!(rig.requests().await, [""; 0]);
     let press = officer(&format!("forget:{PERSON}"));
-    let told = rig.roles.take_out_of_messages(&press, "Deleted.".into(), &rig.fakes.context);
+    let told = rig
+        .roles
+        .take_out_of_messages(&press, "Deleted.".into(), &rig.fakes.context);
     assert!(told.await.is_err(), "the officer was not told");
     assert_eq!(state::redactions(store).await.unwrap().len(), 1);
 
     // Later, in the officer channel, and only once.
-    rig.roles.finish_deletions(&rig.fakes.context).await.unwrap();
+    rig.roles
+        .finish_deletions(&rig.fakes.context)
+        .await
+        .unwrap();
     assert_eq!(state::redactions(store).await.unwrap().len(), 1);
     rig.fakes.world.fail_with(None);
     let text = messages::delete_by_hand(Id::new(GUILD), Id::new(CHANNEL), &by_hand);
@@ -949,7 +993,9 @@ async fn deletion_closes_open_requests_and_takes_the_person_out_of_the_messages(
     // Discord fails at first, so the message is changed later.
     let store = &rig.fakes.context.store;
     state::forget(store, Id::new(PERSON)).await.unwrap();
-    rig.fakes.world.fail_with(Some(SendError::Temporary("synthetic")));
+    rig.fakes
+        .world
+        .fail_with(Some(SendError::Temporary("synthetic")));
     rig.roles.redact(&rig.fakes.context).await.unwrap();
     rig.fakes.world.fail_with(None);
     assert_eq!(redactions(), []);
@@ -973,11 +1019,16 @@ async fn deletion_during_a_decision_or_a_posting_leaves_no_name_behind() {
     let rig = waiting_help().await;
     let store = &rig.fakes.context.store;
     let now = rig.fakes.clock.now();
-    state::claim(store, 1, Id::new(OFFICER), now).await.unwrap().unwrap();
+    state::claim(store, 1, Id::new(OFFICER), now)
+        .await
+        .unwrap()
+        .unwrap();
     state::forget(store, Id::new(PERSON)).await.unwrap();
     assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
     assert_eq!(state::release(store, 1).await, Ok(false));
-    state::mark_posted(store, 1, Id::new(77), now).await.unwrap();
+    state::mark_posted(store, 1, Id::new(77), now)
+        .await
+        .unwrap();
     let left = state::redactions(store).await.unwrap();
     assert!(left.contains(&(Id::new(77), 1)), "{left:?}");
 }
@@ -1048,7 +1099,9 @@ async fn an_alert_that_could_not_be_sent_is_sent_later() {
     let fakes = Fakes::new();
     let (signals, mut alerts) = (Signals::default(), Alerts::default());
     let refused: Result<(), _> = Err(SendError::Refused("synthetic"));
-    fakes.world.fail_with(Some(SendError::Temporary("synthetic")));
+    fakes
+        .world
+        .fail_with(Some(SendError::Temporary("synthetic")));
     signals.note(Service::Email, &refused);
     alerts.report(&signals, &fakes.context).await;
     fakes.world.fail_with(None);
@@ -1056,7 +1109,9 @@ async fn an_alert_that_could_not_be_sent_is_sent_later() {
     alerts.report(&signals, &fakes.context).await;
     assert_eq!(fakes.world.effects().len(), 1);
     // The same for the news that it works again.
-    fakes.world.fail_with(Some(SendError::Temporary("synthetic")));
+    fakes
+        .world
+        .fail_with(Some(SendError::Temporary("synthetic")));
     signals.works(Service::Email);
     alerts.report(&signals, &fakes.context).await;
     fakes.world.fail_with(None);
@@ -1071,7 +1126,8 @@ async fn an_alert_that_could_not_be_sent_is_sent_later() {
 #[tokio::test]
 async fn officers_hear_about_a_broken_database() {
     let rig = Rig::new(builders([])).await;
-    rig.sql(|db| db.execute_batch("DROP TABLE roles_requests")).await;
+    rig.sql(|db| db.execute_batch("DROP TABLE roles_requests"))
+        .await;
     rig.tick().await;
     rig.fakes.clock.advance(5 * 60);
     rig.tick().await;
@@ -1151,11 +1207,18 @@ async fn every_role_change_is_shown_once_with_its_result() {
     rig.fakes.clock.advance(CHANGE_SECONDS);
     rig.tick().await;
     let text = rig.notices().pop().unwrap().text;
-    assert!(text.contains("for <@4>") && text.contains("<@5> got"), "{text}");
+    assert!(
+        text.contains("for <@4>") && text.contains("<@5> got"),
+        "{text}"
+    );
 
-    rig.press(&from(command_json(officers::SUMMARY), OFFICER, &[OFFICER_ROLE]))
-        .await
-        .unwrap();
+    rig.press(&from(
+        command_json(officers::SUMMARY),
+        OFFICER,
+        &[OFFICER_ROLE],
+    ))
+    .await
+    .unwrap();
     let text = rig.last_response().1;
     for expected in [
         "Gave <@&801>: 2",
@@ -1188,7 +1251,16 @@ impl Numbers {
 
 fn custom_id_text() -> impl Strategy<Value = String> {
     let known = [
-        "help", "yes", "no", "accept", "forget", ":", "-", "0", "7", "members-total",
+        "help",
+        "yes",
+        "no",
+        "accept",
+        "forget",
+        ":",
+        "-",
+        "0",
+        "7",
+        "members-total",
         "9223372036854775808",
     ];
     let piece = prop_oneof![
@@ -1275,7 +1347,12 @@ async fn role_decisions_hold_for_random_servers() {
 
         for (id, held) in &before {
             let mut held = held.clone();
-            held.extend(given.iter().filter(|(who, _)| who == id).map(|(_, role)| *role));
+            held.extend(
+                given
+                    .iter()
+                    .filter(|(who, _)| who == id)
+                    .map(|(_, role)| *role),
+            );
             rig.join(*id, &held);
         }
         let rig = rig.restart(200, answer(&second)).await;
@@ -1299,7 +1376,11 @@ async fn role_decisions_hold_for_random_servers() {
         } else {
             assert_eq!(reviews, given.difference(&listed).copied().collect());
         }
-        assert!(rig.changes().iter().all(|change| change.2 == RoleAction::Add));
+        assert!(
+            rig.changes()
+                .iter()
+                .all(|change| change.2 == RoleAction::Add)
+        );
     }
 }
 
@@ -1394,7 +1475,10 @@ fn the_feature_needs_all_of_its_settings_or_none() {
     let feature = &registry.features[0];
     assert_eq!(feature.name(), "roles");
     let commands = feature.commands();
-    let names: Vec<_> = commands.iter().map(|command| command.name.as_str()).collect();
+    let names: Vec<_> = commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
     assert_eq!(names, ["roles-summary", "roles-forget"]);
 
     let (registry, problems) = registered(&GOOD);
@@ -1408,13 +1492,21 @@ fn the_feature_needs_all_of_its_settings_or_none() {
     ] {
         settings.push(("ROLES_DASHBOARD_URL", url));
         let problems = registered(&settings).1.to_string();
-        assert!(problems.contains("must be the dashboard's address"), "{url}");
+        assert!(
+            problems.contains("must be the dashboard's address"),
+            "{url}"
+        );
         // The example in the message starts the same way.
         assert!(url == "https://" || !problems.contains(url), "{problems}");
     }
     settings.push(("ROLES_DASHBOARD_URL", "https://dashboard.example.com"));
     settings.push(("ROLES_BUILDER_ID", "804"));
-    assert!(registered(&settings).1.to_string().contains("must all differ"));
+    assert!(
+        registered(&settings)
+            .1
+            .to_string()
+            .contains("must all differ")
+    );
 }
 
 #[tokio::test]

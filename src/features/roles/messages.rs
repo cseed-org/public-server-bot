@@ -27,7 +27,10 @@ pub const FAILED: &str = "Something went wrong. Please try again in a few minute
 /// Any other code counts as the first one.
 const HELP_REASONS: [(&str, &str); 4] = [
     ("asked", "asked an officer for help with verification"),
-    ("lapsed", "can no longer use the email address they signed up with"),
+    (
+        "lapsed",
+        "can no longer use the email address they signed up with",
+    ),
     (
         "second-account",
         "proved a membership that is linked to another Discord account",

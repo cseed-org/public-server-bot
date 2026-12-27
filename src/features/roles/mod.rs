@@ -123,7 +123,9 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         let signals = signals.clone();
         Arc::new(Watched { inner, signals }) as _
     });
-    registry.features.push(Arc::new(RolesFeature(Arc::new(roles))));
+    registry
+        .features
+        .push(Arc::new(RolesFeature(Arc::new(roles))));
 }
 
 fn is_origin(url: &str) -> bool {

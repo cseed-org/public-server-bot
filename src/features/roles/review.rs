@@ -168,7 +168,9 @@ impl Roles {
         let linked = count(linked.len());
 
         let total_before = state::number(store, MEMBERS_TOTAL).await?.unwrap_or(total);
-        let linked_before = state::number(store, MEMBERS_LINKED).await?.unwrap_or(linked);
+        let linked_before = state::number(store, MEMBERS_LINKED)
+            .await?
+            .unwrap_or(linked);
         let trouble = if present.is_empty() || total < still_linked {
             Some((EMPTY, None))
         } else if sharp_drop(total_before, total) {
@@ -236,11 +238,7 @@ impl Roles {
         Ok(true)
     }
 
-    fn list_trouble(
-        &self,
-        list: Service,
-        trouble: Option<(&'static str, Option<String>)>,
-    ) -> bool {
+    fn list_trouble(&self, list: Service, trouble: Option<(&'static str, Option<String>)>) -> bool {
         let Some((text, accept)) = trouble else {
             self.signals.works(list);
             return false;

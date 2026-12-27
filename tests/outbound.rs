@@ -353,7 +353,9 @@ async fn interactions_are_answered() {
         data: None,
     };
     rest.respond(&press, &response).await.unwrap();
-    InteractionReplies::edit(&rest, &press, &note()).await.unwrap();
+    InteractionReplies::edit(&rest, &press, &note())
+        .await
+        .unwrap();
     let requests = server.requests();
     assert!(requests[0].line.contains("/interactions/700/"));
     assert!(requests[1].line.contains("/webhooks/101/"));
