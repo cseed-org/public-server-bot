@@ -27,6 +27,9 @@ use twilight_model::{gateway::Intents, id::Id};
 /// Stands for a member's private words. It must never show up in the logs.
 const PRIVATE: &str = "private-words";
 
+/// A short time between health checks, to see their effect at once.
+const SOON: Duration = Duration::from_millis(50);
+
 struct Bot {
     task: JoinHandle<Result<(), GatewayError>>,
     stop: Option<oneshot::Sender<()>>,
@@ -35,13 +38,14 @@ struct Bot {
 
 impl Bot {
     fn start(url: &str, features: Vec<Arc<dyn Feature>>) -> Self {
-        Self::with_silence_limit(url, features, Duration::from_secs(300))
+        Self::with_times(url, features, Duration::from_secs(300), health::INTERVAL)
     }
 
-    fn with_silence_limit(
+    fn with_times(
         url: &str,
         features: Vec<Arc<dyn Feature>>,
         silence_limit: Duration,
+        health_interval: Duration,
     ) -> Self {
         outbound::install_tls();
         let fakes = Fakes::new();
@@ -49,6 +53,7 @@ impl Bot {
             token: TOKEN.into(),
             health_file: fakes.dir.path().join("health"),
             silence_limit,
+            health_interval,
             url: Some(url.to_owned()),
         };
         let context = fakes.context.clone();
@@ -260,7 +265,7 @@ async fn silence_and_ended_jobs_stop_the_bot() {
     }
     let server = FakeGateway::start().await;
     // The server never says hello.
-    let bot = Bot::with_silence_limit(&server.url, vec![], Duration::from_millis(50));
+    let bot = Bot::with_times(&server.url, vec![], SOON, SOON);
     assert_eq!(bot.finished().await, Err(GatewayError::Silent));
 
     let server = FakeGateway::start().await;
@@ -501,7 +506,7 @@ async fn events_keep_the_bot_running_past_the_silence_limit() {
     const LIMIT: Duration = Duration::from_secs(1);
     let server = FakeGateway::start().await;
     let (features, seen, _) = recorders();
-    let bot = Bot::with_silence_limit(&server.url, features, LIMIT);
+    let bot = Bot::with_times(&server.url, features, LIMIT, SOON);
     let (mut connection, _) = within(server.accept_ready()).await;
     let start = Instant::now();
     let mut sequence = 1;
@@ -537,8 +542,7 @@ async fn a_dead_database_ends_the_bot() {
 async fn a_database_that_fails_makes_the_bot_unhealthy() {
     let (logs, _guard) = Logs::collect(Level::INFO);
     let server = FakeGateway::start().await;
-    // The health check runs as often as the silence limit, which is not reached here.
-    let bot = Bot::with_silence_limit(&server.url, vec![], Duration::from_secs(2));
+    let bot = Bot::with_times(&server.url, vec![], Duration::from_secs(300), SOON);
     let (mut connection, _) = within(server.accept_ready()).await;
     connection.dispatch(2, "GUILD_CREATE", guild()).await;
     until_healthy(&bot.health_file(), true).await;
@@ -644,4 +648,40 @@ async fn another_server_does_not_change_the_health() {
     connection.dispatch(6, "GUILD_MEMBER_ADD", join).await;
     until(|| seen.lock().unwrap().len() == 4).await;
     assert!(health::is_healthy(&bot.health_file()));
+}
+
+/// A backup can keep the database busy for long. Discord waits 3 seconds for an answer to a press.
+#[tokio::test]
+async fn a_busy_database_does_not_hold_up_events() {
+    let server = FakeGateway::start().await;
+    let (features, seen, _) = recorders();
+    let bot = Bot::with_times(&server.url, features, Duration::from_secs(300), SOON);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    until_healthy(&bot.health_file(), true).await;
+
+    let store = bot.fakes.context.store.clone();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let job = tokio::spawn(async move {
+        let wait = move |_: &mut rusqlite::Connection| {
+            let _ = released.recv();
+            Ok(())
+        };
+        store.call(wait).await
+    });
+    // Without a recent answer, the bot does not claim to be healthy.
+    until_healthy(&bot.health_file(), false).await;
+    for sequence in 3..6 {
+        let press = button_json("one:press", true);
+        connection
+            .dispatch(sequence, "INTERACTION_CREATE", press)
+            .await;
+        let handled = until(|| seen.lock().unwrap().len() == sequence as usize - 2);
+        let handled = tokio::time::timeout(Duration::from_secs(3), handled).await;
+        assert!(handled.is_ok(), "the press was handled too late");
+    }
+
+    release.send(()).unwrap();
+    job.await.unwrap().unwrap();
+    until_healthy(&bot.health_file(), true).await;
 }

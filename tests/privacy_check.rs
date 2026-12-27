@@ -92,6 +92,7 @@ async fn hidden_text_is_proven_by_the_history() {
         Report {
             setting_on: true,
             compared: 2,
+            history: 1,
             live: tally(1, 0),
             nested: tally(0, 0),
         }
@@ -119,9 +120,12 @@ async fn text_that_arrives_live_is_reported() {
     assert!(text.contains("\nlive_content_received: yes"), "{text}");
     assert!(text.ends_with("conclusive: true"), "{text}");
 
-    let sticker = json!([{"id": "9", "name": "synthetic", "format_type": 1}]);
-    let sticker = [with(message("", &[]), 1, &[("sticker_items", sticker)])];
-    let text = report(&sticker, &sticker).await.to_string();
+    // Also when the history no longer reaches it, next to a message whose text was hidden.
+    let hidden = with(message("", &[]), 2, &[]);
+    let past = with(message(PRIVATE, &[]), 2, &[]);
+    let text = report(&[seen[0].clone(), hidden], &[past])
+        .await
+        .to_string();
     assert!(text.contains("\nlive_content_received: yes"), "{text}");
 }
 
@@ -242,4 +246,54 @@ async fn refuses_to_run_without_a_confirmed_test_server() {
         format!("{code:?}"),
         format!("{:?}", std::process::ExitCode::from(2))
     );
+}
+
+#[tokio::test]
+async fn text_nested_in_any_other_message_counts_as_received() {
+    let original = with(message(PRIVATE, &[]), 1, &[]);
+    let own = with(original.clone(), 1, &[("author", user(BOT, true))]);
+    let to_bot = with(message(PRIVATE, &[BOT]), 1, &[]);
+    let reply = |text: &str, nested: &Value| {
+        let changes = [
+            ("type", json!(19)),
+            (
+                "message_reference",
+                json!({"message_id": "1", "channel_id": "300"}),
+            ),
+            ("referenced_message", nested.clone()),
+        ];
+        with(message(text, &[]), 2, &changes)
+    };
+    let forward = |nested: Value| {
+        let snapshots = json!([{"message": nested}]);
+        with(message("", &[]), 2, &[("message_snapshots", snapshots)])
+    };
+    let empty = message("", &[]);
+    for (live, past, verdict) in [
+        (reply("", &original), reply(PRIVATE, &original), "yes"),
+        (forward(original.clone()), forward(original.clone()), "yes"),
+        (reply("", &empty), reply(PRIVATE, &original), "no"),
+        (forward(empty.clone()), forward(original.clone()), "no"),
+        // The bot may always read its own messages, and those that mention it.
+        (reply("", &own), reply(PRIVATE, &own), "no"),
+        (reply("", &to_bot), reply(PRIVATE, &to_bot), "no"),
+        (forward(to_bot.clone()), reply(PRIVATE, &empty), "no"),
+    ] {
+        let text = report(&[live], &[past]).await.to_string();
+        let line = format!("\nlive_content_received: {verdict}\n");
+        assert!(text.contains(&line), "{verdict}: {text}");
+        assert!(text.ends_with("conclusive: true"), "{text}");
+    }
+}
+
+/// Discord does not hide stickers.
+#[tokio::test]
+async fn stickers_prove_nothing() {
+    let sticker = json!([{"id": "9", "name": "synthetic", "format_type": 1}]);
+    let with_sticker = |text| with(message(text, &[]), 1, &[("sticker_items", sticker.clone())]);
+    let hidden = report(&[with_sticker("")], &[with_sticker(PRIVATE)]).await;
+    let text = hidden.to_string();
+    assert!(text.contains("\nlive_content_received: no"), "{text}");
+    let alone = report(&[with_sticker("")], &[with_sticker("")]).await;
+    assert!(alone.to_string().ends_with("conclusive: false"));
 }
