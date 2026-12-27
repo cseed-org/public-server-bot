@@ -12,7 +12,10 @@ use rusqlite::{Connection, params};
 use secrecy::SecretString;
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use twilight_model::{
@@ -319,7 +322,8 @@ pub struct Senders {
 #[derive(Clone)]
 pub struct Outbound {
     senders: Senders,
-    practice_mode: bool,
+    /// Shared by all copies.
+    practice_mode: Arc<AtomicBool>,
     store: Store,
     clock: Arc<dyn Clock>,
     officer_channel: Option<Arc<OfficerChannel>>,
@@ -328,7 +332,7 @@ pub struct Outbound {
 impl fmt::Debug for Outbound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Outbound")
-            .field("practice_mode", &self.practice_mode)
+            .field("practice_mode", &self.is_practicing())
             .finish_non_exhaustive()
     }
 }
@@ -338,11 +342,21 @@ impl Outbound {
     pub fn new(senders: Senders, practice_mode: bool, store: Store, clock: Arc<dyn Clock>) -> Self {
         Self {
             senders,
-            practice_mode,
+            practice_mode: Arc::new(AtomicBool::new(practice_mode)),
             store,
             clock,
             officer_channel: None,
         }
+    }
+
+    #[must_use]
+    pub fn is_practicing(&self) -> bool {
+        self.practice_mode.load(Ordering::SeqCst)
+    }
+
+    /// Nothing goes out any more until the bot restarts.
+    pub fn practice_from_now_on(&self) {
+        self.practice_mode.store(true, Ordering::SeqCst);
     }
 
     /// Holds officer notices back while this channel is not known to be private.
@@ -366,7 +380,7 @@ impl Outbound {
 
     /// Says in practice mode what would go wrong for real. It only reads.
     async fn rehearse(&self, change: RoleChange) {
-        if self.practice_mode
+        if self.is_practicing()
             && change.action == RoleAction::Add
             && let Err(error) = self.senders.roles.check(change.role).await
         {
@@ -381,7 +395,7 @@ impl Outbound {
         what: &'static str,
         send: impl FnOnce() -> Boxed<'a, Result<(), SendError>>,
     ) -> Result<Sent, SendError> {
-        if self.practice_mode {
+        if self.is_practicing() {
             tracing::info!("practice mode: would send {what}");
             return Ok(Sent::Practice);
         }

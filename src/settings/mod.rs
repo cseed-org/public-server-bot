@@ -374,6 +374,8 @@ pub struct Follower {
     chosen: Option<Chosen>,
     /// A newer revision turned practice mode on, but was not accepted as a whole.
     practice: bool,
+    /// That could not be saved yet.
+    unsaved: bool,
     refused: Option<(i64, Refusal)>,
     /// Stands for the refused revision and its content.
     refused_key: String,
@@ -426,6 +428,7 @@ impl Follower {
             revision,
             chosen,
             practice,
+            unsaved: false,
             refused: None,
             refused_key: String::new(),
             told,
@@ -477,6 +480,9 @@ impl Follower {
 
     /// Asks for a new revision, and saves it if it is good. True if the bot has to restart.
     pub async fn check(&mut self) -> bool {
+        if self.unsaved && self.save_practice().await {
+            return true;
+        }
         let answer = match self.dashboard.get(PATH, ANSWER_MAX).await {
             Ok(answer) => answer,
             Err(problem) => {
@@ -534,7 +540,7 @@ impl Follower {
     }
 
     /// Turns practice mode on although the revision that says so is not accepted. True if the bot
-    /// was live until now.
+    /// has to restart for it.
     async fn practice_at_once(&mut self) -> bool {
         if self.practice || self.revision_is_practicing() {
             return false;
@@ -544,14 +550,26 @@ impl Follower {
             .is_ok_and(|(config, _)| !config.practice_mode);
         self.practice = true;
         tracing::warn!("the dashboard turned practice mode on, so it is on from now on");
+        self.save_practice().await && was_live
+    }
+
+    /// False if it could not be saved. Then the bot must not restart: without the dashboard, it
+    /// would not know that practice mode is on.
+    async fn save_practice(&mut self) -> bool {
         let save = self
             .store
             .call(|db| db.execute("UPDATE settings_dashboard SET practice = 1", []));
-        if let Err(error) = save.await {
-            // The bot asks the dashboard again before it connects.
-            tracing::error!("that practice mode is on could not be saved: {error}");
+        let saved = save.await;
+        if let Err(error) = &saved
+            && !self.unsaved
+        {
+            tracing::error!(
+                "that practice mode is on could not be saved, so the bot sends nothing and tries \
+                 again: {error}"
+            );
         }
-        was_live
+        self.unsaved = saved.is_err();
+        !self.unsaved
     }
 
     /// Whether the accepted settings already say so, and not only the files.
@@ -696,10 +714,13 @@ impl Follower {
         loop {
             let waiting = self.tell(&context).await;
             self.report().await;
-            tokio::time::sleep(pause(every, waiting)).await;
+            tokio::time::sleep(pause(every, waiting || self.unsaved)).await;
             if self.check().await {
                 tracing::info!("stopping, to start again with the new settings");
                 return;
+            }
+            if self.unsaved {
+                context.outbound.practice_from_now_on();
             }
         }
     }
@@ -718,9 +739,10 @@ impl Follower {
     }
 }
 
-/// How long to wait before asking again.
-fn pause(every: Duration, officers_wait: bool) -> Duration {
-    if officers_wait {
+/// How long to wait before asking again. `soon` if officers have to be told something, or practice
+/// mode has to be saved.
+fn pause(every: Duration, soon: bool) -> Duration {
+    if soon {
         every.min(RETRY)
     } else {
         every

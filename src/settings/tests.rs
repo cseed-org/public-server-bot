@@ -1118,3 +1118,49 @@ async fn a_notice_that_gets_no_answer_does_not_hold_up_the_rest() {
     assert!(!follower.tell(&fakes.context).await);
     assert_eq!(officer_notices(&fakes), 1);
 }
+
+/// Without the dashboard, a restart would make it live again.
+#[tokio::test]
+async fn practice_mode_that_cannot_be_saved_holds_everything_back_until_it_is() {
+    let mut rig = Rig::new(OFF).await;
+    rig.services.settings_every = Duration::from_millis(20);
+    let follower = rig.follower().await;
+    let fakes = Fakes::new();
+    let outbound = &fakes.context.outbound;
+    let read_only = async |on: bool| {
+        let set = rig
+            .store
+            .call(move |db| db.pragma_update(None, "query_only", on));
+        set.await.unwrap();
+    };
+    read_only(true).await;
+    let bad = json!({"practiceMode": true, "memberRoleId": POWERFUL.to_string()});
+    rig.save(1, bad);
+    let following = tokio::spawn(follower.follow(fakes.context.clone()));
+    crate::testing::until(|| outbound.is_practicing()).await;
+
+    rig.answer(503, json!({}));
+    let asked = rig.dashboard.requests().len();
+    crate::testing::until(|| rig.dashboard.requests().len() > asked + 5).await;
+    assert!(!following.is_finished());
+    let sent = outbound.officer_notice(&Outgoing::default()).await;
+    assert_eq!(sent, Ok(Sent::Practice));
+    assert!(fakes.world.effects().is_empty());
+
+    read_only(false).await;
+    crate::testing::within(following).await.unwrap();
+    assert!(practice(&rig.follower().await));
+}
+
+/// The same before the bot connects: it starts in practice mode.
+#[tokio::test]
+async fn practice_mode_that_cannot_be_saved_at_the_start_counts_all_the_same() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let read_only = "PRAGMA query_only = 1";
+    let set = rig.store.call(move |db| db.execute_batch(read_only));
+    set.await.unwrap();
+    rig.save(1, json!({"practiceMode": true}));
+    assert!(!follower.check().await);
+    assert!(practice(&follower));
+}
