@@ -1108,10 +1108,13 @@ async fn a_mix_up_in_practice_mode_can_be_corrected() {
     let log = rig.store.call(move |db| db.execute(practiced, [role]));
     log.await.unwrap();
 
+    // Everything is put right before the bot goes live.
+    rig.save(2, json!({}));
+    assert!(follower.check().await);
     rig.files = corrected;
     let mut follower = rig.follower().await;
     follower.remember_roles().await.unwrap();
-    for (revision, officer) in (2..).zip([&officer, &tried, &logged]) {
+    for (revision, officer) in (3..).zip([&officer, &tried, &logged]) {
         rig.save(revision, json!({"officerRoleId": officer}));
         assert!(follower.check().await, "{:?}", follower.refused);
         assert!(!practice(&follower));

@@ -751,11 +751,7 @@ impl Follower {
 /// How long to wait before asking again. `soon` if officers have to be told something, or practice
 /// mode has to be saved.
 fn pause(every: Duration, soon: bool) -> Duration {
-    if soon {
-        every.min(RETRY)
-    } else {
-        every
-    }
+    if soon { every.min(RETRY) } else { every }
 }
 
 /// Stands for a revision and its content, without holding any of it.
