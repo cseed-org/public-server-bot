@@ -1,6 +1,9 @@
 //! Settings from the environment, with secrets read from files.
 
-use crate::features::{self, Registry};
+use crate::{
+    features::{self, Registry},
+    services::Services,
+};
 use secrecy::SecretString;
 use std::{fmt, fs::File, io::Read as _, path::PathBuf};
 use tracing::Level;
@@ -28,13 +31,23 @@ pub struct Config {
 impl Config {
     /// Reads every setting, the features' included, so one failed start reports every problem.
     pub fn load(get: &dyn Fn(&str) -> Option<String>) -> Result<(Self, Registry), ConfigError> {
+        Self::load_with(get, Services::default())
+    }
+
+    pub(crate) fn load_with(
+        get: &dyn Fn(&str) -> Option<String>,
+        services: Services,
+    ) -> Result<(Self, Registry), ConfigError> {
         let mut reader = Reader::new(get);
         let discord_token = reader.secret("DISCORD_TOKEN_FILE");
         let guild_id = reader.id("DISCORD_GUILD_ID");
         let practice_mode = reader.practice_mode();
         let database = reader.text("DATABASE_FILE");
         let log_level = reader.log_level();
-        let mut registry = Registry::default();
+        let mut registry = Registry {
+            services,
+            ..Registry::default()
+        };
         features::register(&mut reader, &mut registry);
         match (discord_token, guild_id) {
             (Some(discord_token), Some(guild_id)) if reader.problems.is_empty() => {

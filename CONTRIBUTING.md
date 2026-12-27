@@ -25,6 +25,8 @@ scripts/smoke-test-image.sh
 python -m unittest discover -s tests -v                                               # the Python bot
 ```
 
+[docs/testing.md](docs/testing.md) explains the test suite. `cargo-mutants` runs weekly and only reports.
+
 `rust-toolchain.toml` pins the Rust version, and rustup installs it by itself. The bot runs only on Linux. On another system, or without Rust, run cargo in Docker:
 
 ```sh
@@ -34,6 +36,8 @@ docker run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/target \
   -v cseed-bot-cargo:/usr/local/cargo/registry -v cseed-bot-target:/target \
   rust:1.100.0-slim-trixie cargo test --locked
 ```
+
+Give each checkout or worktree its own target volume. They all mount at `/src`, so cargo would mix up their builds in a shared one.
 
 To raise the Rust version, change `rust-toolchain.toml`, `Cargo.toml` and `Dockerfile.rust` together.
 

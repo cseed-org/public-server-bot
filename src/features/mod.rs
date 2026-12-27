@@ -10,6 +10,7 @@ use crate::{
     config::Reader,
     error::Failure,
     outbound::{InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers},
+    services::Services,
     store::{Migrations, Store},
 };
 use std::{fmt, sync::Arc};
@@ -47,6 +48,9 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
 #[derive(Default)]
 pub struct Registry {
     pub features: Vec<Arc<dyn Feature>>,
+    /// Set before the features register. Build HTTP clients and addresses with it, so that
+    /// end-to-end tests can replace a service.
+    pub services: Services,
     /// Sends email. Without one, sending fails with a clear error.
     pub mail: Option<Arc<dyn MailSender>>,
     /// Looks up memberships. Without one, a lookup fails with a clear error.

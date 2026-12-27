@@ -1,11 +1,14 @@
 //! Fakes for tests, shared by every feature. Every value here is synthetic.
 //!
-//! Start with [`Fakes::new`]: its `context` is a complete [`Context`] whose senders only record.
+//! For one feature, start with [`Fakes::new`]: its `context` is a complete [`Context`] whose senders only record.
+//! For the whole bot, start with [`app::TestApp`].
 #![allow(clippy::missing_panics_doc, clippy::unwrap_used)] // A failed test should panic.
 
+pub mod app;
 pub mod gateway;
 pub mod http;
 pub mod payloads;
+pub mod privacy;
 
 use crate::{
     Boxed,
@@ -64,6 +67,12 @@ pub async fn until(condition: impl Fn() -> bool) {
 /// A clock that moves only when told to.
 #[derive(Debug)]
 pub struct FakeClock(Mutex<i64>);
+
+impl Default for FakeClock {
+    fn default() -> Self {
+        Self(Mutex::new(1_800_000_000))
+    }
+}
 
 impl FakeClock {
     pub fn advance(&self, seconds: i64) {
@@ -265,7 +274,7 @@ impl Fakes {
     pub fn with_practice_mode(practice_mode: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("bot.sqlite3")).unwrap();
-        let clock = Arc::new(FakeClock(Mutex::new(1_800_000_000)));
+        let clock = Arc::new(FakeClock::default());
         let world = Arc::new(FakeWorld::default());
         let senders = Senders {
             direct_messages: world.clone(),
