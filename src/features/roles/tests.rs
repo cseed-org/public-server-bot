@@ -910,7 +910,8 @@ async fn an_officer_can_delete_a_person_from_every_table() {
 /// that ends in `_id` fails here until someone has decided what it holds.
 #[tokio::test]
 async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
-    const NOT_A_PERSON: [&str; 7] = [
+    const NOT_A_PERSON: [&str; 8] = [
+        "guild_id",
         "membership_id",
         "role_id",
         "message_id",

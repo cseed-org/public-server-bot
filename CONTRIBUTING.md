@@ -62,6 +62,16 @@ It connects to Discord and records sign-ins, but has no features yet. Use a test
 
 If Discord refuses the token or the intents, the bot stays up but unhealthy. Fix the cause that the log names, then restart it.
 
+### Change settings in the dashboard
+
+Set everything up in `bot.env` and `secrets/` first. If the roles feature is set up and the dashboard's token has the scope `bot:settings`, owners can then change the roles, the officer channel, the @mention channels and practice mode in the officer dashboard. The bot uses a change within about 5 minutes, by restarting.
+
+- What the dashboard sets wins over `bot.env`. **`PRACTICE_MODE=true` in `bot.env` does not stop a bot whose practice mode was turned off in the dashboard.** Turn it on there, or stop the container.
+- If the bot refuses a change, it keeps its settings, logs the field and tells officers in their channel. Only turning practice mode on always works, even if the rest of the change is refused or Discord does not answer. In practice mode, a refusal is only logged.
+- A role that the bot gives out, or once gave out, can never become the officer role or see the officer channel. A role that once made officers can never be given out. The bot cannot recognise a role that many people have for another reason, so check who has a role before you make it the officer role.
+- If you take the roles feature out of `bot.env` afterwards, the bot stays in practice mode and unhealthy.
+- For another server, use a new database.
+
 ## Privacy check
 
 The bot must not receive the text of messages that do not mention it. Discord's documentation does not say what live events contain when the portal's Message Content setting is on but the bot does not ask for that intent. `privacy_check` measures it. It prints only counts, `true` or `false`, and never text.
