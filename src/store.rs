@@ -432,10 +432,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_damaged_index_stays_a_problem() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bot.sqlite3");
+    /// A database with a damaged index, which only a `delete_row` notices.
+    fn with_damaged_index(dir: &Path) -> Store {
+        let path = dir.join("bot.sqlite3");
         drop(Store::open(&path).unwrap());
         // The index leaves out the row, and then claims to hold it. The quick check misses this in
         // an index that holds only some rows.
@@ -451,10 +450,20 @@ mod tests {
         .unwrap();
         drop(db);
 
-        let store = Store::open(&path).unwrap();
+        Store::open(&path).unwrap()
+    }
+
+    async fn delete_row(store: &Store) -> Result<usize, StoreError> {
         // By its number: clearing the whole table would not look at the index.
-        let delete = store.call(|db| db.execute("DELETE FROM things WHERE rowid = 1", []));
-        let error = delete.await.unwrap_err().to_string();
+        let delete = "DELETE FROM things WHERE rowid = 1";
+        store.call(move |db| db.execute(delete, [])).await
+    }
+
+    #[tokio::test]
+    async fn a_damaged_index_stays_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_damaged_index(dir.path());
+        let error = delete_row(&store).await.unwrap_err().to_string();
         assert!(error.contains("DatabaseCorrupt"), "{error}");
         for _ in 0..2 {
             assert_eq!(store.problem().await, Some(DAMAGED));
@@ -467,6 +476,30 @@ mod tests {
 
         set(&store, "REINDEX things_x").await;
         assert_eq!(store.problem().await, None);
+    }
+
+    #[tokio::test]
+    async fn damage_found_while_the_check_waits_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_damaged_index(dir.path());
+        // Another failure was noted first, and is over.
+        set(&store, "PRAGMA query_only = 1").await;
+        save(&store).await.unwrap_err();
+        set(&store, "PRAGMA query_only = 0").await;
+
+        // `join` starts these in order, so the check is asked for before the damage is found.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = store.call(move |_| {
+            let _ = released.recv();
+            Ok(())
+        });
+        let (_, deleted, problem, ()) =
+            tokio::join!(busy, delete_row(&store), store.problem(), async {
+                release.send(()).unwrap();
+            });
+        deleted.unwrap_err();
+        assert_eq!(problem, Some(DAMAGED));
+        assert_eq!(store.problem().await, Some(DAMAGED));
     }
 
     #[tokio::test]
