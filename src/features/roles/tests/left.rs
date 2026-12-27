@@ -542,6 +542,9 @@ async fn every_table_starts_the_30_days_and_is_emptied() {
     rig.join(OTHER, &[]);
     rig.sql(move |db| tables.iter().try_for_each(|table| fill(db, table)))
         .await;
+    // Otherwise the check before a deletion takes the made-up values for damage.
+    rig.sql(|db| db.pragma_update(None, "ignore_check_constraints", true))
+        .await;
     rig.later(0).await;
     rig.pass(KEEP).await;
     assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
@@ -638,6 +641,7 @@ async fn officers_still_hear_about_unsure_messages_after_the_channel_opens() {
     assert_eq!(rig.notices_with("still names them"), 0);
 
     let mut rig = rig.restart(200, builders([])).await;
+    channel.note_connection(true);
     channel.check_when_due().await;
     let outbound = rig.fakes.context.outbound.clone();
     rig.fakes.context.outbound = outbound.with_officer_channel(channel);
@@ -1117,7 +1121,10 @@ async fn random_lives(seeds: [u64; 4]) {
     for seed in seeds {
         deleted += random_life(seed * 0x9E37_79B9).await;
     }
-    assert!(deleted > 0, "this shows something only if someone is deleted");
+    assert!(
+        deleted > 0,
+        "this shows something only if someone is deleted"
+    );
 }
 
 #[tokio::test]
