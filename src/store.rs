@@ -74,7 +74,7 @@ fn cannot_save(error: &rusqlite::Error) -> Option<&'static str> {
 /// Fails unless the database is intact and has room. It writes several pages, because a full disk
 /// can still take a single one, and leaves nothing behind.
 fn try_to_save(db: &mut Connection, damaged: bool) -> rusqlite::Result<()> {
-    // Only the slower check compares the indexes with their tables.
+    // Only the slower check finds every row that an index lacks.
     let check = if damaged {
         "integrity_check"
     } else {
@@ -437,21 +437,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bot.sqlite3");
         drop(Store::open(&path).unwrap());
-        // The index leaves out the row, and then claims to hold every row.
+        // The index leaves out the row, and then claims to hold it. The quick check misses this in
+        // an index that holds only some rows.
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "CREATE TABLE things (x);
              CREATE INDEX things_x ON things (x) WHERE x <> 1;
              INSERT INTO things VALUES (1);
              PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema SET sql = 'CREATE INDEX things_x ON things (x)'
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX things_x ON things (x) WHERE x > 0'
              WHERE name = 'things_x';",
         )
         .unwrap();
         drop(db);
 
         let store = Store::open(&path).unwrap();
-        let delete = store.call(|db| db.execute("DELETE FROM things", []));
+        // By its number: clearing the whole table would not look at the index.
+        let delete = store.call(|db| db.execute("DELETE FROM things WHERE rowid = 1", []));
         let error = delete.await.unwrap_err().to_string();
         assert!(error.contains("DatabaseCorrupt"), "{error}");
         for _ in 0..2 {

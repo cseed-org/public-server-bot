@@ -385,13 +385,19 @@ async fn names_in_notices_are_not_content() {
         let notice = with(message("a-name", &[]), 1, &[("type", json!(kind))]);
         let reply = [
             ("type", json!(19)),
-            ("message_reference", json!({"message_id": "1", "channel_id": "300"})),
+            (
+                "message_reference",
+                json!({"message_id": "1", "channel_id": "300"}),
+            ),
             ("referenced_message", notice.clone()),
         ];
         let reply = with(message("", &[]), 2, &reply);
         let report = report(&[live.clone(), notice, reply], std::slice::from_ref(&past)).await;
         let text = report.to_string();
-        assert!(text.contains("\nlive_content_received: no"), "{kind}: {text}");
+        assert!(
+            text.contains("\nlive_content_received: no"),
+            "{kind}: {text}"
+        );
         assert!(text.ends_with("conclusive: true"), "{kind}: {text}");
     }
 }
