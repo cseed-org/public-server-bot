@@ -72,3 +72,11 @@ CREATE TABLE verification_marks (
     name TEXT PRIMARY KEY,
     at INTEGER NOT NULL
 ) STRICT;
+
+-- People who entered the right code for a membership that is linked to another account. Officers
+-- can trust this, unlike the reason in a help button. It does not say whose membership it is,
+-- because that person's data could then not be deleted. Deleted after 30 days.
+CREATE TABLE verification_second_accounts (
+    discord_id INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL
+) STRICT;

@@ -303,6 +303,11 @@ fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqli
         )
         .optional()?;
     if let Some(owner) = owner.filter(|owner| *owner != sql(who)) {
+        tx.execute(
+            "INSERT INTO verification_second_accounts (discord_id, at) VALUES (?1, ?2)
+             ON CONFLICT (discord_id) DO UPDATE SET at = excluded.at",
+            [sql(who), now],
+        )?;
         return Ok(Entry::OtherAccount(person(owner)));
     }
     if owner.is_none() {
@@ -315,6 +320,10 @@ fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqli
             return Ok(Entry::OtherAccount(None));
         }
     }
+    tx.execute(
+        "DELETE FROM verification_second_accounts WHERE discord_id = ?1",
+        [sql(who)],
+    )?;
     // The answer to this person tries at once; the background job takes over a minute later.
     tx.execute(
         "INSERT INTO verification_roles_due (discord_id, due_at) VALUES (?1, ?2)
@@ -329,7 +338,7 @@ pub(super) fn failures_today(db: &Connection, now: i64) -> rusqlite::Result<i64>
     count(db, sql, [now - DAY])
 }
 
-/// Deletes what is no longer needed. Address hashes go after 30 days.
+/// Deletes what is no longer needed. Address hashes and second accounts go after 30 days.
 pub(super) fn clean_up(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     tx.execute(
@@ -338,6 +347,10 @@ pub(super) fn clean_up(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
     )?;
     tx.execute(
         "DELETE FROM verification_requests WHERE at <= ?1",
+        [now - MONTH],
+    )?;
+    tx.execute(
+        "DELETE FROM verification_second_accounts WHERE at <= ?1",
         [now - MONTH],
     )?;
     tx.execute(
@@ -353,6 +366,7 @@ pub(super) fn left(db: &mut Connection, who: Person) -> rusqlite::Result<()> {
     for statement in [
         "DELETE FROM verification_codes WHERE discord_id = ?1",
         "DELETE FROM verification_roles_due WHERE discord_id = ?1",
+        "DELETE FROM verification_second_accounts WHERE discord_id = ?1",
         "UPDATE verification_people SET stage = 'invited'
          WHERE discord_id = ?1 AND stage IN ('reminder_due', 'reminder_practiced')",
     ] {

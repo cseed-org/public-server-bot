@@ -912,6 +912,16 @@ async fn one_membership_links_to_one_account() {
     );
     assert!(!notice.contains("uw.edu"), "{notice}");
     assert_eq!(bot.number("SELECT discord_id FROM members").await, 401);
+    // Officers can be shown that this was proven, and not only claimed.
+    let proven = "SELECT coalesce(sum(discord_id), 0) FROM verification_second_accounts";
+    assert_eq!(bot.number(proven).await, 400);
+
+    // Once the other person's data is deleted, this account can verify, and nothing is left over.
+    bot.run("DELETE FROM members WHERE discord_id = 401").await;
+    bot.fakes.clock.advance(61);
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+    assert_eq!(bot.number(proven).await, 0);
 
     // And one account to one membership.
     let bot = Bot::new();
@@ -920,6 +930,23 @@ async fn one_membership_links_to_one_account() {
     let refused = bot.code(PERSON, &code).await;
     assert_eq!(roles_given(&refused), 0);
     assert!(notices(&refused)[0].contains("second membership"));
+    assert_eq!(bot.number(proven).await, 0, "a different case");
+}
+
+#[tokio::test]
+async fn a_proven_second_account_is_forgotten_after_leaving_or_thirty_days() {
+    let proven = "SELECT count(*) FROM verification_second_accounts";
+    let mut bot = Bot::new();
+    bot.run("INSERT INTO verification_second_accounts VALUES (400, 1800000000), (401, 1800000000)")
+        .await;
+    bot.send(left(PERSON)).await.0.unwrap();
+    assert_eq!(bot.number(proven).await, 1);
+    bot.fakes.clock.advance(30 * DAY - 1);
+    bot.round().await;
+    assert_eq!(bot.number(proven).await, 1);
+    bot.fakes.clock.advance(DAY);
+    bot.round().await;
+    assert_eq!(bot.number(proven).await, 0);
 }
 
 #[tokio::test]
@@ -1267,7 +1294,7 @@ async fn a_forgotten_person_is_not_contacted_again() {
         .store
         .call(move |db| {
             let tables: String = db.query_row(tables, [], |row| row.get(0))?;
-            assert_eq!(tables.split(',').count(), 5, "{tables}");
+            assert_eq!(tables.split(',').count(), 6, "{tables}");
             for table in tables.split(',') {
                 db.execute(&format!("DELETE FROM {table} WHERE discord_id = 401"), [])?;
             }
