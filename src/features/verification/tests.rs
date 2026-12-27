@@ -5,7 +5,7 @@ use crate::{
     app,
     error::SendError,
     features::custom_id,
-    outbound::{Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
+    outbound::{Existing, Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
     store::Store,
     testing::{
         CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
@@ -171,7 +171,7 @@ impl MemberLookup for Broken {
         Box::pin(async { Err(self.0) })
     }
 
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async { Err(self.0) })
     }
 
@@ -182,6 +182,10 @@ impl MemberLookup for Broken {
 
 impl crate::outbound::RoleChanges for Broken {
     fn change(&self, _: crate::outbound::RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+
+    fn check(&self, _: Role) -> Boxed<'_, Result<(), SendError>> {
         Box::pin(async { Err(self.0) })
     }
 }
@@ -477,8 +481,8 @@ impl MemberLookup for Watching {
         Box::pin(async { Ok(None) })
     }
 
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
+        Box::pin(async { Ok(Existing::default()) })
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {

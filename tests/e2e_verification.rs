@@ -1,0 +1,283 @@
+//! Verification with the real bot, from a new member to their role, against local servers.
+
+use public_server_bot::testing::{
+    BOT, PERSON,
+    app::{Setup, TestApp, channel_line, dm_line},
+    http::{FakeHttp, Request},
+    payloads::{button_json, command_json, form_json, member_json, role, user},
+};
+use serde_json::{Value, json};
+
+const TYPED: &str = "Synthetic.Person+club@UW.edu";
+const EMAIL: &str = "synthetic.person@uw.edu";
+const LOOKUP: &str = "https://lookup.example.com";
+const RESEND: &str = "https://api.resend.com";
+
+const MEMBER_LINE: &str = "GET /api/v10/guilds/200/members/400";
+const BOT_LINE: &str = "GET /api/v10/guilds/200/members/100";
+const ROLE_LINE: &str = "PUT /api/v10/guilds/200/members/400/roles/800";
+/// What the person sees in place of "the bot is thinking".
+const ANSWER_LINE: &str = "PATCH /api/v10/webhooks/";
+
+struct Services {
+    website: FakeHttp,
+    resend: FakeHttp,
+}
+
+impl Services {
+    async fn start(member: Value) -> Self {
+        Self {
+            website: FakeHttp::start(vec![
+                ("/member-id", 200, json!({"memberId": member})),
+                ("/member-name", 200, json!({"name": "Synthetic Person"})),
+            ])
+            .await,
+            resend: FakeHttp::start(vec![("POST /emails", 200, json!({"id": "1"}))]).await,
+        }
+    }
+
+    fn setup(&self) -> Setup {
+        Setup {
+            settings: vec![
+                ("VERIFICATION_MEMBER_ROLE_ID", "800".into()),
+                ("VERIFICATION_OFFICER_ROLE_ID", "801".into()),
+                ("VERIFICATION_LOOKUP_URL", LOOKUP.into()),
+                ("VERIFICATION_EMAIL_FROM", "cseed <bot@example.com>".into()),
+            ],
+            secrets: vec![
+                ("VERIFICATION_LOOKUP_TOKEN_FILE", "synthetic-lookup-token"),
+                ("VERIFICATION_RESEND_KEY_FILE", "synthetic-resend-key"),
+                (
+                    "VERIFICATION_CODE_KEY_FILE",
+                    "synthetic-code-key-0123456789abcdef",
+                ),
+                (
+                    "VERIFICATION_ADDRESS_KEY_FILE",
+                    "synthetic-address-key-0123456789abc",
+                ),
+            ],
+            urls: vec![
+                (LOOKUP, self.website.url.clone()),
+                (RESEND, self.resend.url.clone()),
+            ],
+            discord: vec![
+                (ROLE_LINE, 204, Value::Null),
+                ("PATCH /api/v10/guilds/200/members/400", 200, member(0)),
+                (MEMBER_LINE, 200, member(0)),
+                ("GET /api/v10/guilds/200/members?", 200, json!([])),
+                ("GET /api/v10/guilds/200/roles", 200, roles()),
+                ("GET /api/v10/users/@me", 200, user(BOT, true)),
+                (BOT_LINE, 200, member_json(BOT, &[900])),
+            ],
+            ..Setup::default()
+        }
+    }
+}
+
+/// The person, who joined this many seconds after the bot first started.
+fn member(after: i64) -> Value {
+    let mut member = member_json(PERSON, &[]);
+    // The fake clock starts at 2027-01-15T08:00:00.
+    let (minutes, seconds) = (after / 60, after % 60);
+    member["joined_at"] = json!(format!("2027-01-15T08:{minutes:02}:{seconds:02}.000000+00:00"));
+    member
+}
+
+/// The Member role, and above it the bot's own, which can manage roles.
+fn roles() -> Value {
+    let mut own = role(900, 1 << 28);
+    own["position"] = json!(5);
+    json!([role(800, 0), own])
+}
+
+fn body(request: &Request) -> Value {
+    serde_json::from_str(&request.body).unwrap()
+}
+
+fn form(action: &str, value: &str) -> Value {
+    form_json(&format!("verification:{action}"), &[("value", value)])
+}
+
+/// The code in the email number `count`.
+async fn code(resend: &FakeHttp, count: usize) -> String {
+    let mail = body(&resend.wait_for("POST /emails", count).await);
+    let text = mail["text"].as_str().unwrap();
+    let is_code = |line: &&str| line.len() == 7 && line.replace(' ', "").parse::<u32>().is_ok();
+    text.lines().find(is_code).unwrap().replace(' ', "")
+}
+
+/// The text of the answer number `count`.
+async fn answer(app: &TestApp, count: usize) -> String {
+    let answer = body(&app.discord.wait_for(ANSWER_LINE, count).await);
+    answer["content"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_new_member_is_invited_and_verifies_across_restarts() {
+    let services = Services::start(json!("m-1")).await;
+    let mut app = TestApp::start(services.setup()).await;
+    let commands = app.discord.wait_for("/guilds/200/commands", 1).await;
+    assert!(commands.body.contains("verification-button"));
+    // The first round has to end first: it records who was here before the bot.
+    app.discord.wait_for("/members?", 1).await;
+
+    app.clock.advance(30);
+    app.discord.answer((MEMBER_LINE, 200, member(30)));
+    app.event("GUILD_MEMBER_ADD", member(30)).await;
+    // The next round is at the next start.
+    app.restart().await;
+    let invitation = body(&app.discord.wait_for(&dm_line(), 1).await);
+    assert!(invitation["content"].as_str().unwrap().contains("**Verify**"));
+
+    app.event(
+        "INTERACTION_CREATE",
+        button_json("verification:start", false),
+    )
+    .await;
+    let opened = body(&app.discord.wait_for("/callback", 1).await);
+    assert_eq!(opened["type"], 9);
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    let code = code(&services.resend, 1).await;
+    let mail = body(&services.resend.requests()[0]);
+    assert_eq!(mail["to"], json!([EMAIL]));
+    assert_eq!(
+        body(&services.website.requests()[0]),
+        json!({"email": EMAIL})
+    );
+
+    app.restart().await;
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    app.discord.wait_for(ROLE_LINE, 1).await;
+    assert!(answer(&app, 2).await.contains("Welcome to cseed"));
+
+    app.event(
+        "INTERACTION_CREATE",
+        button_json("verification:nickname", true),
+    )
+    .await;
+    let named = app
+        .discord
+        .wait_for("PATCH /api/v10/guilds/200/members/400", 1)
+        .await;
+    assert_eq!(body(&named), json!({"nick": "Synthetic Person"}));
+
+    // Using the code again changes nothing, and a restart repeats nothing.
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    assert!(answer(&app, 4).await.contains("already verified"));
+    app.restart().await;
+    app.discord.wait_for("/members?", 4).await;
+    app.stop().await;
+    assert_eq!(app.discord.matching(ROLE_LINE).len(), 1);
+    assert_eq!(app.discord.matching(&dm_line()).len(), 1);
+    assert_eq!(services.resend.requests().len(), 1);
+    app.assert_private(&[EMAIL, TYPED, "synthetic.person", &code]);
+    assert!(app.history_reads().is_empty());
+}
+
+/// Runs one request and one wrong code, and returns everything the person saw.
+async fn seen(member: Value) -> (Vec<Value>, Services) {
+    let services = Services::start(member).await;
+    let mut app = TestApp::start(services.setup()).await;
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    answer(&app, 1).await;
+    services.website.wait_for("/member-id", 1).await;
+    // Stopping lets the handler finish, and with it the email.
+    app.restart().await;
+    app.event("INTERACTION_CREATE", form("code", "no code")).await;
+    answer(&app, 2).await;
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    answer(&app, 3).await;
+    app.stop().await;
+    app.assert_private(&[EMAIL, TYPED]);
+    let mut requests = app.discord.matching("/callback");
+    requests.extend(app.discord.matching(ANSWER_LINE));
+    (requests.iter().map(body).collect(), services)
+}
+
+#[tokio::test]
+async fn known_and_unknown_addresses_look_the_same() {
+    let (known, services) = seen(json!("m-1")).await;
+    assert_eq!(services.resend.requests().len(), 2);
+    let (unknown, services) = seen(Value::Null).await;
+    assert!(services.resend.requests().is_empty());
+    assert_eq!(known.len(), 6);
+    assert_eq!(known, unknown);
+}
+
+#[tokio::test]
+async fn each_failing_service_leaves_the_bot_running() {
+    let services = Services::start(json!("m-1")).await;
+    let mut app = TestApp::start(services.setup()).await;
+    // Refusals, because the bot waits before it repeats a request that may still work.
+    services
+        .website
+        .answer(("/member-id", 401, json!({"error": EMAIL})));
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    assert!(answer(&app, 2).await.starts_with("Sorry"));
+
+    services
+        .website
+        .answer(("/member-id", 200, json!({"memberId": "m-1"})));
+    services
+        .resend
+        .answer(("POST /emails", 422, json!({"message": EMAIL})));
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    code(&services.resend, 1).await;
+    app.restart().await;
+
+    services
+        .resend
+        .answer(("POST /emails", 200, json!({"id": "1"})));
+    app.clock.advance(1);
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    let code = code(&services.resend, 2).await;
+    app.discord
+        .answer((ROLE_LINE, 403, json!({"code": 50_013, "message": EMAIL})));
+    // Stopping lets the bot finish with the email.
+    app.restart().await;
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    assert!(answer(&app, 5).await.contains("a little while"));
+
+    // The next start tries the role again.
+    app.discord.answer((ROLE_LINE, 204, Value::Null));
+    app.restart().await;
+    app.discord.wait_for(ROLE_LINE, 2).await;
+    app.stop().await;
+    assert!(app.logs().contains("refused the bot's token"));
+    app.assert_private(&[EMAIL, TYPED, &code]);
+}
+
+#[tokio::test]
+async fn an_officer_posts_the_button() {
+    let services = Services::start(Value::Null).await;
+    let mut app = TestApp::start(services.setup()).await;
+    app.event("INTERACTION_CREATE", command_json("verification-button"))
+        .await;
+    assert!(answer(&app, 1).await.contains("Only officers"));
+    let mut press = command_json("verification-button");
+    press["member"]["roles"] = json!(["801"]);
+    app.event("INTERACTION_CREATE", press).await;
+    let posted = body(&app.discord.wait_for(&channel_line(), 1).await);
+    assert_eq!(
+        posted["components"][0]["components"][0]["custom_id"],
+        "verification:start"
+    );
+    app.stop().await;
+    assert_eq!(app.discord.matching(&channel_line()).len(), 1);
+}
+
+#[tokio::test]
+async fn practice_mode_sends_no_email() {
+    let services = Services::start(json!("m-1")).await;
+    let mut app = TestApp::start(Setup {
+        practice_mode: true,
+        ..services.setup()
+    })
+    .await;
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    answer(&app, 1).await;
+    app.stop().await;
+    assert!(app.logs().contains("would send an email"));
+    assert!(services.resend.requests().is_empty());
+    app.assert_private(&[EMAIL, TYPED]);
+}

@@ -1,13 +1,11 @@
 //! The website's member lookups. `backend/README.md` in cseed-landing-page describes them.
 
-use crate::{Boxed, error::SendError, outbound::MemberLookup};
+use crate::{Boxed, error::SendError, outbound::{Existing, MemberLookup}};
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// How many IDs the website takes at once.
-const MOST_IDS: usize = 100;
 
 const UNREADABLE: SendError = SendError::Temporary("the membership lookup's answer was unreadable");
 
@@ -91,22 +89,24 @@ impl MemberLookup for Website {
         })
     }
 
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async move {
-            let mut existing = Vec::new();
-            for ids in ids.chunks(MOST_IDS) {
-                let answer = self
-                    .ask("members-present", &json!({"memberIds": ids}))
-                    .await?;
-                let present = answer
-                    .get("memberIds")
-                    .and_then(Value::as_array)
-                    .ok_or(UNREADABLE)?;
-                for id in present {
-                    existing.push(id.as_str().ok_or(UNREADABLE)?.to_owned());
-                }
-            }
-            Ok(existing)
+            let answer = self
+                .ask("members-present", &json!({"memberIds": ids}))
+                .await?;
+            let present = answer.get("memberIds").and_then(Value::as_array);
+            let total = answer.get("totalMembers").and_then(Value::as_u64);
+            let (Some(present), Some(total)) = (present, total) else {
+                return Err(UNREADABLE);
+            };
+            let ids: Option<_> = present
+                .iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            Ok(Existing {
+                ids: ids.ok_or(UNREADABLE)?,
+                total,
+            })
         })
     }
 
@@ -148,9 +148,12 @@ mod tests {
             website.find(&"a@uw.edu".into()).await,
             Ok(Some("m-1".into()))
         );
-        let ids: Vec<_> = (0..101).map(|id| format!("m-{id}")).collect();
-        // Two pages, each answered with the same one member.
-        assert_eq!(website.existing(&ids).await.unwrap().len(), 2);
+        let existing = Existing {
+            ids: vec!["m-1".into()],
+            total: 9,
+        };
+        let ids = ["m-1".to_owned(), "m-2".to_owned()];
+        assert_eq!(website.existing(&ids).await, Ok(existing));
         assert_eq!(
             website.display_name("m-1").await,
             Ok(Some("Synthetic Person".into()))
@@ -158,7 +161,7 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests[0].line, "POST /internal/discord-bot/member-id");
         assert_eq!(requests[0].body, r#"{"email":"a@uw.edu"}"#);
-        assert_eq!(requests[3].body, r#"{"memberId":"m-1"}"#);
+        assert_eq!(requests[2].body, r#"{"memberId":"m-1"}"#);
         for request in requests {
             assert!(!request.line.contains("uw.edu"));
             assert!(
@@ -204,6 +207,20 @@ mod tests {
             let found = website.find(&"a@uw.edu".into()).await;
             assert!(found.is_err(), "{status} {body}: {found:?}");
             assert!(website.existing(&["m-1".into()]).await.is_err(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_list_is_never_an_empty_one() {
+        for answer in [
+            json!({"memberIds": []}),
+            json!({"totalMembers": 9}),
+            json!({"memberIds": null, "totalMembers": 9}),
+            json!({"memberIds": [7], "totalMembers": 9}),
+            json!({"memberIds": [], "totalMembers": -1}),
+        ] {
+            let (website, _server) = website(vec![("/members-present", 200, answer)]).await;
+            assert_eq!(website.existing(&["m-1".into()]).await, Err(UNREADABLE));
         }
     }
 
