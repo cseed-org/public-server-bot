@@ -398,8 +398,7 @@ async fn a_lost_connection_causes_a_check() {
     app.discord
         .answer((CHANNEL_LINE, 200, officer_channel(true)));
     app.disconnect().await;
-    // Before the bot is back.
-    until(|| app.logs().contains(HELD_BACK)).await;
     app.reconnect().await;
+    until(|| app.logs().contains(HELD_BACK)).await;
     app.stop().await;
 }

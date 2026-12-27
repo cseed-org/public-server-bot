@@ -42,17 +42,8 @@ pub enum Viewer {
     Person(Id<UserMarker>),
 }
 
-impl fmt::Display for Viewer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Everyone => f.write_str("everyone"),
-            Self::Role(id) => write!(f, "role {id}"),
-            Self::Person(id) => write!(f, "person {id}"),
-        }
-    }
-}
-
-/// Why the officer channel does not count as private. It is logged, so it holds IDs and no names.
+/// Why the officer channel does not count as private. It is logged, so its text does not say which
+/// person can see the channel. `/roles-summary` does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotPrivate {
     Seen(Vec<Viewer>),
@@ -64,7 +55,23 @@ impl fmt::Display for NotPrivate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Seen(viewers) => {
-                let viewers: Vec<_> = viewers.iter().map(Viewer::to_string).collect();
+                let mut people = 0;
+                let mut viewers: Vec<_> = viewers
+                    .iter()
+                    .filter_map(|viewer| match viewer {
+                        Viewer::Everyone => Some("everyone".to_owned()),
+                        Viewer::Role(id) => Some(format!("role {id}")),
+                        Viewer::Person(_) => {
+                            people += 1;
+                            None
+                        }
+                    })
+                    .collect();
+                match people {
+                    0 => {}
+                    1 => viewers.push("a person".to_owned()),
+                    _ => viewers.push(format!("{people} people")),
+                }
                 write!(f, "{} can see the officer channel", viewers.join(", "))
             }
             Self::Unknown(error) => error.fmt(f),
@@ -84,7 +91,7 @@ pub trait ChannelPrivacy: Send + Sync {
     fn check<'a>(&'a self, audience: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>>;
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
     /// Counts what may have changed who can see the channel.
     changes: u64,
@@ -93,12 +100,25 @@ struct State {
     /// What the last check said. `None` before the first one.
     verdict: Option<Result<(), NotPrivate>>,
     next_check: Option<Instant>,
+    /// Without a connection, Discord does not report changes.
+    disconnected: bool,
+    /// Since when notices are held back.
+    closed_since: Option<Instant>,
 }
 
 impl State {
     /// A change since the last check may have opened the channel to others.
     fn is_open(&self) -> bool {
-        self.verdict == Some(Ok(())) && self.checked == self.changes
+        self.verdict == Some(Ok(())) && self.checked == self.changes && !self.disconnected
+    }
+
+    /// Call this after every change that can open or close it.
+    fn note_since(&mut self) {
+        if self.is_open() {
+            self.closed_since = None;
+        } else {
+            self.closed_since.get_or_insert_with(Instant::now);
+        }
     }
 }
 
@@ -132,7 +152,14 @@ impl OfficerChannel {
             id,
             audience,
             privacy,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                changes: 0,
+                checked: 0,
+                verdict: None,
+                next_check: None,
+                disconnected: false,
+                closed_since: Some(Instant::now()),
+            }),
             changed: Notify::new(),
             opened: Notify::new(),
         }
@@ -157,8 +184,36 @@ impl OfficerChannel {
     /// The channel or a role may have changed. Holds notices back until the next check, which is
     /// then due at once.
     pub fn note_change(&self) {
-        self.state().changes += 1;
+        let mut state = self.state();
+        state.changes += 1;
+        state.note_since();
+        drop(state);
         self.changed.notify_one();
+    }
+
+    /// Changes go unnoticed without a connection, but the bot could still post. Holds notices back
+    /// until it is connected again and has checked.
+    pub fn note_connection(&self, connected: bool) {
+        let mut state = self.state();
+        let was_lost = std::mem::replace(&mut state.disconnected, !connected);
+        state.note_since();
+        drop(state);
+        if connected && was_lost {
+            self.note_change();
+        }
+    }
+
+    /// For how long notices have been held back, and why. `None` while they are not.
+    #[must_use]
+    pub fn held_back(&self) -> Option<(Duration, NotPrivate)> {
+        let state = self.state();
+        let since = state.closed_since?;
+        let reason = match &state.verdict {
+            Some(Err(reason)) => reason.clone(),
+            // The next check will tell.
+            Some(Ok(())) | None => HELD_BACK.into(),
+        };
+        Some((since.elapsed(), reason))
     }
 
     /// Resolves when notices may go out again. Only one job can wait for it.
@@ -183,6 +238,7 @@ impl OfficerChannel {
             state.checked = changes;
             let wait = if verdict.is_ok() { CHECK_EVERY } else { RETRY };
             state.next_check = Some(Instant::now() + wait);
+            state.note_since();
             (before, state.is_open() && !was_open)
         };
         // Once for each reason, however often the check repeats.
@@ -270,6 +326,47 @@ mod tests {
         channel.check_when_due().await;
         assert!(channel.is_open() && channel.is_private());
         channel.opened().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_stays_closed_without_a_connection() {
+        let (channel, _) = channel(None);
+        channel.note_connection(true);
+        channel.check_when_due().await;
+        channel.opened().await;
+        channel.note_connection(false);
+        assert!(!channel.is_open());
+        // The usual check cannot open it.
+        channel.check_when_due().await;
+        assert!(!channel.is_open() && channel.is_private());
+        channel.note_connection(true);
+        assert!(!channel.is_open(), "something may have changed meanwhile");
+        let start = Instant::now();
+        channel.check_when_due().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(channel.is_open());
+        channel.opened().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_says_since_when_and_why_it_is_closed() {
+        let (channel, fake) = channel(None);
+        let minute = Duration::from_secs(60);
+        let unknown = NotPrivate::from(HELD_BACK);
+        time::advance(minute).await;
+        assert_eq!(channel.held_back(), Some((minute, unknown.clone())));
+        channel.check_when_due().await;
+        assert_eq!(channel.held_back(), None);
+
+        channel.note_change();
+        time::advance(minute).await;
+        assert_eq!(channel.held_back(), Some((minute, unknown)));
+        fake.answer(Err(PUBLIC));
+        channel.check_when_due().await;
+        time::advance(minute).await;
+        // Since it closed, not since the last check or change.
+        channel.note_change();
+        assert_eq!(channel.held_back(), Some((2 * minute, PUBLIC)));
     }
 
     #[tokio::test(start_paused = true)]
