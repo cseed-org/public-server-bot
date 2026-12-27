@@ -116,6 +116,7 @@ pub async fn run(
         token: config.discord_token,
         health_file: config.health_file,
         silence_limit: SILENCE_LIMIT,
+        health_interval: health::INTERVAL,
         url: registry.services.gateway_url(),
     };
     match discord::run(&gateway, registry.features, context, &mut shutdown).await {
