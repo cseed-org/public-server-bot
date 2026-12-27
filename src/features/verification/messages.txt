@@ -24,11 +24,11 @@ Not a member yet? You can join at cseed.co.
 What I store: {privacy_link}
 
 === code_sent ===
-If that address belongs to a cseed member, a 6-digit code is on its way to it. The code works once and lasts 10 minutes.
+If that address belongs to a cseed member and hasn't had too many codes or wrong tries lately, a 6-digit code is on its way to it. The code works once and lasts 10 minutes.
 
-When you have it, press **Enter code**. If nothing arrives, check your spam folder and that you used the address you joined cseed with.
+When you have it, press **Enter code**. If nothing arrives in a few minutes, check your spam folder and that you used the address you joined cseed with, or press **Get help**.
 
-Lost access to your school address? Press **Can't use that address**. For anything else, press **Get help**. Either way, an officer will sort it out.
+Lost access to your school address? Press **Can't use that address**. An officer will sort it out.
 
 === bad_address ===
 That doesn't look like a school address. Please use the one you joined cseed with, ending in @uw.edu or @cs.washington.edu.
@@ -40,7 +40,7 @@ You asked for a code less than a minute ago. Please wait a moment and try again.
 You've asked for 3 codes today, which is the most I can send you in a day. If you still have tries left, the last one works until 10 minutes after it was sent. You can try again tomorrow, or press **Get help**.
 
 === address_limit ===
-Too many codes have been requested for that address lately, so I can't send another one. Press **Get help** and an officer will sort it out.
+You have asked for too many codes for that address lately. Press **Get help** and an officer will sort it out.
 
 === locked ===
 There have been too many wrong codes, so I can't check any more for you. Press **Get help** and an officer will sort it out.
