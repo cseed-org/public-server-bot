@@ -859,6 +859,8 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
     ];
     // The deletion clears this one by itself.
     const CLEARED: &str = "roles_requests.officer_id";
+    // The name of a feature.
+    const FEATURE: &str = "migrations.owner";
     let rig = Rig::new(builders([])).await;
     let columns: Vec<(String, String)> = rig
         .sql(|db| {
@@ -876,7 +878,7 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
         let suspect = column.ends_with("_id") || person.iter().any(|word| column.contains(word));
         let known = column == "discord_id"
             || NOT_A_PERSON.contains(&column.as_str())
-            || format!("{table}.{column}") == CLEARED;
+            || [CLEARED, FEATURE].contains(&format!("{table}.{column}").as_str());
         assert!(!suspect || known, "{table}.{column}: does it hold a person's Discord ID?");
     }
 }
@@ -1407,7 +1409,8 @@ fn the_feature_needs_all_of_its_settings_or_none() {
         settings.push(("ROLES_DASHBOARD_URL", url));
         let problems = registered(&settings).1.to_string();
         assert!(problems.contains("must be the dashboard's address"), "{url}");
-        assert!(!problems.contains(url), "{problems}");
+        // The example in the message starts the same way.
+        assert!(url == "https://" || !problems.contains(url), "{problems}");
     }
     settings.push(("ROLES_DASHBOARD_URL", "https://dashboard.example.com"));
     settings.push(("ROLES_BUILDER_ID", "804"));

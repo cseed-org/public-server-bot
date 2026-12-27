@@ -1,7 +1,8 @@
 -- Questions for officers: 'help' asks to give the Member role, 'review' asks to take a role away.
--- AUTOINCREMENT, because buttons on old messages carry these ids: one must never be used again.
+-- Buttons on old messages carry these ids, so one must never be used again, even once its row is
+-- deleted. The code picks them for that reason.
 CREATE TABLE roles_requests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('help', 'review')),
     discord_id INTEGER NOT NULL,
     role_id INTEGER NOT NULL,

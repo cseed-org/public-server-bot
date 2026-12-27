@@ -81,8 +81,15 @@ fn request(row: &Row<'_>) -> rusqlite::Result<Request> {
     })
 }
 
-const INSERT: &str = "INSERT INTO roles_requests (kind, discord_id, role_id, reason, created_at)
-    VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING";
+/// The highest request ID that a deletion may have removed.
+const LAST_DELETED: &str = "last-deleted-request";
+
+/// Never uses an ID again: an old message's buttons would then decide about someone else.
+const INSERT: &str = "INSERT INTO roles_requests (id, kind, discord_id, role_id, reason, created_at)
+    VALUES (1 + max(
+        (SELECT coalesce(max(id), 0) FROM roles_requests),
+        (SELECT coalesce(max(value), 0) FROM roles_state WHERE name = 'last-deleted-request')
+    ), ?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING";
 
 pub async fn ask_for_help(
     store: &Store,
@@ -504,6 +511,11 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
          SELECT message_id, id FROM roles_requests
          WHERE discord_id = ?1 AND message_id IS NOT NULL",
         [person],
+    )?;
+    transaction.execute(
+        "INSERT INTO roles_state (name, value) SELECT ?1, coalesce(max(id), 0) FROM roles_requests
+         WHERE true ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)",
+        [LAST_DELETED],
     )?;
     let mut forgotten = Forgotten {
         rows: 0,
