@@ -72,6 +72,7 @@ impl Check {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
     id: Id<MessageMarker>,
+    /// In the message, or in one inside it.
     has_content: bool,
 }
 
@@ -91,57 +92,66 @@ struct Watched {
 }
 
 impl Watched {
-    /// Discord always sends a bot the content of its own messages and of those that mention it,
-    /// reply pings included, so they say nothing about the setting. Notices, such as that someone
-    /// joined, never hold text.
+    /// Notices, such as that someone joined, never hold text.
     fn note(&mut self, message: &Message, bot: Id<UserMarker>) {
-        if message.author.id == bot
-            || !matches!(message.kind, MessageType::Regular | MessageType::Reply)
-        {
+        if !matches!(message.kind, MessageType::Regular | MessageType::Reply) {
             return;
         }
-        if message.mentions.iter().any(|mention| mention.id == bot) {
-            self.nested.extend(nested(message, bot));
-        } else {
+        if !may_always_read(message, bot) {
             self.others.push(Seen {
                 id: message.id,
-                has_content: has_content(message),
+                has_content: has_content(message) || has_nested_content(message, bot),
             });
+        } else if message.author.id != bot {
+            self.nested.extend(nested(message, bot));
         }
     }
 }
 
-/// Everything that the Message Content setting covers, and stickers.
+/// Discord always sends a bot the content of its own messages and of those that mention it, reply
+/// pings included, so they say nothing about the setting.
+fn may_always_read(message: &Message, bot: Id<UserMarker>) -> bool {
+    message.author.id == bot || message.mentions.iter().any(|mention| mention.id == bot)
+}
+
+/// Everything that the Message Content setting covers. It does not cover stickers.
 fn has_content(message: &Message) -> bool {
     !message.content.is_empty()
         || !message.embeds.is_empty()
         || !message.attachments.is_empty()
         || !message.components.is_empty()
-        || !message.sticker_items.is_empty()
         || message.poll.is_some()
+}
+
+/// Whether a replied-to or forwarded message inside this one carries content that the bot may not
+/// read anyway.
+fn has_nested_content(message: &Message, bot: Id<UserMarker>) -> bool {
+    let replied_to = message.referenced_message.as_deref();
+    let forwarded = message.message_snapshots.iter().any(|snapshot| {
+        let message = &snapshot.message;
+        let mentioned = message.mentions.iter().any(|mention| mention.id == bot);
+        !mentioned
+            && (!message.content.is_empty()
+                || !message.embeds.is_empty()
+                || !message.attachments.is_empty()
+                || !message.components.is_empty())
+    });
+    forwarded || replied_to.is_some_and(|other| !may_always_read(other, bot) && has_content(other))
 }
 
 fn nested(message: &Message, bot: Id<UserMarker>) -> Option<Nested> {
     let id = message.reference.as_ref()?.message_id?;
     let replied_to = message.referenced_message.as_deref();
-    if replied_to.is_some_and(|other| other.author.id == bot) {
+    if replied_to.is_some_and(|other| may_always_read(other, bot)) {
         return None;
     }
-    let forwarded = message.message_snapshots.iter().any(|snapshot| {
-        let message = &snapshot.message;
-        !message.content.is_empty()
-            || !message.embeds.is_empty()
-            || !message.attachments.is_empty()
-            || !message.components.is_empty()
-            || !message.sticker_items.is_empty()
-    });
     Some(Nested {
         id,
-        has_content: forwarded || replied_to.is_some_and(has_content),
+        has_content: has_nested_content(message, bot),
     })
 }
 
-/// Messages that hold content for certain, because the history showed it.
+/// Messages that hold content for certain, because it arrived or because the history showed it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
     pub messages: u32,
@@ -170,30 +180,38 @@ pub struct Report {
     pub setting_on: bool,
     /// Messages without a mention, seen both live and in the history.
     pub compared: u32,
+    /// How many of those have content in the history.
+    pub history: u32,
     pub live: Tally,
     /// Messages that a message mentioning the bot answers or forwards.
     pub nested: Tally,
 }
 
 impl Report {
-    fn new(setting_on: bool, watched: &Watched, history: &[Message]) -> Self {
+    fn new(setting_on: bool, watched: &Watched, history: &[Message], bot: Id<UserMarker>) -> Self {
         let mut report = Self {
             setting_on,
             compared: 0,
+            history: 0,
             live: Tally::default(),
             nested: Tally::default(),
         };
         let past = |id| history.iter().find(|message| message.id == id);
+        let holds = |message: &Message| has_content(message) || has_nested_content(message, bot);
         for seen in &watched.others {
-            if let Some(message) = past(seen.id) {
-                report.compared += 1;
-                if has_content(message) {
-                    report.live.add(seen.has_content);
-                }
+            let in_history = past(seen.id);
+            let proven = in_history.is_some_and(holds);
+            report.compared += u32::from(in_history.is_some());
+            report.history += u32::from(proven);
+            // Content that arrived counts even if the history no longer reaches the message.
+            if proven || seen.has_content {
+                report.live.add(seen.has_content);
             }
         }
         for nested in &watched.nested {
-            if nested.has_content || past(nested.id).is_some_and(has_content) {
+            let proven = past(nested.id)
+                .is_some_and(|message| !may_always_read(message, bot) && has_content(message));
+            if proven || nested.has_content {
                 report.nested.add(nested.has_content);
             }
         }
@@ -204,13 +222,13 @@ impl Report {
     /// needs a message that holds content for certain.
     #[must_use]
     pub const fn is_conclusive(&self) -> bool {
-        self.setting_on && self.live.messages > 0
+        self.setting_on && self.history > 0
     }
 }
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let history = match (self.compared, self.live.messages) {
+        let history = match (self.compared, self.history) {
             (0, _) => "unknown",
             (_, 0) => "no",
             _ => "yes",
@@ -218,7 +236,7 @@ impl fmt::Display for Report {
         writeln!(f, "message_content_setting_on: {}", self.setting_on)?;
         writeln!(f, "message_content_intent_requested: false")?;
         writeln!(f, "messages_seen_live_and_in_history: {}", self.compared)?;
-        writeln!(f, "with_content_in_history: {}", self.live.messages)?;
+        writeln!(f, "with_content_in_history: {}", self.history)?;
         writeln!(f, "with_content_live: {}", self.live.received)?;
         writeln!(f, "history_content_received: {history}")?;
         writeln!(f, "live_content_received: {}", self.live.verdict())?;
@@ -246,7 +264,7 @@ pub async fn run(check: &Check, watched: impl Future<Output = ()>) -> Result<Rep
         )
     });
 
-    let seen = watch(check, watched).await?;
+    let (bot, seen) = watch(check, watched).await?;
 
     let messages = http
         .channel_messages(check.channel)
@@ -256,10 +274,13 @@ pub async fn run(check: &Check, watched: impl Future<Output = ()>) -> Result<Rep
         .models()
         .await
         .map_err(|_| Failure("the channel's history could not be read"))?;
-    Ok(Report::new(setting_on, &seen, &messages))
+    Ok(Report::new(setting_on, &seen, &messages, bot))
 }
 
-async fn watch(check: &Check, watched: impl Future<Output = ()>) -> Result<Watched, Failure> {
+async fn watch(
+    check: &Check,
+    watched: impl Future<Output = ()>,
+) -> Result<(Id<UserMarker>, Watched), Failure> {
     let mut shard = discord::shard(
         &check.token,
         INTENTS,
@@ -290,10 +311,8 @@ async fn watch(check: &Check, watched: impl Future<Output = ()>) -> Result<Watch
         () = watched => {}
     }
     discord::close(&mut shard).await;
-    if bot.is_none() {
-        return Err(Failure("the connection to Discord was not ready in time"));
-    }
-    Ok(seen)
+    let bot = bot.ok_or(Failure("the connection to Discord was not ready in time"))?;
+    Ok((bot, seen))
 }
 
 #[allow(clippy::print_stdout, clippy::print_stderr)] // A command-line tool.
@@ -307,8 +326,8 @@ pub async fn main(get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
         }
     };
     eprintln!(
-        "Watching for {} seconds. In the test channel, post text without mentioning the bot, then \
-         reply to that text and type an @mention of the bot.",
+        "Watching for {} seconds. In the test channel, without mentioning the bot, post text, reply \
+         to it, and forward it. Then reply to it once more with an @mention of the bot.",
         WATCH.as_secs()
     );
     match run(&check, time::sleep(WATCH)).await {

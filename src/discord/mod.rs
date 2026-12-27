@@ -7,6 +7,7 @@ pub mod rest;
 use crate::{
     features::{Context, Feature, Incoming, Mention},
     health,
+    store::Store,
 };
 use dispatch::Dispatcher;
 use futures_util::StreamExt as _;
@@ -53,6 +54,9 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The bot is unhealthy once the database has not answered for this many health intervals.
+const DATABASE_PATIENCE: u32 = 3;
+
 /// Whether a person @mentioned the bot itself, in `guild`.
 ///
 /// Replying to the bot puts it in `mentions` without the person typing a mention, so the text
@@ -76,6 +80,8 @@ pub struct Gateway {
     /// Stop, so that Docker restarts the bot, after this long without hearing from Discord.
     /// Even a quiet server answers a heartbeat about every 41 seconds.
     pub silence_limit: Duration,
+    /// How often to check the database and refresh the health file. Shorter than the silence limit.
+    pub health_interval: Duration,
     /// A fake server's address in tests. `None` connects to Discord.
     pub url: Option<String>,
 }
@@ -220,6 +226,12 @@ impl Session {
     }
 }
 
+/// Waits, then asks the database whether it works.
+async fn check_database(store: &Store, wait: Duration) -> bool {
+    time::sleep(wait).await;
+    store.is_working().await
+}
+
 /// Runs until `shutdown` resolves or the bot has to stop. It only reads events: features handle
 /// them elsewhere, because a slow handler here would stop the heartbeats.
 pub async fn run(
@@ -244,11 +256,16 @@ pub async fn run(
         guild_available: false,
     };
     let store = context.store.clone();
+    // A long job, such as a backup, can keep the database busy. The loop never waits for the
+    // answer, and only notes when one last came.
+    let checking = check_database(&store, gateway.health_interval);
+    tokio::pin!(checking);
+    let mut answered = (true, Instant::now());
     let mut database_works = true;
     let mut dispatcher = Dispatcher::start(features, context);
     let mut healthy = false;
     let mut heard = Instant::now();
-    let mut tick = time::interval(health::INTERVAL.min(gateway.silence_limit));
+    let mut tick = time::interval(gateway.health_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
 
@@ -266,11 +283,10 @@ pub async fn run(
                 if heard.elapsed() >= gateway.silence_limit {
                     break Err(GatewayError::Silent);
                 }
-                let works = store.is_working().await;
-                if database_works && !works {
-                    tracing::error!("the database does not answer");
-                }
-                database_works = works;
+            }
+            works = &mut checking => {
+                answered = (works, Instant::now());
+                checking.set(check_database(&store, gateway.health_interval));
             }
             item = shard.next() => match item {
                 None => break Err(GatewayError::Refused),
@@ -293,6 +309,12 @@ pub async fn run(
                 Some(Err(error)) => tracing::warn!("{}", describe(&error)),
             },
         }
+        let works =
+            answered.0 && answered.1.elapsed() < gateway.health_interval * DATABASE_PATIENCE;
+        if database_works && !works {
+            tracing::error!("the database does not answer");
+        }
+        database_works = works;
         let now_healthy =
             shard.state().is_identified() && session.guild_available && database_works;
         if ticked || now_healthy != healthy {
