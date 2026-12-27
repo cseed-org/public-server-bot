@@ -1295,6 +1295,58 @@ async fn alerts_are_kept_until_the_officer_channel_is_private() {
     }
 }
 
+#[tokio::test]
+async fn only_the_newest_alert_of_a_kind_is_kept() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    let (channel, privacy) = bot.hold_back();
+    let (logs, _guard) = Logs::collect(tracing::Level::INFO);
+    let context = &bot.fakes.context;
+    for (name, text) in [("mail", "First"), ("role", "Other"), ("mail", "Second")] {
+        bot.feature.alert(name, text, None, context).await;
+        bot.fakes.clock.advance(DAY);
+    }
+    assert!(!logs.text().contains("officers could not be told"));
+    *privacy.0.lock().unwrap() = Ok(());
+    channel.check_when_due().await;
+    let told = bot.round().await;
+    let told = notices(&told);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].ends_with(": Other.") && told[1].ends_with(": Second."));
+
+    // One that cannot be kept is at least in the log.
+    bot.hold_back();
+    bot.run("PRAGMA query_only = 1").await;
+    let context = &bot.fakes.context;
+    bot.feature.alert("lookup", "Third", None, context).await;
+    assert!(logs.text().contains("officers could not be told"));
+}
+
+#[tokio::test]
+async fn a_refused_notice_is_tried_again_an_hour_later() {
+    for (error, tries) in [(BROKEN, 60), (SendError::Refused("synthetic"), 1)] {
+        let mut bot = Bot::new();
+        bot.round().await;
+        bot.run("INSERT INTO verification_marks VALUES ('deleted_meanwhile:1800000000', 0)")
+            .await;
+        let officers = Arc::new(Forgetful {
+            fails: Mutex::new(Some(error)),
+            nonces: Mutex::default(),
+        });
+        let mut senders = senders(&bot.fakes.world);
+        senders.officers = officers.clone();
+        bot.use_senders(senders);
+        for _ in 0..60 {
+            bot.round().await;
+            bot.fakes.clock.advance(60);
+        }
+        let tried = || officers.nonces.lock().unwrap().len();
+        assert_eq!(tried(), tries);
+        bot.round().await;
+        assert_eq!(tried(), tries + 1);
+    }
+}
+
 /// Posts every notice. After that, the database cannot save any more.
 struct FillsUp {
     store: Store,
@@ -1475,6 +1527,7 @@ impl Bot {
         let seen = Err(NotPrivate::Unknown(BROKEN));
         let privacy = Arc::new(Privacy(Mutex::new(seen)));
         let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+        channel.note_connection(true);
         let channel = Arc::new(channel);
         let outbound = self.fakes.context.outbound.clone();
         self.fakes.context.outbound = outbound.with_officer_channel(channel.clone());

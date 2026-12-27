@@ -122,7 +122,8 @@ impl State {
     }
 }
 
-/// The officer channel, and whether notices may go there. Until the first check they may not.
+/// The officer channel, and whether notices may go there. Until the bot is connected and has
+/// checked, they may not.
 pub struct OfficerChannel {
     pub id: Id<ChannelMarker>,
     audience: Audience,
@@ -157,7 +158,7 @@ impl OfficerChannel {
                 checked: 0,
                 verdict: None,
                 next_check: None,
-                disconnected: false,
+                disconnected: true,
                 closed_since: Some(Instant::now()),
             }),
             changed: Notify::new(),
@@ -303,6 +304,7 @@ mod tests {
             release,
         });
         let channel = OfficerChannel::new(Id::new(1), Audience::default(), fake.clone());
+        channel.state().disconnected = false;
         (Arc::new(channel), fake)
     }
 
@@ -330,8 +332,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn it_stays_closed_without_a_connection() {
-        let (channel, _) = channel(None);
+        let (_, fake) = channel(None);
+        let channel = OfficerChannel::new(Id::new(1), Audience::default(), fake);
+        // The first check can come before the first connection.
+        channel.check_when_due().await;
+        assert!(!channel.is_open() && channel.is_private());
         channel.note_connection(true);
+        assert!(!channel.is_open());
         channel.check_when_due().await;
         channel.opened().await;
         channel.note_connection(false);
