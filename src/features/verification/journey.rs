@@ -4,8 +4,8 @@ use super::{
     Verification,
     address::Address,
     codes::{
-        self, Entry, Person, REQUESTS_FOR_NEW_ACCOUNTS, REQUESTS_PER_DAY, ROLE_REASON, Refusal,
-        Request,
+        self, Begun, Entry, Person, REQUESTS_FOR_NEW_ACCOUNTS, REQUESTS_PER_DAY, ROLE_REASON,
+        Refusal, Request,
     },
     deliveries::Place,
     keys::{self, Binding},
@@ -73,8 +73,7 @@ struct Started {
     address: Address,
     code: String,
     request: String,
-    /// Which of the day's requests this is.
-    number: i64,
+    begun: Begun,
 }
 
 impl Verification {
@@ -102,12 +101,16 @@ impl Verification {
             cancel(started.request, context).await?;
             return answered;
         }
-        let number = started.number;
+        let begun = started.begun;
         place.send(Delivery {
             from: Box::new(from.clone()),
             started,
         });
-        self.alert_requests(number, context).await;
+        // Not before the answer, which must not take longer than usual.
+        if begun.used_up {
+            self.alert_shared_address(context).await;
+        }
+        self.alert_requests(begun.number, context).await;
         Ok(())
     }
 
@@ -179,21 +182,16 @@ impl Verification {
             .store
             .call(move |db| codes::begin(db, &record, day_limit, now))
             .await?;
-        let number = match begun {
-            Ok(number) => number,
-            Err(refusal) => {
-                if refusal == (Refusal::AddressLimit { shared: true }) {
-                    self.alert_shared_address(context).await;
-                }
-                return Ok((self.refusal(refusal), None));
-            }
+        let begun = match begun {
+            Ok(begun) => begun,
+            Err(refusal) => return Ok((self.refusal(refusal), None)),
         };
         let choices = [ui::ENTER, ui::RESEND, ui::HELP_LAPSED, ui::HELP];
         let started = Started {
             address,
             code,
             request,
-            number,
+            begun,
         };
         Ok((
             ui::message(&texts.code_sent, &choices),
@@ -208,7 +206,7 @@ impl Verification {
             Refusal::PersonLimit => {
                 ui::message(&texts.person_limit, &[ui::ENTER, ui::HELP_TOO_MANY])
             }
-            Refusal::AddressLimit { .. } => {
+            Refusal::AddressLimit => {
                 ui::message(&texts.address_limit, &[ui::ENTER, ui::HELP_TOO_MANY])
             }
             Refusal::Locked => ui::message(&texts.locked, &[ui::HELP_TOO_MANY]),
@@ -225,6 +223,8 @@ impl Verification {
     ) -> Result<Option<Mail>, Failure> {
         let now = context.clock.now();
         let request = started.request.clone();
+        // From here on, an address that is used up is one that belongs to nobody.
+        let membership = membership.filter(|_| !started.begun.used_up);
         let send = context
             .store
             .call(move |db| codes::ready(db, &request, membership.as_deref(), now))
@@ -286,6 +286,23 @@ impl Verification {
         from: &Interaction,
         who: Person,
         context: &Context,
+    ) -> Result<(), Failure> {
+        let mut used_up = false;
+        let work = self.enter_code(from, who, &mut used_up, context);
+        let answered = self.answer(from, context, work).await;
+        // Not before the answer, which must not take longer than usual.
+        if used_up {
+            self.alert_shared_address(context).await;
+        }
+        answered
+    }
+
+    async fn enter_code(
+        &self,
+        from: &Interaction,
+        who: Person,
+        used_up: &mut bool,
+        context: &Context,
     ) -> Result<Outgoing, Failure> {
         let texts = &self.0.texts;
         if let Err(answer) = self.check(who, context).await? {
@@ -296,15 +313,13 @@ impl Verification {
         let code = code.unwrap_or_default();
         let now = context.clock.now();
         let settings = self.0.clone();
-        let entry = context
+        let entry;
+        (entry, *used_up) = context
             .store
             .call(move |db| codes::enter(db, &settings.keys, who, &code, now))
             .await?;
         if matches!(entry, Entry::Wrong { .. } | Entry::OutOfTries) {
             self.watch_failures(context).await?;
-        }
-        if entry == (Entry::Locked { shared: true }) {
-            self.alert_shared_address(context).await;
         }
         Ok(match entry {
             Entry::NoCode => ui::message(&texts.no_code, &[ui::RESEND, ui::HELP]),
@@ -314,7 +329,7 @@ impl Verification {
                 ui::message(text, &[ui::ENTER, ui::RESEND, ui::HELP])
             }
             Entry::OutOfTries => ui::message(&texts.out_of_tries, &[ui::RESEND, ui::HELP]),
-            Entry::Locked { .. } => ui::message(&texts.locked, &[ui::HELP_TOO_MANY]),
+            Entry::Locked => ui::message(&texts.locked, &[ui::HELP_TOO_MANY]),
             Entry::OtherAccount(other) => {
                 self.report_other_account(who, other, context).await;
                 ui::message(&texts.other_account, &[ui::HELP_SECOND_ACCOUNT])
@@ -401,10 +416,21 @@ impl Verification {
                 action: RoleAction::Add,
                 reason: ROLE_REASON,
             };
-            match context.outbound.change_role(change).await {
-                Ok(Sent::Yes) => {}
-                // Still owed. It is given after practice mode.
-                Ok(Sent::Practice) => return Ok(false),
+            let result = context.outbound.change_role_if(change, people::role_owed);
+            let result = result.await;
+            // Unless Discord refused, it may have made the change, even if its answer got lost.
+            let maybe_given = matches!(result, Ok(Some(Sent::Yes)) | Err(SendError::Temporary(_)));
+            let linked = context.store.call(move |db| people::is_linked(db, who));
+            if !linked.await? {
+                if maybe_given {
+                    self.report_deleted_meanwhile(context).await;
+                }
+                return Ok(false);
+            }
+            match result {
+                Ok(Some(Sent::Yes)) => {}
+                // Practice: still owed, and given after practice mode. None: no longer owed.
+                Ok(Some(Sent::Practice) | None) => return Ok(false),
                 Err(error) => {
                     let text = "The Member role could not be given. The bot will keep trying";
                     self.alert("role", text, Some(error), context).await;
@@ -414,6 +440,18 @@ impl Verification {
         }
         self.settle_role(who, context).await?;
         Ok(true)
+    }
+
+    /// Their entry in the role log is gone too, so nothing else would tell officers.
+    async fn report_deleted_meanwhile(&self, context: &Context) {
+        let text = "An officer deleted someone's data just as the bot was giving them the Member \
+                    role, so they may have the role now. The bot no longer knows who it was. \
+                    Please check in Discord the people whose data was deleted in the last few \
+                    minutes.";
+        let notice = ui::message(text, &[]);
+        if let Err(error) = context.outbound.officer_notice(&notice).await {
+            tracing::error!("officers were not told to check a deleted person's role: {error}");
+        }
     }
 
     async fn settle_role(&self, who: Person, context: &Context) -> Result<(), Failure> {
