@@ -94,3 +94,19 @@ thanks so much that was super helpful!
 where can i find the link to the instagram
 can i bring a friend to the next event
 im so tired this week was all midterms, is the demo day still on friday?
+
+# From the third review: ordinary uses of the listed phrases.
+the bot is not responding
+my mentor isnt responding to my email
+the join page is not responding
+buildspace server not responding, who do i ask
+can i bring a whole bottle of soda to saturdays
+i was jumped into the group chat, what is cseed
+is there a painless way to deploy my app
+i built a pill reminder app that counts pills
+my app is hearing voices wrong, speech to text help
+run sh again and it still fails
+can someone stop the pain of merge conflicts
+i was doing something stupid with git, help
+claude keeps telling me to do it in rust
+nobody needs me at the table, can i go to saturdays instead

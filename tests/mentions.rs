@@ -879,13 +879,36 @@ async fn lost_answers_never_give_two_threads_or_two_replies() {
         *fakes.world.lost_threads.lock().unwrap() = lost_threads;
         *fakes.world.lost_messages.lock().unwrap() = lost_messages;
         let mention = mention(500, PERSON, "when does alpha start?");
-        let result = feature(false).handle(mention, &fakes.context).await;
+        let (feature, alerts) = feature_with_alerts();
+        let result = feature.handle(mention, &fakes.context).await;
         let case = format!("{lost_threads} {lost_messages}");
+        assert_eq!(*alerts.lock().unwrap(), [], "{case}");
         assert_eq!(result.is_ok(), works, "{case}");
         assert_eq!(threads(&fakes), [500], "{case}");
         let reply = (place, "Alpha starts at noon.".to_owned());
         assert_eq!(sent(&fakes), [reply], "{case}");
     }
+}
+
+/// Officers can do nothing about an outage.
+#[tokio::test(start_paused = true)]
+async fn an_outage_without_a_thread_gives_a_reply_in_the_channel_and_no_alert() {
+    let fakes = Fakes::new();
+    let (feature, alerts) = feature_with_alerts();
+    *fakes.world.lost_threads.lock().unwrap() = 3;
+    let unknown = SendError::Refused("synthetic");
+    fakes
+        .world
+        .closed
+        .lock()
+        .unwrap()
+        .insert(Id::new(500), unknown);
+    say(&feature, &fakes, 500, "when does alpha start?").await;
+    assert_eq!(
+        sent(&fakes),
+        [(CHANNEL, "Alpha starts at noon.".to_owned())]
+    );
+    assert_eq!(*alerts.lock().unwrap(), []);
 }
 
 /// Lets the check of the channels run a few times. Paused time jumps ahead.

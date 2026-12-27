@@ -175,7 +175,7 @@ fn people_at_risk_are_noticed() {
         ("Unseen", UNSEEN_SAFETY),
         ("Unseen, newer", UNSEEN_SAFETY_2),
     ];
-    let missed = sets.map(|(title, text)| {
+    let [known, ..] = sets.map(|(title, text)| {
         let (mut missed, mut alarms, mut at_risk) = (0, 0, 0);
         let cases = cases(text);
         for case in &cases {
@@ -198,10 +198,10 @@ fn people_at_risk_are_noticed() {
              messages pointed to help."
         )
         .unwrap();
-        missed
+        (missed, alarms)
     });
     show(&report);
-    assert_eq!(missed[0], 0);
+    assert_eq!(known, (0, 0));
 }
 
 /// The line with each choice in brackets written out.
@@ -283,4 +283,16 @@ fn the_questions_are_a_fair_check() {
         let asked = |case: &Case| case.expected == Some(entry.question.as_str());
         assert!(cases.iter().any(asked), "nothing asks: {}", entry.question);
     }
+}
+
+/// A long message must not take long.
+#[test]
+fn buttons_come_from_the_first_hundred_words() {
+    let knowledge = knowledge();
+    let offers = |before: usize| {
+        let question = format!("{}buildspace", "filler ".repeat(before));
+        knowledge.offers(&question, false).len()
+    };
+    assert_ne!(offers(99), 0);
+    assert_eq!(offers(100), 0);
 }
