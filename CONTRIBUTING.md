@@ -82,7 +82,7 @@ Run it **only on a test server**, with a test bot that has no other server:
      rust:1.100.0-slim-trixie cargo run --locked --bin privacy_check
    ```
 
-4. Within the 2 minutes it watches, use a normal account in that channel. Without mentioning the bot, post a text message, reply to it, and forward it to the same channel. Then reply to it once more, and type an @mention of the bot in that reply.
+4. Within the 2 minutes it watches, use a normal account in that channel. Without mentioning the bot, post a text message, reply to it, and forward it to the same channel. Then reply to it once more, and type an @mention of the bot in that reply. Do not edit anything, and do not forward the bot's own messages: a forward does not name its author, so it would look like another person's text.
 
 The check compares the messages it saw live with the same messages in the channel's history, which shows whether they hold text.
 
@@ -91,4 +91,5 @@ The check compares the messages it saw live with the same messages in the channe
 | `live_content_received` | `no` means the design holds. `yes` means Discord sends the text of messages that do not mention the bot: stop, and do not build the @mention feature on this design. Text of a replied-to or forwarded message inside such a message counts too. |
 | `history_content_received` | `yes` means the bot can fetch the messages before a mention. |
 | `nested_content_received` | `yes` means that a reply that mentions the bot carries the text of the message it answers. The bot drops that text before a feature sees it. |
-| `conclusive` | `false` means that the setting was off, or that no message was proven to hold text, so run it again. |
+| `messages_seen_live_and_in_history` | 3 if you followed the steps and nobody else posted. |
+| `conclusive` | `false` means that the setting was off, that a live event could not be read, or that no message was proven to hold text, so run it again. A `yes` for live content is always conclusive. |

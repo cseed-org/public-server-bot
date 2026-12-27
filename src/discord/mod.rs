@@ -235,10 +235,10 @@ impl Session {
     }
 }
 
-/// Waits, then asks the database whether it works.
-async fn check_database(store: &Store, wait: Duration) -> bool {
+/// Waits, then asks the database what is wrong with it.
+async fn check_database(store: &Store, wait: Duration) -> Option<&'static str> {
     time::sleep(wait).await;
-    store.is_working().await
+    store.problem().await
 }
 
 /// Runs until `shutdown` resolves or the bot has to stop. It only reads events: features handle
@@ -269,8 +269,8 @@ pub async fn run(
     // answer, and only notes when one last came.
     let checking = check_database(&store, gateway.health_interval);
     tokio::pin!(checking);
-    let mut answered = (true, Instant::now());
-    let mut database_works = true;
+    let mut answered = (None, Instant::now());
+    let mut problem = None;
     let mut dispatcher = Dispatcher::start(features, context);
     let mut healthy = false;
     let mut heard = Instant::now();
@@ -293,8 +293,8 @@ pub async fn run(
                     break Err(GatewayError::Silent);
                 }
             }
-            works = &mut checking => {
-                answered = (works, Instant::now());
+            answer = &mut checking => {
+                answered = (answer, Instant::now());
                 checking.set(check_database(&store, gateway.health_interval));
             }
             item = shard.next() => match item {
@@ -318,14 +318,18 @@ pub async fn run(
                 Some(Err(error)) => tracing::warn!("{}", describe(&error)),
             },
         }
-        let works =
-            answered.0 && answered.1.elapsed() < gateway.health_interval * DATABASE_PATIENCE;
-        if database_works && !works {
-            tracing::error!("the database does not answer");
+        let patience = gateway.health_interval * DATABASE_PATIENCE;
+        let late = (answered.1.elapsed() >= patience).then_some("it does not answer");
+        let now_problem = late.or(answered.0);
+        if now_problem != problem {
+            problem = now_problem;
+            match problem {
+                Some(reason) => tracing::error!("the database does not work: {reason}"),
+                None => tracing::info!("the database works again"),
+            }
         }
-        database_works = works;
         let now_healthy =
-            shard.state().is_identified() && session.guild_available && database_works;
+            shard.state().is_identified() && session.guild_available && problem.is_none();
         if ticked || now_healthy != healthy {
             healthy = now_healthy;
             record_health(gateway, healthy);
