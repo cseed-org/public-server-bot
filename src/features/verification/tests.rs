@@ -1996,7 +1996,7 @@ async fn officers_hear_once_a_day_when_the_requests_are_used_up() {
         bot.fakes.world.join(member(401, &[]));
         let mut told = Vec::new();
         // The 19th, 20th and 21st, then the 40th.
-        for (who, wait) in [(PERSON, 61), (PERSON, 61), (401, 7 * 60 * 60)] {
+        for (who, wait) in [(PERSON, 61), (PERSON, 7 * 60 * 60), (401, 61)] {
             let seen = bot.email(who, address).await;
             told.push(notices(&seen).join("|"));
             bot.fakes.clock.advance(wait);
@@ -2223,17 +2223,33 @@ async fn stopping_waits_for_every_email_that_is_under_way() {
         bot.membership(&address, &format!("k-{n}"));
         press_email(&bot, 1000 + n, &address).await;
     }
+    let ready = "SELECT count(*) FROM verification_codes WHERE ready = 1";
+    crate::testing::within(async {
+        while bot.number(ready).await < 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     crate::testing::until(|| mail.started.load(Ordering::SeqCst) == 8).await;
+    // Now every lookup has ended, and only emails are left to wait for.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
     drop(jobs);
-    let finish = async {
-        bot.feature.finish(&bot.fakes.context).await;
-        mail.sent.load(Ordering::SeqCst)
+    let mut finish = bot.feature.finish(&bot.fakes.context);
+    let a_while = async {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
     };
-    let release = async {
-        mail.release.add_permits(10);
-    };
-    let (sent, ()) = crate::testing::within(async { tokio::join!(finish, release) }).await;
-    assert_eq!(sent, 10);
+    tokio::select! {
+        biased;
+        () = &mut finish => panic!("it did not wait"),
+        () = a_while => {}
+    }
+    mail.release.add_permits(10);
+    crate::testing::within(finish).await;
+    assert_eq!(mail.sent.load(Ordering::SeqCst), 10);
 }
 
 /// Sends an email only once `release` has a permit for it.
