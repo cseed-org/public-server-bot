@@ -1,11 +1,12 @@
-//! Tells officers about second accounts. Each notice is stored together with the code that caused
-//! it, and kept until Discord has it: officers must not miss one, and it names people, so it can be
+//! Notices that officers must get, even if the channel is not private or Discord does not answer now.
+//!
+//! One about a second account is stored together with the code that caused it, and kept until Discord has it: officers must not miss one, and it names people, so it can be
 //! held back for as long as others can see the officer channel.
 
 use super::{
     Verification,
     codes::{Person, person, sql},
-    ui,
+    people, ui,
 };
 use crate::{
     error::{Failure, SendError},
@@ -14,6 +15,12 @@ use crate::{
     outbound::{NonceFor, nonce},
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
+
+/// In `verification_marks`: a role that may have been given during a deletion, with its time in the
+/// name and the time of the next try in `at`. Nobody knows any more whose role it was.
+const DELETED_MEANWHILE: &str = "deleted_meanwhile:";
+/// After this long, the notice gives the time.
+const A_FEW_MINUTES: i64 = 5 * 60;
 
 const PER_ROUND: usize = 5;
 /// Soon enough for Discord to notice a repeat.
@@ -142,4 +149,79 @@ impl Verification {
         }
         Ok(())
     }
+
+    /// An officer deleted someone's data while Discord was giving them the role.
+    pub(super) async fn report_deleted_meanwhile(&self, context: &Context) {
+        let now = context.clock.now();
+        let mark = format!("{DELETED_MEANWHILE}{now}");
+        let noted = context
+            .store
+            .call(move |db| people::mark(db, &mark, 0, now));
+        let told = match noted.await {
+            Ok(_) => self.tell_deleted_meanwhile(context).await,
+            // It cannot be kept, so there is only this try.
+            Err(_) => post_deleted_meanwhile(now, context)
+                .await
+                .map_err(Into::into),
+        };
+        if let Err(error) = told {
+            tracing::error!("officers were not told to check a deleted person's role: {error}");
+        }
+    }
+
+    pub(super) async fn tell_deleted_meanwhile(&self, context: &Context) -> Result<(), Failure> {
+        for _ in 0..PER_ROUND {
+            let now = context.clock.now();
+            let next = context.store.call(move |db| {
+                db.query_row(
+                    "SELECT name FROM verification_marks
+                     WHERE name GLOB ?1 || '*' AND at <= ?2 ORDER BY at, name LIMIT 1",
+                    params![DELETED_MEANWHILE, now],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            });
+            let Some(mark) = next.await? else {
+                break;
+            };
+            let at = mark.trim_start_matches(DELETED_MEANWHILE).parse();
+            let sent = post_deleted_meanwhile(at.unwrap_or(now), context).await;
+            let wait = match sent {
+                Ok(()) => {
+                    context
+                        .store
+                        .call(move |db| people::unmark(db, &mark))
+                        .await?;
+                    continue;
+                }
+                Err(HELD_BACK) => return Ok(()),
+                Err(SendError::Refused(_)) => REFUSED_RETRY,
+                Err(_) => RETRY,
+            };
+            let put_off = "UPDATE verification_marks SET at = ?2 WHERE name = ?1";
+            context
+                .store
+                .call(move |db| db.execute(put_off, params![mark, now + wait]))
+                .await?;
+            return sent.map_err(Into::into);
+        }
+        Ok(())
+    }
+}
+
+async fn post_deleted_meanwhile(at: i64, context: &Context) -> Result<(), SendError> {
+    let when = if context.clock.now() - at < A_FEW_MINUTES {
+        "in the last few minutes".to_owned()
+    } else {
+        format!("around <t:{at}:f>")
+    };
+    let text = format!(
+        "An officer deleted someone's data just as the bot was giving them the Member role, so \
+         they may have the role now. The bot no longer knows who it was. Please check in Discord \
+         the people whose data was deleted {when}."
+    );
+    let marker = nonce(NonceFor::DeletedMeanwhile, at, 0);
+    let message = ui::message(text, &[]);
+    context.outbound.officer_question(&message, marker).await?;
+    Ok(())
 }

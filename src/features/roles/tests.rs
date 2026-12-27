@@ -1525,6 +1525,7 @@ enum Fault {
     /// An officer deletes the person while another one's decision reaches this point.
     DeletedAtResponse,
     DeletedAtFetch,
+    DeletedAtChange,
     DeletedAtPost,
 }
 
@@ -1551,6 +1552,17 @@ impl RoleChanges for Quirks {
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         if self.has(Fault::RoleRefused) || self.has(Fault::PeopleRefused) {
             return Box::pin(async { Err(TOO_HIGH) });
+        }
+        if self.has(Fault::DeletedAtChange) {
+            return Box::pin(async move {
+                state::forget(&self.store, change.member).await.unwrap();
+                // The next change gets the number of the deleted entry.
+                let next = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                            VALUES (0, 3, 801, 'add', 'synthetic', 'started')";
+                let added = self.store.call(move |db| db.execute(next, [])).await;
+                assert_eq!(added.unwrap(), 1);
+                self.world.change(change).await
+            });
         }
         if self.has(Fault::AnswerLost) {
             return Box::pin(async move {
@@ -3066,6 +3078,50 @@ async fn the_role_log_keeps_its_place() {
         rig.minutes(5).await;
         assert_eq!(logged(&quirks, [2, 3]), [1, 1], "{before:?}");
         assert!(logged(&quirks, [1])[0] <= 1);
+    }
+}
+
+/// Both ways of changing a role, with the officers' real deletion.
+#[tokio::test]
+async fn a_deletion_during_a_role_change_leaves_nothing_behind() {
+    let linked = |db: &rusqlite::Connection, who: Id<UserMarker>| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM members WHERE discord_id = ?1)";
+        db.query_row(sql, [who.get().cast_signed()], |row| row.get(0))
+    };
+    let change = RoleChange {
+        member: Id::new(PERSON),
+        role: Id::new(MEMBER),
+        action: RoleAction::Add,
+        reason: "synthetic",
+    };
+    for conditional in [true, false] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::DeletedAtChange);
+        rig.sql(|db| {
+            db.execute_batch("DELETE FROM members; INSERT INTO members VALUES (400, 'm-1', 0)")
+        })
+        .await;
+        let outbound = &rig.fakes.context.outbound;
+        if conditional {
+            let sent = outbound.change_role_if(change, linked).await;
+            assert_eq!(sent, Ok(Some(Sent::Yes)));
+        } else {
+            let mut touched = false;
+            let sent = outbound.try_role_change(change, &mut touched).await;
+            assert_eq!((sent, touched), (Ok(Sent::Yes), true));
+        }
+        let entries = "SELECT group_concat(discord_id || ' ' || status) FROM role_log";
+        let entries: String = rig
+            .sql(|db| db.query_row(entries, [], |row| row.get(0)))
+            .await;
+        assert_eq!(entries, "3 started", "{conditional}");
+
+        // Once the data is gone, the change is no longer due.
+        quirks.set(Fault::None);
+        if conditional {
+            let sent = rig.fakes.context.outbound.change_role_if(change, linked);
+            assert_eq!(sent.await, Ok(None));
+        }
     }
 }
 

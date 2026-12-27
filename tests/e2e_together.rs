@@ -344,7 +344,18 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     app.event("INTERACTION_CREATE", form("email", EMAIL)).await;
     told(&app, "already verified").await;
     app.stop().await;
-    assert_eq!(services.resend.requests().len(), 2);
+    // One email for each code. A repeat with the same key is the same email.
+    let emails = services.resend.matching("POST /emails");
+    let key = |email: &Request| {
+        let mut headers = email.headers.lines();
+        let key = headers.find_map(|header| header.strip_prefix("idempotency-key: "));
+        key.map(str::to_owned)
+    };
+    let keys: BTreeSet<_> = emails.iter().map(key).collect();
+    let requests = services.resend.requests();
+    let lines: Vec<_> = requests.iter().map(|request| &request.line).collect();
+    assert!(!keys.contains(&None), "an email without a key: {lines:?}");
+    assert_eq!(keys.len(), 2, "{keys:?} in {lines:?}");
     // The link did not move.
     assert!(app.tables_about(OTHER).contains(&"members".to_owned()));
     assert!(!app.tables_about(PERSON).contains(&"members".to_owned()));
@@ -580,9 +591,22 @@ async fn both_features_finish_when_the_bot_stops() {
     app.event("INTERACTION_CREATE", ask).await;
     // This fails after 20 seconds. Docker waits 30.
     app.stop().await;
-    assert_eq!(services.resend.matching("POST /emails").len(), 1);
-    told(&app, "Officers have your request").await;
-    assert_eq!(notices(&app, &["**Help request 1**", "<@401>"]), 1);
     let logs = app.logs();
+    assert_eq!(services.resend.matching("POST /emails").len(), 1, "{logs}");
+    told(&app, "Officers have your request").await;
     assert!(!logs.contains("stopping before"), "{logs}");
+    // If the background job had just taken the request, officers see it after the next start.
+    app.restart_stopped().await;
+    let request = ["**Help request 1**", "<@401>"];
+    notice(&app, &request).await;
+    app.stop().await;
+    // Discord shows a message with the same nonce once, so a repeat after the start is fine.
+    let mut shown = app.discord.matching(&channel_line());
+    shown.retain(|sent| request.iter().all(|text| sent.body.contains(text)));
+    let nonce = |sent: &Request| {
+        let body: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
+        body["nonce"].to_string()
+    };
+    let nonces: std::collections::BTreeSet<String> = shown.iter().map(nonce).collect();
+    assert_eq!(nonces.len(), 1, "{nonces:?}");
 }

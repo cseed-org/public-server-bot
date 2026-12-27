@@ -1,7 +1,8 @@
 //! Requests for a code and tries at entering one: the limits, and what the database keeps.
 //!
 //! Nothing here depends on whether an address belongs to a member until a code is right, so
-//! nothing a person sees can depend on it either.
+//! nothing a person sees can depend on it either. The same goes for what
+//! others do with an address.
 
 use super::{
     keys::{Binding, Keys},
@@ -62,15 +63,24 @@ pub(super) struct Request {
     pub code_hash: Vec<u8>,
 }
 
-/// Why no code will be sent. The previous code, if any, still works.
+/// An accepted request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Begun {
+    /// Which of the day's requests this is.
+    pub number: i64,
+    /// Several people together reached a limit of the address. The request goes on like any
+    /// other, but its code is not sent and never works.
+    pub used_up: bool,
+}
+
+/// Why a request is refused: the person's own limits, and the day's. The previous code, if any,
+/// still works.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
     Cooldown,
     PersonLimit,
-    AddressLimit {
-        /// Several people used it up, so it may be an attack.
-        shared: bool,
-    },
+    /// This person asked too often for this address.
+    AddressLimit,
     Locked,
     Capacity,
 }
@@ -84,13 +94,18 @@ fn requests_today(db: &Connection, now: i64) -> rusqlite::Result<i64> {
     count(db, sql, [now - DAY])
 }
 
-fn locked(db: &Connection, person: Person, address_hash: &[u8]) -> rusqlite::Result<(bool, bool)> {
-    let person = count(
+fn person_locked(db: &Connection, person: Person) -> rusqlite::Result<bool> {
+    let wrong = count(
         db,
         "SELECT count(*) FROM verification_failures WHERE discord_id = ?1 AND cleared = 0",
         [sql(person)],
     )?;
-    let address = count(
+    Ok(wrong >= FAILURES)
+}
+
+/// Whether there were too many wrong codes for an address, which takes several people.
+fn address_locked(db: &Connection, address_hash: &[u8]) -> rusqlite::Result<bool> {
+    let wrong = count(
         db,
         "SELECT coalesce(sum(min(wrong, ?2)), 0) FROM (
              SELECT count(*) AS wrong FROM verification_failures
@@ -98,25 +113,41 @@ fn locked(db: &Connection, person: Person, address_hash: &[u8]) -> rusqlite::Res
          )",
         params![address_hash, FAILURES_EACH],
     )?;
-    Ok((person >= FAILURES, address >= FAILURES))
+    Ok(wrong >= FAILURES)
 }
 
-/// Records a request, unless a limit refuses it, and returns which one of the day it is. From here
-/// on it counts, whatever happens to it.
+/// Whether an address gets no more codes for now. One person's share is less than each limit.
+/// Requests from while it was used up do not count, so asking again cannot keep it so.
+fn address_used_up(db: &Connection, address_hash: &[u8], now: i64) -> rusqlite::Result<bool> {
+    let requests = "SELECT count(*) FROM verification_requests
+         WHERE address_hash = ?1 AND at > ?2 AND used_up = 0";
+    Ok(address_locked(db, address_hash)?
+        || count(db, requests, params![address_hash, now - DAY])? >= ADDRESS_PER_DAY
+        || count(db, requests, params![address_hash, now - MONTH])? >= ADDRESS_PER_MONTH)
+}
+
+/// Records a request, unless a limit refuses it. From here on it counts, whatever happens to it.
 pub(super) fn begin(
     db: &mut Connection,
     request: &Request,
     day_limit: i64,
     now: i64,
-) -> rusqlite::Result<Result<i64, Refusal>> {
+) -> rusqlite::Result<Result<Begun, Refusal>> {
     let tx = db.transaction()?;
     if let Some(refusal) = refusal(&tx, request, day_limit, now)? {
         return Ok(Err(refusal));
     }
+    let used_up = address_used_up(&tx, &request.address_hash, now)?;
     tx.execute(
-        "INSERT INTO verification_requests (id, at, discord_id, address_hash)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![request.id, now, sql(request.person), request.address_hash],
+        "INSERT INTO verification_requests (id, at, discord_id, address_hash, used_up)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            request.id,
+            now,
+            sql(request.person),
+            request.address_hash,
+            used_up
+        ],
     )?;
     tx.execute(
         "INSERT INTO verification_codes (id, discord_id, address_hash, code_hash, expires_at)
@@ -131,7 +162,7 @@ pub(super) fn begin(
     )?;
     let number = requests_today(&tx, now)?;
     tx.commit()?;
-    Ok(Ok(number))
+    Ok(Ok(Begun { number, used_up }))
 }
 
 fn refusal(
@@ -140,28 +171,19 @@ fn refusal(
     day_limit: i64,
     now: i64,
 ) -> rusqlite::Result<Option<Refusal>> {
-    let (person_locked, address_locked) = locked(tx, request.person, &request.address_hash)?;
     let by_person = "SELECT count(*) FROM verification_requests WHERE discord_id = ?1 AND at > ?2";
-    let by_address =
-        "SELECT count(*) FROM verification_requests WHERE address_hash = ?1 AND at > ?2";
     let by_both = "SELECT count(*) FROM verification_requests
          WHERE address_hash = ?1 AND at > ?2 AND discord_id = ?3";
     let person = sql(request.person);
     let address = &request.address_hash;
-    let refusal = if person_locked {
+    let refusal = if person_locked(tx, request.person)? {
         Refusal::Locked
     } else if count(tx, by_person, [person, now - COOLDOWN])? > 0 {
         Refusal::Cooldown
     } else if count(tx, by_person, [person, now - DAY])? >= PERSON_PER_DAY {
         Refusal::PersonLimit
     } else if count(tx, by_both, params![address, now - MONTH, person])? >= ADDRESS_PER_MONTH_EACH {
-        Refusal::AddressLimit { shared: false }
-    } else if address_locked
-        || count(tx, by_address, params![address, now - DAY])? >= ADDRESS_PER_DAY
-        || count(tx, by_address, params![address, now - MONTH])? >= ADDRESS_PER_MONTH
-    {
-        // One person's share is less than each of these.
-        Refusal::AddressLimit { shared: true }
+        Refusal::AddressLimit
     } else if requests_today(tx, now)? >= day_limit {
         Refusal::Capacity
     } else {
@@ -231,10 +253,8 @@ pub(super) enum Entry {
         left: i64,
     },
     OutOfTries,
-    Locked {
-        /// It is the address that is locked, so several people tried.
-        shared: bool,
-    },
+    /// This person typed too many wrong codes.
+    Locked,
     /// Linked, and the role is due.
     Linked,
     /// The code was right, but this person or the membership is already linked elsewhere.
@@ -243,17 +263,23 @@ pub(super) enum Entry {
 
 /// One try. It is counted before the code is compared, and a right code is used up, both in the
 /// transaction that read it: two clicks at once cannot both succeed.
+///
+/// The `bool` is for the officers: several people together used up the tries for the address. Then
+/// every code is wrong.
 pub(super) fn enter(
     db: &mut Connection,
     keys: &Keys,
     who: Person,
     code: &str,
     now: i64,
-) -> rusqlite::Result<Entry> {
+) -> rusqlite::Result<(Entry, bool)> {
     let tx = db.transaction()?;
     let waiting = tx
         .query_row(
-            "SELECT id, address_hash, code_hash, membership_id, tries FROM verification_codes
+            "SELECT id, address_hash, code_hash, membership_id, tries,
+                 EXISTS (SELECT 1 FROM verification_requests AS request
+                         WHERE request.id = verification_codes.id AND used_up = 1)
+             FROM verification_codes
              WHERE discord_id = ?1 AND ready = 1 AND expires_at > ?2",
             [sql(who), now],
             |row| {
@@ -263,28 +289,28 @@ pub(super) fn enter(
                     row.get::<_, Vec<u8>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((request, address_hash, code_hash, membership, tries)) = waiting else {
+    let Some((request, address_hash, code_hash, membership, tries, used_up)) = waiting else {
         // Being linked is not enough: someone who left and came back needs the role again.
         let verified = "SELECT (SELECT count(*) FROM verification_roles_due WHERE discord_id = ?1)
              + (SELECT count(*) FROM role_log WHERE discord_id = ?1 AND reason = ?2
                 AND status = 'done' AND at > ?3)";
         let values = params![sql(who), ROLE_REASON, now - JUST_GIVEN];
-        return Ok(if count(&tx, verified, values)? > 0 {
+        let entry = if count(&tx, verified, values)? > 0 {
             Entry::AlreadyLinked
         } else {
             Entry::NoCode
-        });
+        };
+        return Ok((entry, false));
     };
-    let (person_locked, address_locked) = locked(&tx, who, &address_hash)?;
-    if person_locked || address_locked {
-        return Ok(Entry::Locked {
-            shared: !person_locked,
-        });
+    if person_locked(&tx, who)? {
+        return Ok((Entry::Locked, false));
     }
+    let address_locked = address_locked(&tx, &address_hash)?;
     let left = CODE_TRIES - tries - 1;
     tx.execute(
         "UPDATE verification_codes SET tries = tries + 1 WHERE id = ?1",
@@ -295,12 +321,14 @@ pub(super) fn enter(
         person: who,
         address_hash: &address_hash,
     };
-    let right = keys.matches(&binding, code, &code_hash);
+    let right = keys.matches(&binding, code, &code_hash) && !address_locked;
     // Nobody was sent the code of an unknown address, so guessing it is as wrong as any other.
     let entry = if let (true, Some(membership)) = (right, membership) {
         tx.execute("DELETE FROM verification_codes WHERE id = ?1", [&request])?;
         link(&tx, who, &membership, now)?
     } else {
+        // A try that could not have worked counts for the person, but not for the address.
+        let address_hash = (!used_up && !address_locked).then_some(address_hash);
         tx.execute(
             "INSERT INTO verification_failures (at, discord_id, address_hash)
              VALUES (?1, ?2, ?3)",
@@ -314,7 +342,7 @@ pub(super) fn enter(
         }
     };
     tx.commit()?;
-    Ok(entry)
+    Ok((entry, address_locked))
 }
 
 /// Links the account and records that it is owed the role, so that a restart cannot lose it.

@@ -214,6 +214,7 @@ fn every_message_has_its_own_nonce() {
         NonceFor::Request,
         NonceFor::SecondAccount,
         NonceFor::RoleLog,
+        NonceFor::DeletedMeanwhile,
     ];
     for kind in kinds {
         for at in [0, 1_800_000_000, i64::from(i32::MAX)] {
