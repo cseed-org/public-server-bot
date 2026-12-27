@@ -17,8 +17,7 @@ CREATE TABLE verification_people (
         -- Practice mode only logged the message. The next start makes it due again.
         'invite_practiced', 'reminder_practiced'
     )),
-    due_at INTEGER NOT NULL,
-    tries INTEGER NOT NULL DEFAULT 0
+    due_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX verification_people_due ON verification_people (stage, due_at);
@@ -50,15 +49,19 @@ CREATE TABLE verification_codes (
 
 CREATE INDEX verification_codes_by_person ON verification_codes (discord_id);
 
--- Every wrong code. The address hash is removed after 30 days, and the row on success.
+-- Every wrong code. It counts for the person until they verify, and for the address until its
+-- owner verifies or 30 days have passed.
 CREATE TABLE verification_failures (
     id INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
     discord_id INTEGER NOT NULL,
-    address_hash BLOB
+    address_hash BLOB,
+    -- 1 once the person verified. The row can still count for someone else's address.
+    cleared INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE INDEX verification_failures_by_person ON verification_failures (discord_id);
+CREATE INDEX verification_failures_by_address ON verification_failures (address_hash);
 
 -- People who proved their membership and do not have the role yet.
 CREATE TABLE verification_roles_due (

@@ -50,7 +50,13 @@ impl Verification {
         let now = context.clock.now();
         if !rounds.started {
             // Nothing may be sent before it is known who was here first.
-            let started = context.store.call(move |db| people::start(db, now)).await;
+            let started = context
+                .store
+                .call(move |db| {
+                    codes::forget_unfinished(db)?;
+                    people::start(db, now)
+                })
+                .await;
             rounds.started = started.is_ok();
             if let Err(error) = started {
                 tracing::error!("verification could not start: {}", Failure::from(error));
@@ -134,10 +140,10 @@ impl Verification {
         let ended = match sent {
             Ok(ended) => ended,
             Err(SendError::Limited) => Ended::Postponed,
-            Err(SendError::Temporary(_)) => Ended::Later,
-            // With `Closed`, the person does not accept messages. The channel button still works
-            // for them.
-            Err(SendError::Closed | SendError::Refused(_)) => Ended::Done,
+            // With `Closed`, the person does not accept messages. With `Temporary`, Discord may
+            // have posted the message although its answer was lost, and nobody may get two. The
+            // channel button still works for them.
+            Err(SendError::Closed | SendError::Refused(_) | SendError::Temporary(_)) => Ended::Done,
         };
         context
             .store

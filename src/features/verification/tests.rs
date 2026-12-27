@@ -40,6 +40,7 @@ fn feature() -> Verification {
             &"synthetic-address-key".into(),
         ),
         texts: Texts::load(None, PRIVACY_URL).unwrap(),
+        deliveries: Deliveries::default(),
     }))
 }
 
@@ -71,10 +72,13 @@ impl Bot {
         memberships.insert(email.into(), id.into());
     }
 
-    /// Sends an event and returns what it caused.
+    /// Sends an event and returns what it caused, the lookup and the email included.
     async fn send(&self, incoming: Incoming) -> (Result<(), Failure>, Vec<Effect>) {
         let before = self.fakes.world.effects().len();
-        let result = self.feature.handle(incoming, &self.fakes.context).await;
+        let mut result = self.feature.handle(incoming, &self.fakes.context).await;
+        while let Some(delivery) = self.feature.0.deliveries.take().await {
+            result = result.and(self.feature.deliver(delivery, &self.fakes.context).await);
+        }
         (result, self.fakes.world.effects().split_off(before))
     }
 
@@ -407,21 +411,27 @@ async fn unknown_buttons_do_nothing() {
 /// Everything someone can do with an address, in an order that reaches every limit. Returns
 /// everything they see, buttons included.
 async fn seen_with(address: &str, bot: &Bot) -> Vec<Effect> {
-    let mut seen = Vec::new();
-    for day in 0..4 {
-        seen.push(bot.code(PERSON, "").await);
-        for _ in 0..4 {
+    let mut seen = vec![bot.code(PERSON, "").await];
+    for month in 0..2 {
+        // One person can ask for one address twice a month.
+        for tries in [2, 6, 1, 1] {
             seen.push(bot.email(PERSON, address).await);
             seen.push(bot.email(PERSON, address).await);
-            for _ in 0..2 + day {
+            for _ in 0..tries {
                 // A real code is random, so no fixed guess can be right each time.
                 seen.push(bot.code(PERSON, "not it").await);
             }
             bot.fakes.clock.advance(61);
         }
+        // Other addresses count for the same person.
+        for other in ["one", "two"] {
+            let other = format!("{other}{month}@uw.edu");
+            seen.push(bot.email(PERSON, &other).await);
+            bot.fakes.clock.advance(61);
+        }
         bot.fakes.clock.advance(601);
         seen.push(bot.code(PERSON, "123456").await);
-        bot.fakes.clock.advance(DAY);
+        bot.fakes.clock.advance(31 * DAY);
     }
     let visible = |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
     seen.concat().into_iter().filter(visible).collect()
@@ -722,29 +732,67 @@ async fn people_and_addresses_have_daily_and_monthly_limits() {
 async fn twenty_wrong_codes_need_an_officer_even_after_a_restart() {
     let mut bot = Bot::new();
     let texts = bot.feature.0.texts.clone();
-    for _ in 0..4 {
+    // Two codes for one address, which is all that one person can ask for.
+    for _ in 0..2 {
         let (_, last) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
         for _ in 0..5 {
             bot.code(PERSON, wrong(&last)).await;
         }
         bot.fakes.clock.advance(DAY);
     }
+    // Wrong codes for any other address count for the person too.
+    for address in [UNKNOWN, OTHER] {
+        bot.email(PERSON, address).await;
+        for _ in 0..5 {
+            bot.code(PERSON, "111111").await;
+        }
+        bot.fakes.clock.advance(61);
+    }
     bot.restart();
     let refused = bot.email(PERSON, UNKNOWN).await;
     assert_eq!(answer(&refused).text, texts.locked);
     assert_eq!(buttons(answer(&refused)), ["roles:help:too-many-codes"]);
-    // Nor can someone else go on guessing at that address.
-    bot.fakes.world.join(member(401, &[]));
-    assert_eq!(
-        answer(&bot.email(401, EMAIL).await).text,
-        texts.address_limit
-    );
-    // Not even with a code from before.
-    bot.run("DELETE FROM verification_failures WHERE id = 1")
-        .await;
-    let (_, code) = mailed(&bot.email(401, EMAIL).await).unwrap();
-    bot.code(401, wrong(&code)).await;
-    assert_eq!(answer(&bot.code(401, &code).await).text, texts.locked);
+}
+
+/// Several people's wrong codes at one address, and the officers hear of it.
+#[tokio::test]
+async fn an_address_locks_after_wrong_codes_from_several_people() {
+    for (address, known) in [(EMAIL, true), (UNKNOWN, false)] {
+        let bot = Bot::new();
+        let hash = {
+            let address = address::Address::parse(address).unwrap();
+            bot.feature.0.keys.address_hash(&address)
+        };
+        // Three people with ten each count as 18.
+        let add = move |db: &mut rusqlite::Connection, who: i64, count: i64| {
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+                 INSERT INTO verification_failures (at, discord_id, address_hash)
+                 SELECT 1800000000, ?1, ?2 FROM n",
+                rusqlite::params![who, hash, count],
+            )
+        };
+        let more = add.clone();
+        let store = &bot.fakes.context.store;
+        store
+            .call(move |db| (501..504).try_for_each(|who| more(db, who, 10).map(drop)))
+            .await
+            .unwrap();
+        let asked = bot.email(PERSON, address).await;
+        assert_eq!(mailed(&asked).is_some(), known);
+        assert_eq!(notices(&asked), [""; 0]);
+        // The last two come from a fourth person, while the code is waiting.
+        store.call(move |db| add(db, 504, 2)).await.unwrap();
+        let code = mailed(&asked).map_or_else(|| "111111".to_owned(), |(_, code)| code);
+        let locked = bot.code(PERSON, &code).await;
+        assert_eq!(answer(&locked).text, bot.feature.0.texts.locked);
+        assert!(notices(&locked)[0].starts_with("Several Discord accounts"));
+        assert!(!notices(&locked)[0].contains('@'), "{locked:?}");
+        bot.fakes.clock.advance(61);
+        let refused = bot.email(PERSON, address).await;
+        assert_eq!(answer(&refused).text, bot.feature.0.texts.address_limit);
+        assert_eq!(notices(&refused), [""; 0], "told a moment ago");
+    }
 }
 
 #[tokio::test]
@@ -753,11 +801,16 @@ async fn a_right_code_clears_the_wrong_ones() {
     let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
     bot.code(PERSON, wrong(&code)).await;
     bot.code(PERSON, &code).await;
-    assert_eq!(
-        bot.number("SELECT count(*) FROM verification_failures")
-            .await,
-        0
-    );
+    let counted = "SELECT count(*) FROM verification_failures
+         WHERE cleared = 0 OR address_hash IS NOT NULL";
+    assert_eq!(bot.number(counted).await, 0);
+    // The officers' alert about a day's wrong codes still sees it.
+    let rows = "SELECT count(*) FROM verification_failures";
+    assert_eq!(bot.number(rows).await, 1);
+    let mut bot = bot;
+    bot.fakes.clock.advance(DAY);
+    bot.round().await;
+    assert_eq!(bot.number(rows).await, 0);
 }
 
 #[tokio::test]
@@ -785,25 +838,30 @@ async fn the_days_emails_are_capped_and_half_is_for_older_accounts() {
     assert!(mailed(&last).is_some());
     assert!(notices(&last)[0].starts_with("All of"), "{last:?}");
     bot.fakes.clock.advance(61);
-    for address in [EMAIL, UNKNOWN] {
+    bot.membership(OTHER, "m-2");
+    for address in [OTHER, UNKNOWN] {
         let full = bot.email(PERSON, address).await;
         assert_eq!(answer(&full).text, texts.capacity);
         assert!(mailed(&full).is_none());
     }
     bot.fakes.clock.advance(DAY);
-    assert!(mailed(&bot.email(PERSON, EMAIL).await).is_some());
+    assert!(mailed(&bot.email(PERSON, OTHER).await).is_some());
 }
 
-/// While it looks up an address, other people use up the day's emails.
-struct Crowded(Store);
+/// Something else happens in the database while it looks up an address.
+struct Crowded {
+    store: Store,
+    membership: Option<&'static str>,
+    others: &'static str,
+}
 
 impl MemberLookup for Crowded {
     fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
-        let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
-             INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00', 1 FROM n";
         Box::pin(async move {
-            self.0.call(move |db| db.execute_batch(fill)).await.unwrap();
-            Ok(Some("m-1".into()))
+            let others = self.others;
+            let done = self.store.call(move |db| db.execute_batch(others));
+            done.await.unwrap();
+            Ok(self.membership.map(str::to_owned))
         })
     }
 
@@ -819,7 +877,12 @@ impl MemberLookup for Crowded {
 #[tokio::test]
 async fn emails_used_up_during_the_lookup_count_too() {
     let mut bot = Bot::new();
-    bot.fakes.context.member_lookup = Arc::new(Crowded(bot.fakes.context.store.clone()));
+    bot.fakes.context.member_lookup = Arc::new(Crowded {
+        store: bot.fakes.context.store.clone(),
+        membership: Some("m-1"),
+        others: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00', 1 FROM n",
+    });
     let sent = bot.email(PERSON, EMAIL).await;
     assert_eq!(answer(&sent).text, bot.feature.0.texts.code_sent);
     assert!(mailed(&sent).is_none());
@@ -1386,19 +1449,11 @@ async fn when_discord_limits_messages_all_of_them_stop_for_a_day() {
 }
 
 #[tokio::test]
-async fn a_passing_failure_is_tried_three_times() {
-    for (failures, expected) in [(2, invite(401)), (3, vec![])] {
-        let mut bot = joined_with_broken_messages(BROKEN).await;
-        for _ in 0..failures {
-            bot.round().await;
-            // Not before its time.
-            bot.round().await;
-            bot.fakes.clock.advance(10 * 60);
-        }
-        bot.use_senders(senders(&bot.fakes.world));
-        assert_eq!(messages(&bot.round().await), expected, "{failures}");
-        assert_eq!(bot.days(5).await, []);
-    }
+async fn an_unclear_failure_is_never_tried_again() {
+    let mut bot = joined_with_broken_messages(BROKEN).await;
+    bot.round().await;
+    bot.use_senders(senders(&bot.fakes.world));
+    assert_eq!(bot.days(5).await, []);
 }
 
 #[tokio::test]
@@ -1423,7 +1478,7 @@ async fn a_message_that_may_have_been_sent_is_not_repeated_after_a_restart() {
     bot.round().await;
     bot.run(
         "INSERT INTO verification_people VALUES
-         (401, 'inviting', 0, 1), (402, 'reminding', 0, 1)",
+         (401, 'inviting', 0), (402, 'reminding', 0)",
     )
     .await;
     bot.fakes.world.join(newcomer(401, 60));
@@ -1645,6 +1700,342 @@ async fn no_address_or_code_is_logged_or_stored() {
     assert_eq!(privacy::leaks(&logs, dir, &private), [""; 0]);
 }
 
+// ---- Found in review ----
+
+/// The victim's address in these tests.
+const OTHER: &str = "victim@uw.edu";
+
+#[tokio::test]
+async fn proving_another_address_does_not_clear_guesses_at_this_one() {
+    let bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
+    bot.membership(OTHER, "m-2");
+    let mut guesses = 0;
+    for _ in 0..6 {
+        if let Some((_, real)) = mailed(&bot.email(PERSON, OTHER).await) {
+            for _ in 0..5 {
+                bot.code(PERSON, wrong(&real)).await;
+                guesses += 1;
+            }
+        }
+        bot.fakes.clock.advance(61);
+        // Their own address, which is linked to their other account.
+        if let Some((_, own)) = mailed(&bot.email(PERSON, EMAIL).await) {
+            let proved = bot.code(PERSON, &own).await;
+            assert_eq!(answer(&proved).text, bot.feature.0.texts.other_account);
+        }
+        bot.fakes.clock.advance(DAY);
+    }
+    let counted = "SELECT count(*) FROM verification_failures WHERE address_hash IS NOT NULL";
+    assert_eq!(bot.number(counted).await, guesses);
+    assert!((1..=20).contains(&guesses), "{guesses}");
+}
+
+#[tokio::test]
+async fn practice_mode_keeps_a_role_that_is_owed() {
+    let mut bot = Bot::new();
+    bot.run(
+        "INSERT INTO members VALUES (400, 'm-1', 0);
+         INSERT INTO verification_roles_due (discord_id, due_at) VALUES (400, 0)",
+    )
+    .await;
+    bot.restart_with(true);
+    assert_eq!(roles_given(&bot.round().await), 0);
+    bot.restart();
+    bot.fakes.clock.advance(DAY);
+    assert_eq!(roles_given(&bot.round().await), 1);
+}
+
+/// Discord posts the message, but its answer is lost.
+struct LosesAnswers(Arc<FakeWorld>);
+
+impl crate::outbound::DirectMessages for LosesAnswers {
+    fn send<'a>(&'a self, to: Person, text: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            crate::outbound::DirectMessages::send(&*self.0, to, text).await?;
+            Err(SendError::Temporary("Discord could not be reached"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_repeats_neither_the_invitation_nor_the_reminder() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    let mut senders = senders(&bot.fakes.world);
+    senders.direct_messages = Arc::new(LosesAnswers(bot.fakes.world.clone()));
+    bot.use_senders(senders);
+    bot.fakes.clock.advance(60);
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    assert_eq!(bot.days(5).await, invite(401));
+    bot.act(by(401, press("remind"))).await;
+    assert_eq!(bot.days(10).await.len(), 1);
+}
+
+#[tokio::test]
+async fn someone_linked_without_the_role_can_ask_for_a_new_code() {
+    let bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (400, 'm-1', 0)").await;
+    mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.fakes.clock.advance(601);
+    let seen = bot.code(PERSON, "123456").await;
+    assert_eq!(answer(&seen).text, bot.feature.0.texts.no_code);
+    assert!(buttons(answer(&seen)).contains(&"verification:start".into()));
+}
+
+#[tokio::test]
+async fn emails_that_were_refused_do_not_use_up_the_day() {
+    let mut bot = Bot::new();
+    bot.break_mail(SendError::Refused("synthetic"));
+    let mut told = Vec::new();
+    for n in 0..40_u64 {
+        bot.fakes.world.join(member(1000 + n, &[]));
+        let address = format!("p{n}@uw.edu");
+        bot.membership(&address, &format!("x-{n}"));
+        let form = by(1000 + n, form("verification:email", &[("value", &address)]));
+        let (_, effects) = bot.send(Incoming::Interaction(Arc::new(form))).await;
+        told.push(answer(&effects).text.clone());
+    }
+    let texts = bot.feature.0.texts.clone();
+    assert_eq!(told[0], texts.code_sent);
+    // Now everyone is told, before the lookup, and it costs them nothing.
+    assert!(told[1..].iter().all(|text| *text == texts.trouble));
+    let requests = "SELECT count(*) FROM verification_requests";
+    assert_eq!(bot.number(requests).await, 1);
+
+    bot.use_senders(senders(&bot.fakes.world));
+    assert_eq!(
+        answer(&bot.email(PERSON, UNKNOWN).await).text,
+        texts.trouble
+    );
+    bot.fakes.clock.advance(5 * 60);
+    let seen = bot.email(PERSON, EMAIL).await;
+    assert_eq!(answer(&seen).text, texts.code_sent);
+    let mailed = "SELECT count(*) FROM verification_requests WHERE mailed = 1";
+    assert_eq!(bot.number(mailed).await, 1);
+}
+
+#[tokio::test]
+async fn one_account_cannot_lock_the_owner_of_an_address_out() {
+    let bot = Bot::new();
+    bot.fakes.world.join(member(401, &[]));
+    let mut sent = 0;
+    for _ in 0..2 {
+        for _ in 0..3 {
+            if let Some((_, code)) = mailed(&bot.email(401, EMAIL).await) {
+                sent += 1;
+                for _ in 0..5 {
+                    bot.code(401, wrong(&code)).await;
+                }
+            }
+            bot.fakes.clock.advance(61);
+        }
+        bot.fakes.clock.advance(DAY);
+    }
+    assert_eq!(sent, 2);
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
+}
+
+#[tokio::test]
+async fn a_resend_without_an_email_keeps_the_old_code() {
+    for second in [EMAIL, UNKNOWN] {
+        let mut bot = Bot::new();
+        let (_, first) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+        bot.fakes.clock.advance(61);
+        bot.fakes.context.member_lookup = Arc::new(Crowded {
+            store: bot.fakes.context.store.clone(),
+            membership: (second == EMAIL).then_some("m-1"),
+            others: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+                 INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00', 1 FROM n",
+        });
+        assert!(mailed(&bot.email(PERSON, second).await).is_none());
+        assert_eq!(roles_given(&bot.code(PERSON, &first).await), 1, "{second}");
+    }
+}
+
+#[tokio::test]
+async fn when_too_many_lookups_wait_everyone_is_asked_to_try_later() {
+    let bot = Bot::new();
+    let ask = async |who: u64, address: &str| {
+        bot.fakes.world.join(member(who, &[]));
+        let before = bot.fakes.world.effects().len();
+        let form = by(who, form("verification:email", &[("value", address)]));
+        let incoming = Incoming::Interaction(Arc::new(form));
+        let context = &bot.fakes.context;
+        bot.feature.handle(incoming, context).await.unwrap();
+        answer(&bot.fakes.world.effects().split_off(before))
+            .text
+            .clone()
+    };
+    let texts = &bot.feature.0.texts;
+    for n in 0..deliveries::WAITING as u64 {
+        assert_eq!(
+            ask(1000 + n, &format!("p{n}@uw.edu")).await,
+            texts.code_sent
+        );
+    }
+    let requests = "SELECT count(*) FROM verification_requests";
+    let counted = bot.number(requests).await;
+    assert_eq!(ask(PERSON, EMAIL).await, texts.trouble);
+    assert_eq!(ask(PERSON, UNKNOWN).await, texts.trouble);
+    assert_eq!(
+        bot.number(requests).await,
+        counted,
+        "a refusal costs nothing"
+    );
+    // Once one has ended, there is a place again.
+    let delivery = bot.feature.0.deliveries.take().await.unwrap();
+    bot.feature
+        .deliver(delivery, &bot.fakes.context)
+        .await
+        .unwrap();
+    assert_eq!(ask(PERSON, EMAIL).await, texts.code_sent);
+}
+
+#[tokio::test]
+async fn a_lookup_that_a_restart_cut_off_costs_nothing() {
+    let mut bot = Bot::new();
+    let form = form("verification:email", &[("value", EMAIL)]);
+    let incoming = Incoming::Interaction(Arc::new(form));
+    bot.feature
+        .handle(incoming, &bot.fakes.context)
+        .await
+        .unwrap();
+    let requests = "SELECT count(*) FROM verification_requests";
+    assert_eq!(bot.number(requests).await, 1);
+    bot.restart();
+    bot.round().await;
+    assert_eq!(bot.number(requests).await, 0);
+    assert!(mailed(&bot.email(PERSON, EMAIL).await).is_some());
+}
+
+#[tokio::test]
+async fn practice_mode_does_not_use_up_the_days_emails() {
+    let bot = Bot::with(Fakes::with_practice_mode(true));
+    bot.email(PERSON, EMAIL).await;
+    let sum = "SELECT count(*) * 10 + sum(mailed) FROM verification_requests";
+    assert_eq!(bot.number(sum).await, 10);
+}
+
+// ---- Lines that no test noticed ----
+
+#[tokio::test]
+async fn each_email_has_its_own_key_and_names_who_asked() {
+    let bot = Bot::new();
+    let mut asked = form("verification:email", &[("value", EMAIL)]);
+    asked.member.as_mut().unwrap().user.as_mut().unwrap().name = "synthetic_asker".into();
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        for effect in bot.act(asked.clone()).await {
+            let Effect::Mail {
+                text,
+                idempotency_key,
+                ..
+            } = effect
+            else {
+                continue;
+            };
+            assert!(text.contains("\"synthetic_asker\""), "{text}");
+            keys.push(idempotency_key);
+        }
+        bot.fakes.clock.advance(61);
+    }
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1], "Resend would drop the second email");
+}
+
+#[tokio::test]
+async fn a_locked_person_cannot_even_use_a_right_code() {
+    let bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.run(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+         INSERT INTO verification_failures (at, discord_id) SELECT 0, 400 FROM n",
+    )
+    .await;
+    let seen = bot.code(PERSON, &code).await;
+    assert_eq!(answer(&seen).text, bot.feature.0.texts.locked);
+    assert_eq!(roles_given(&seen), 0);
+}
+
+/// An ID made at the fake clock's time.
+const YOUNG: u64 = ((1_800_000_000_000 - 1_420_070_400_000) << 22) + 1;
+
+#[tokio::test]
+async fn new_accounts_keep_their_lower_limit_after_the_lookup() {
+    for (who, sent) in [(PERSON, true), (YOUNG, false)] {
+        let mut bot = Bot::new();
+        bot.fakes.world.join(member(who, &[]));
+        bot.fakes.context.member_lookup = Arc::new(Crowded {
+            store: bot.fakes.context.store.clone(),
+            membership: Some("m-1"),
+            others: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+                 INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00', 1 FROM n",
+        });
+        let seen = bot.email(who, EMAIL).await;
+        assert_eq!(answer(&seen).text, bot.feature.0.texts.code_sent);
+        assert_eq!(mailed(&seen).is_some(), sent, "{who}");
+    }
+}
+
+#[tokio::test]
+async fn someone_who_leaves_during_the_lookup_gets_no_email() {
+    let mut bot = Bot::new();
+    // The same as `codes::left`, which the event runs.
+    bot.fakes.context.member_lookup = Arc::new(Crowded {
+        store: bot.fakes.context.store.clone(),
+        membership: Some("m-1"),
+        others: "DELETE FROM verification_codes WHERE discord_id = 400",
+    });
+    assert!(mailed(&bot.email(PERSON, EMAIL).await).is_none());
+}
+
+#[tokio::test]
+async fn an_owed_role_waits_for_join_screening() {
+    let mut bot = Bot::new();
+    bot.run(
+        "INSERT INTO members VALUES (400, 'm-1', 0);
+         INSERT INTO verification_roles_due (discord_id, due_at) VALUES (400, 0)",
+    )
+    .await;
+    let mut pending = member(PERSON, &[]);
+    pending.pending = true;
+    bot.fakes.world.join(pending);
+    assert_eq!(roles_given(&bot.round().await), 0);
+    bot.fakes.world.join(member(PERSON, &[]));
+    bot.fakes.clock.advance(DAY);
+    assert_eq!(roles_given(&bot.round().await), 1);
+}
+
+#[tokio::test]
+async fn someone_back_in_join_screening_is_not_messaged_yet() {
+    let mut bot = Bot::new();
+    bot.round().await;
+    bot.fakes.clock.advance(60);
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    // They came back meanwhile, and the bot missed the events.
+    let mut pending = newcomer(401, 60);
+    pending.pending = true;
+    bot.fakes.world.join(pending);
+    assert_eq!(messages(&bot.round().await), []);
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.send(updated(&newcomer(401, 60))).await.0.unwrap();
+    assert_eq!(messages(&bot.round().await), invite(401));
+}
+
+#[tokio::test]
+async fn a_code_cannot_be_tried_before_its_lookup_ends() {
+    let bot = Bot::new();
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.run("UPDATE verification_codes SET ready = 0").await;
+    let early = bot.code(PERSON, &code).await;
+    assert_eq!(answer(&early).text, bot.feature.0.texts.no_code);
+    let tries = "SELECT sum(tries) FROM verification_codes";
+    assert_eq!(bot.number(tries).await, 0);
+}
+
 // ---- Random order ----
 
 /// Two people do the same random things, one with a member's address and one without. Until a
@@ -1673,7 +2064,7 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
             (db, membership)
         });
         let mut now = 1_800_000_000;
-        let mut asked: Vec<i64> = Vec::new();
+        let mut asked: Vec<(i64, Person)> = Vec::new();
         for step in 0..150 {
             now += [1, 30, 61, 300, 3600, DAY / 2][usize::try_from(next(6)).unwrap()];
             let person: Person = Id::new(PERSON + next(3));
@@ -1704,23 +2095,25 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
             });
             assert_eq!(results[0], results[1], "seed {seed}, step {step}");
             if asks && results[0].starts_with("Ok") {
-                asked.push(now);
+                asked.push((now, person));
             }
         }
-        for (index, at) in asked.iter().enumerate() {
-            let within = |period: i64| {
-                asked[..=index]
-                    .iter()
-                    .filter(|other| **other > at - period)
-                    .count()
-            };
-            assert!(within(DAY) <= 3 && within(30 * DAY) <= 6, "seed {seed}");
+        for (index, (at, person)) in asked.iter().enumerate() {
+            let earlier = &asked[..=index];
+            let within = |period: i64| earlier.iter().filter(move |other| other.0 > at - period);
+            assert!(within(DAY).count() <= 3, "seed {seed}");
+            assert!(within(30 * DAY).count() <= 6, "seed {seed}");
+            let own = within(30 * DAY).filter(|other| other.1 == *person);
+            assert!(own.count() <= 2, "seed {seed}");
         }
         for (db, _) in &worlds {
             let wrong: i64 = db
-                .query_row("SELECT count(*) FROM verification_failures", [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT coalesce(max(wrong), 0) FROM (SELECT count(*) AS wrong
+                     FROM verification_failures GROUP BY discord_id)",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
             assert!(wrong <= 20, "seed {seed}: {wrong}");
         }

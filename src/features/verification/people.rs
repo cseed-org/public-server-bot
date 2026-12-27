@@ -7,9 +7,8 @@ use twilight_model::{guild::Member, id::Id};
 
 /// How long after "Remind me" the one reminder comes.
 const REMINDER_DELAY: i64 = 3 * 24 * 60 * 60;
-/// How long to wait after a failure that may pass, and how often to try.
+/// How long to wait before trying a message again that was not sent.
 const RETRY_DELAY: i64 = 10 * 60;
-const MESSAGE_TRIES: i64 = 3;
 const LONGEST_ROLE_DELAY: i64 = 6 * 60 * 60;
 
 /// The mark that says when the bot first started. Nobody who joined before it is contacted.
@@ -150,7 +149,7 @@ pub(super) fn claim_message(db: &mut Connection, now: i64) -> rusqlite::Result<O
         (Kind::Reminder, "reminding")
     };
     tx.execute(
-        "UPDATE verification_people SET stage = ?2, tries = tries + 1 WHERE discord_id = ?1",
+        "UPDATE verification_people SET stage = ?2 WHERE discord_id = ?1",
         params![id, sending],
     )?;
     tx.commit()?;
@@ -160,13 +159,11 @@ pub(super) fn claim_message(db: &mut Connection, now: i64) -> rusqlite::Result<O
 /// How a claimed message ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ended {
-    /// Sent, or impossible to send. Either way, never try again.
+    /// Sent, perhaps sent, or impossible to send. Either way, never try again.
     Done,
     /// Only logged, because practice mode is on. It must still be sent after practice mode.
     Practiced,
-    /// Not sent. Try again later, but only a few times.
-    Later,
-    /// Not even tried. Keep it for later.
+    /// Certainly not sent. Try again later.
     Postponed,
     /// The person has not finished join screening after all.
     Pending,
@@ -193,23 +190,13 @@ pub(super) fn end_message(
         Ended::Done | Ended::Left => done,
         Ended::Unneeded => "seen",
         Ended::Pending if due.kind == Kind::Invite => "waiting",
-        Ended::Pending | Ended::Later | Ended::Postponed => ready,
+        Ended::Pending | Ended::Postponed => ready,
     };
     // Someone may have pressed a button meanwhile. Then their choice stands.
     db.execute(
-        "UPDATE verification_people
-         SET stage = CASE WHEN ?4 AND tries >= ?6 THEN ?7 ELSE ?3 END, due_at = ?5,
-             tries = CASE WHEN ?4 THEN tries ELSE 0 END
+        "UPDATE verification_people SET stage = ?3, due_at = ?4
          WHERE discord_id = ?1 AND stage = ?2",
-        params![
-            id,
-            sending,
-            next,
-            ended == Ended::Later,
-            now + RETRY_DELAY,
-            MESSAGE_TRIES,
-            done
-        ],
+        params![id, sending, next, now + RETRY_DELAY],
     )?;
     if ended == Ended::Left {
         forget_uncontacted(db, due.person)?;
@@ -224,7 +211,7 @@ pub(super) fn remind(db: &Connection, who: Person, now: i64) -> rusqlite::Result
         "INSERT INTO verification_people (discord_id, stage, due_at)
          VALUES (?1, 'reminder_due', ?2)
          ON CONFLICT (discord_id) DO UPDATE
-         SET stage = 'reminder_due', due_at = excluded.due_at, tries = 0
+         SET stage = 'reminder_due', due_at = excluded.due_at
          WHERE stage NOT IN ('reminder_due', 'reminding', 'reminded')",
         [sql(who), now + REMINDER_DELAY],
     )?;

@@ -101,12 +101,18 @@ impl Resend {
 
     async fn send_with_retries(&self, mail: &Mail) -> Result<(), SendError> {
         let mut tries = 1;
+        let mut may_have_it = false;
         loop {
             match self.try_once(mail).await {
                 Ok(()) => return Ok(()),
                 Err((_, Some(wait))) if tries < TRIES && wait <= LONGEST_WAIT => {
+                    may_have_it = true;
                     time::sleep(wait).await;
                     tries += 1;
+                }
+                // `Refused` promises that Resend has not taken the email in any try.
+                Err((SendError::Refused(reason), _)) if may_have_it => {
+                    return Err(SendError::Temporary(reason));
                 }
                 Err((error, _)) => return Err(error),
             }
@@ -215,5 +221,31 @@ mod tests {
         );
         resend.pause = Duration::ZERO;
         assert_eq!(resend.send(&mail()).await, Err(UNREACHABLE));
+    }
+
+    /// The first try may have worked although its answer was an error, so the refusal of the second
+    /// does not prove that no email went out.
+    #[tokio::test]
+    async fn a_refusal_after_an_unclear_try_is_not_a_promise() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for status in [500, 403] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status} Synthetic\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let mut resend = Resend::new(client(), url, "key".into(), "a@b.c".into(), None);
+        resend.pause = Duration::ZERO;
+        let error = resend.send(&mail()).await.unwrap_err();
+        assert!(matches!(error, SendError::Temporary(_)), "{error:?}");
     }
 }

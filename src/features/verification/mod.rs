@@ -23,6 +23,7 @@
 
 mod address;
 mod codes;
+mod deliveries;
 mod jobs;
 mod journey;
 mod keys;
@@ -36,6 +37,7 @@ mod website;
 
 use super::{Context, Feature, Incoming, Registry, officer_command, parse_custom_id};
 use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
+use deliveries::Deliveries;
 use keys::Keys;
 use people::Seen;
 use resend::Resend;
@@ -89,6 +91,7 @@ struct Settings {
     officer_role: Role,
     keys: Keys,
     texts: Texts,
+    deliveries: Deliveries,
 }
 
 #[derive(Clone)]
@@ -120,6 +123,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
                 officer_role,
                 keys,
                 texts,
+                deliveries: Deliveries::default(),
             }))));
     }
 }
@@ -221,8 +225,10 @@ impl Feature for Verification {
     }
 
     fn tasks(&self, context: &Context) -> Vec<Boxed<'static, ()>> {
+        let mut tasks = self.deliver_all(context);
         let (feature, context) = (self.clone(), context.clone());
-        vec![Box::pin(async move { feature.run_jobs(&context).await })]
+        tasks.push(Box::pin(async move { feature.run_jobs(&context).await }));
+        tasks
     }
 }
 

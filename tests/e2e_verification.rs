@@ -5,6 +5,7 @@ use public_server_bot::testing::{
     app::{Setup, TestApp, channel_line, dm_line},
     http::{FakeHttp, Request},
     payloads::{button_json, command_json, form_json, member_json, role, user},
+    until,
 };
 use serde_json::{Value, json};
 
@@ -203,20 +204,26 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     assert!(app.history_reads().is_empty());
 }
 
+/// Waits until this many requests for a code have ended, with their lookup and email.
+async fn ended(app: &TestApp, count: usize) {
+    let line = "a request for a code has ended";
+    until(|| app.logs().matches(line).count() >= count).await;
+}
+
 /// Runs one request and one wrong code, and returns everything the person saw.
 async fn seen(member: Value) -> (Vec<Value>, Services) {
     let services = Services::start(member).await;
     let mut app = TestApp::start(services.setup()).await;
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
     answer(&app, 1).await;
-    services.website.wait_for("/member-id", 1).await;
-    // Stopping lets the handler finish, and with it the email.
+    ended(&app, 1).await;
     app.restart().await;
     app.event("INTERACTION_CREATE", form("code", "no code"))
         .await;
     answer(&app, 2).await;
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
     answer(&app, 3).await;
+    ended(&app, 2).await;
     app.stop().await;
     app.assert_private(&[EMAIL, TYPED]);
     let mut requests = app.discord.matching("/callback");
@@ -253,17 +260,19 @@ async fn each_failing_service_leaves_the_bot_running() {
         .answer(("POST /emails", 422, json!({"message": EMAIL})));
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
     code(&services.resend, 1).await;
+    ended(&app, 2).await;
     app.restart().await;
 
     services
         .resend
         .answer(("POST /emails", 200, json!({"id": "1"})));
-    app.clock.advance(1);
+    // Long enough after the refusal.
+    app.clock.advance(5 * 60);
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
     let code = code(&services.resend, 2).await;
     app.discord
         .answer((ROLE_LINE, 403, json!({"code": 50_013, "message": EMAIL})));
-    // Stopping lets the bot finish with the email.
+    ended(&app, 3).await;
     app.restart().await;
     app.event("INTERACTION_CREATE", form("code", &code)).await;
     assert!(answer(&app, 5).await.contains("a little while"));
@@ -306,9 +315,42 @@ async fn practice_mode_sends_no_email() {
     })
     .await;
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
-    answer(&app, 1).await;
+    ended(&app, 1).await;
     app.stop().await;
     assert!(app.logs().contains("would send an email"));
     assert!(services.resend.requests().is_empty());
     app.assert_private(&[EMAIL, TYPED]);
+}
+
+/// The website accepts connections and never answers. If those requests kept the bot's places for
+/// button presses, the form below would come only once they end, which is later than any wait here.
+#[tokio::test]
+async fn a_hanging_lookup_does_not_stop_the_buttons() {
+    let services = Services::start(json!("m-1")).await;
+    let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", hanging.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            open.push(hanging.accept().await.unwrap());
+        }
+    });
+    let mut setup = services.setup();
+    setup.urls[0].1 = url;
+    let anyone = ("GET /api/v10/guilds/200/members/", 200, member(0));
+    setup.discord.push(anyone);
+    let mut app = TestApp::start(setup).await;
+    for n in 0..16_u64 {
+        let mut press = form("email", &format!("person{n}@uw.edu"));
+        press["member"]["user"] = user(5000 + n, false);
+        app.event("INTERACTION_CREATE", press).await;
+    }
+    app.discord.wait_for(ANSWER_LINE, 16).await;
+    app.event(
+        "INTERACTION_CREATE",
+        button_json("verification:start", true),
+    )
+    .await;
+    let press = app.discord.wait_for("/callback", 17).await;
+    assert_eq!(body(&press)["type"], 9);
 }
