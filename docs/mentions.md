@@ -68,13 +68,13 @@ If a message has a word or phrase that can mean self-harm, danger or harassment 
 
 For this list only, the bot also reads words that are written in disguise, such as "k1ll", "k i l l", "k*ll", special letters and hidden characters. The list has a few phrases in Spanish, Chinese, Vietnamese and Korean. The file says which come from official pages. Someone who speaks the language should check the others.
 
-**The list cannot notice everyone.** It noticed 36 of 40 messages that were written by someone who had not seen it, and only 10 of 20 less direct ones from a reviewer. Most of those were added. Of 10 even more indirect ones, it noticed only 1. Known misses:
+**The list cannot notice everyone.** It noticed 36 of 40 messages that were written by someone who had not seen it, and only 10 of 20 less direct ones from a reviewer. Most of those were added. Of 10 even more indirect ones, it noticed only 1. Of the latest 40, it first noticed 27, and some were added after that. Known misses:
 
-- Hints without a listed word, such as "im on the roof of my dorm" or "i wrote letters to everyone in case im not around next week".
-- Very short messages, such as "i was jumped" or only "pills".
+- Hints without a listed word, such as "im on the roof of my dorm", "i wrote letters to everyone in case im not around next week" or "take care of my cat ok".
+- Questions that sound ordinary, such as "is there anyone i can talk to right now, its kinda bad tonight".
 - Some letters from other alphabets, such as "Нurt myself" with a Cyrillic Н.
 
-So every reply without a clear answer names 911 and 988. But someone over a limit whose message is missed gets that reply only once an hour, and nothing in between. In a very long message, only the start and the end are checked. It also notices harmless ones, such as "kill my process", so the text must fit both. Officers should still read the channel.
+So every reply without a clear answer names 911 and 988. But someone over a limit whose message is missed gets that reply only once an hour, and nothing in between. In a very long message, only the start and the end are checked. It also notices harmless ones, such as "kill my process" or "a pill reminder app that counts pills", so the text must fit both: of 20 harmless messages that were written to sound alarming, it notices 11. That is on purpose. A missed call for help is worse than a false alarm. Only a few ordinary uses are let through, such as "the bot is not responding" (`HARMLESS` and `THINGS` in the same file). Officers should still read the channel.
 
 ### Evaluation
 
@@ -84,7 +84,7 @@ So every reply without a clear answer names 911 and 988. But someone over a limi
 - `mentions_review.txt`: from an independent review.
 - `mentions_unseen.txt`: written before the wordings by someone who had not seen them. Do not add wordings because of these questions, or they stop measuring anything.
 - `mentions_unseen_2.txt`: the same, written before the buttons. Do not tune the buttons on it either.
-- `mentions_safety.txt`, `mentions_safety_2.txt` and `mentions_safety_3.txt`: messages of people at risk, and ordinary ones. The list was improved with the first. Do not tune it on the others.
+- `mentions_safety.txt` and `mentions_safety_2.txt` to `mentions_safety_4.txt`: messages of people at risk, and ordinary ones. The list was improved with the first and the last. Do not tune it on the other two.
 
 ## Limits and stored data
 

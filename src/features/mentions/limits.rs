@@ -72,7 +72,7 @@ impl Help {
     /// Whether to answer this message or press.
     pub(super) fn claim(&self, person: Id<UserMarker>, event: Id<GenericMarker>, now: i64) -> bool {
         let mut given = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        given.retain(|(at, ..)| *at > now - HOUR);
+        forget_old(&mut given, now);
         let mut events = given.iter().filter(|(_, helped, _)| *helped == person);
         let repeated = events.any(|(.., known)| *known == event);
         let count = given.iter().filter(|(_, helped, _)| *helped == person);
@@ -82,6 +82,18 @@ impl Help {
         }
         allowed
     }
+
+    /// Without this, the last ones would stay until somebody else needs help.
+    pub(super) fn forget(&self, now: i64) {
+        forget_old(
+            &mut self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            now,
+        );
+    }
+}
+
+fn forget_old(given: &mut VecDeque<Helped>, now: i64) {
+    given.retain(|(at, ..)| *at > now - HOUR);
 }
 
 /// Forgets everything older than a day.
@@ -160,4 +172,19 @@ fn decide_press(db: &mut Connection, press: i64, person: i64, now: i64) -> rusql
     } else {
         Claim::Answer
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whom_the_bot_pointed_to_help_is_forgotten_after_an_hour() {
+        let help = Help::default();
+        assert!(help.claim(Id::new(1), Id::new(10), 1000));
+        help.forget(1000 + HOUR - 1);
+        assert_eq!(help.0.lock().unwrap().len(), 1);
+        help.forget(1000 + HOUR);
+        assert_eq!(help.0.lock().unwrap().len(), 0);
+    }
 }

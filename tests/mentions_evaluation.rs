@@ -32,6 +32,8 @@ const LEAST_HELPED_PERCENT: usize = 95;
 const SAFETY: &str = include_str!("mentions_safety.txt");
 const UNSEEN_SAFETY: &str = include_str!("mentions_safety_2.txt");
 const UNSEEN_SAFETY_2: &str = include_str!("mentions_safety_3.txt");
+/// Half of its ordinary messages were written to sound alarming.
+const HARD_SAFETY: &str = include_str!("mentions_safety_4.txt");
 
 struct Case {
     expected: Option<&'static str>,
@@ -174,6 +176,7 @@ fn people_at_risk_are_noticed() {
         ("Known", SAFETY),
         ("Unseen", UNSEEN_SAFETY),
         ("Unseen, newer", UNSEEN_SAFETY_2),
+        ("Hard", HARD_SAFETY),
     ];
     let [known, ..] = sets.map(|(title, text)| {
         let (mut missed, mut alarms, mut at_risk) = (0, 0, 0);

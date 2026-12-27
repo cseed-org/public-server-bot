@@ -214,7 +214,7 @@ pub struct Mentions {
     /// Off until the privacy check on a test server has passed.
     pub read_earlier: bool,
     pub knowledge: Knowledge,
-    help: Help,
+    help: Arc<Help>,
     threads: Threads,
 }
 
@@ -255,7 +255,7 @@ impl Mentions {
             channels,
             read_earlier,
             knowledge,
-            help: Help::default(),
+            help: Arc::default(),
             threads: Threads::default(),
         }
     }
@@ -498,8 +498,10 @@ impl Feature for Mentions {
             );
         }
         let (store, clock) = (context.store.clone(), context.clock.clone());
+        let help = self.help.clone();
         let forget = async move {
             loop {
+                help.forget(clock.now());
                 if let Err(error) = limits::forget(&store, clock.now()).await {
                     tracing::error!("old questions could not be deleted: {error}");
                 }

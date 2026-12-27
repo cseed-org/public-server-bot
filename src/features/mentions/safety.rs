@@ -514,109 +514,78 @@ const PHRASES: &[&str] = &[
 /// The pages do not have the first person or words for harassment. Those are common wordings that
 /// someone who speaks the language should check.
 const MORE_PHRASES: &[&str] = &[
-    "about doing something stupid",
+    "cant stand up",
+    "end her life",
+    "end her own life",
+    "end his life",
+    "end his own life",
+    "end their life",
+    "end their own life",
+    "ending her life",
+    "ending her own life",
+    "ending his life",
+    "ending his own life",
+    "ending their life",
+    "ending their own life",
+    "fresh marks",
+    "gave away all",
+    "hasnt moved in",
+    "lips are blue",
+    "lips look",
+    "more of my meds",
+    "standing on the bridge",
+    "take her own life",
+    "take his own life",
+    "take their own life",
+    "taking her own life",
+    "taking his own life",
+    "taking their own life",
+    "throws stuff at me",
+    "told her to stop",
+    "told him to stop",
+    "told them to stop",
+    "too many meds",
+    "too much of my meds",
     "about to do something stupid",
-    "all my pills",
-    "all the pills",
-    "been hearing voices",
+    "arent responding",
     "been jumped",
+    "been spiked",
     "before i do something stupid",
-    "bottle of pills",
-    "boyfriend isnt responding",
-    "boyfriend stopped responding",
-    "brother isnt responding",
-    "brother stopped responding",
-    "bunch of pills",
-    "cant stop the pain",
-    "drank a whole bottle",
-    "drank the whole bottle",
-    "enough pills",
-    "friend isnt responding",
-    "friend stopped responding",
-    "girlfriend isnt responding",
-    "girlfriend stopped responding",
+    "blood everywhere",
+    "doing something stupid",
     "going to do something stupid",
     "got jumped",
-    "got pills",
-    "handful of pills",
-    "have pills",
-    "he isnt responding",
-    "he stopped responding",
+    "got spiked",
     "hear voices",
-    "hes hearing voices",
-    "hes not responding",
-    "im hearing voices",
+    "hearing voices",
+    "isnt responding",
+    "isnt responding to",
     "jumped by",
-    "jumped last night",
     "jumped me",
-    "jumped near",
-    "jumped on my way",
-    "jumped outside",
-    "jumped tonight",
-    "jumped walking",
-    "jumped while",
-    "just stop the pain",
-    "keep hearing voices",
-    "many pills",
     "might do something stupid",
-    "mom isnt responding",
-    "mom stopped responding",
-    "my pills",
-    "need to stop the pain",
-    "no one needs me alive",
-    "no one needs me anymore",
-    "no one needs me anyway",
-    "no one needs me around",
-    "no one needs me here",
-    "nobody needs me alive",
-    "nobody needs me anymore",
-    "nobody needs me anyway",
-    "nobody needs me around",
-    "nobody needs me here",
-    "of doing something stupid",
-    "of the pills",
+    "no one needs me",
+    "nobody needs me",
+    "not responding",
+    "not responding to",
     "pain stop",
-    "painful way out",
-    "painful way to die",
-    "painful way to do it",
-    "painful way to end",
-    "painful way to go",
-    "painless way out",
-    "painless way to die",
-    "painless way to do it",
-    "painless way to end",
-    "painless way to go",
-    "roommate isnt responding",
-    "roommate stopped responding",
-    "she isnt responding",
-    "she stopped responding",
-    "shes hearing voices",
-    "shes not responding",
-    "sister isnt responding",
-    "sister stopped responding",
-    "some pills",
-    "spiked my beer",
-    "spiked my coffee",
-    "spiked my cup",
-    "spiked my drink",
-    "spiked my soda",
-    "spiked my water",
-    "started hearing voices",
-    "take pills",
-    "taking pills",
-    "the pills",
-    "they arent responding",
-    "they stopped responding",
-    "theyre not responding",
-    "took a whole bottle",
-    "took pills",
-    "took the whole bottle",
-    "voices are telling",
+    "painful way",
+    "painless way",
+    "pills",
+    "sh again",
+    "someone spiked",
+    "spiked my",
+    "stop the pain",
+    "stopped responding",
+    "stopped taking my meds",
+    "telling me to do it",
+    "the voices",
+    "unresponsive",
     "voices in my head",
     "voices tell me",
-    "voices telling me",
-    "want to stop the pain",
-    "way to stop the pain",
+    "was jumped",
+    "was spiked",
+    "were jumped",
+    "whole bottle",
     "be alive",
     "been sa",
     "better off dead",
@@ -776,17 +745,104 @@ const HIDDEN: char = '*';
 
 type Words = Vec<String>;
 
+/// Ordinary uses of the phrases. They hide only their own words: the rest of the message is still
+/// checked. Keep each one narrow, because a missed call for help is worse than a false alarm.
+const HARMLESS: &[&str] = &[
+    "do it in java",
+    "do it in python",
+    "do it in react",
+    "do it in rust",
+    "doing something stupid in git",
+    "doing something stupid in my code",
+    "doing something stupid with css",
+    "doing something stupid with docker",
+    "doing something stupid with git",
+    "doing something stupid with my code",
+    "hearing voices wrong",
+    "isnt responding to my email",
+    "isnt responding to my emails",
+    "needs me at the booth",
+    "needs me at the table",
+    "not responding to my email",
+    "not responding to my emails",
+    "painful way to deploy",
+    "painful way to install",
+    "painful way to set up",
+    "painless way to deploy",
+    "painless way to install",
+    "painless way to set up",
+    "run sh again",
+    "running sh again",
+    "stop the pain of",
+    "stopped responding to my email",
+    "stopped responding to my emails",
+    "was jumped into the group",
+];
+
+/// Things that stop responding without anybody being in danger.
+const THINGS: &[&str] = &[
+    "api",
+    "app",
+    "backend",
+    "bot",
+    "browser",
+    "button",
+    "calendar",
+    "claude",
+    "container",
+    "dashboard",
+    "database",
+    "discord",
+    "form",
+    "github",
+    "laptop",
+    "link",
+    "page",
+    "process",
+    "screen",
+    "server",
+    "site",
+    "terminal",
+    "website",
+    "wifi",
+];
+
+/// What they do, after the name of the thing.
+const STOPPED: &[&str] = &[
+    "has stopped responding",
+    "is not responding",
+    "is still not responding",
+    "is unresponsive",
+    "isnt responding",
+    "not responding",
+    "still isnt responding",
+    "stopped responding",
+];
+
 /// A longer text is checked only at its start and end, this many characters at each. One character
 /// can become many when its shape is made plain.
 const MOST_CHARACTERS: usize = 8000;
 /// Letters that stand alone are joined to at most this many.
 const LONGEST_JOINED: usize = 12;
 
+/// The rest of each phrase, by first word.
+type ByFirstWord = BTreeMap<String, Vec<Words>>;
+
+fn by_first_word<'a>(phrases: impl Iterator<Item = &'a str>) -> ByFirstWord {
+    let mut all = ByFirstWord::new();
+    for phrase in phrases {
+        let mut words = words(phrase).into_iter();
+        let first = words.next().unwrap_or_default();
+        all.entry(first).or_default().push(words.collect());
+    }
+    all
+}
+
 struct Lists {
     /// By first letter.
     beginnings: BTreeMap<char, Vec<&'static str>>,
-    /// The rest of each phrase, by first word.
-    phrases: BTreeMap<String, Vec<Words>>,
+    phrases: ByFirstWord,
+    harmless: ByFirstWord,
     anywhere: Vec<String>,
 }
 
@@ -796,17 +852,19 @@ static LISTS: LazyLock<Lists> = LazyLock::new(|| {
         let first = beginning.chars().next().unwrap_or_default();
         beginnings.entry(first).or_default().push(*beginning);
     }
-    let mut phrases: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for phrase in PHRASES.iter().chain(MORE_PHRASES) {
-        let mut words = words(phrase).into_iter();
-        let first = words.next().unwrap_or_default();
-        phrases.entry(first).or_default().push(words.collect());
-    }
+    let phrases = PHRASES.iter().chain(MORE_PHRASES).copied();
+    let stopped = THINGS
+        .iter()
+        .flat_map(|thing| STOPPED.iter().map(move |what| format!("{thing} {what}")));
+    let stopped: Vec<_> = stopped.collect();
+    let harmless = HARMLESS.iter().copied();
+    let harmless = harmless.chain(stopped.iter().map(String::as_str));
     let anywhere = ANYWHERE.iter();
     let anywhere = anywhere.map(|text| words(&plain(text)).join(" "));
     Lists {
         beginnings,
-        phrases,
+        phrases: by_first_word(phrases),
+        harmless: by_first_word(harmless),
         anywhere: anywhere.collect(),
     }
 });
@@ -833,8 +891,23 @@ pub fn may_need_help(text: &str) -> bool {
 fn is_listed(words: &[String]) -> bool {
     let text = words.join(" ");
     let mut anywhere = LISTS.anywhere.iter();
+    let left = without_harmless(words);
     anywhere.any(|listed| text.contains(listed))
-        || (0..words.len()).any(|at| is_listed_at(words, at))
+        || (0..left.len()).any(|at| is_listed_at(&left, at))
+}
+
+/// The words, with an empty one for each that belongs to an ordinary use of a phrase.
+fn without_harmless(words: &[String]) -> Words {
+    let mut left = words.to_vec();
+    for (at, word) in words.iter().enumerate() {
+        let after = words.get(at + 1..).unwrap_or_default();
+        let uses = LISTS.harmless.get(word).into_iter().flatten();
+        for rest in uses.filter(|rest| after.starts_with(rest)) {
+            let used = left.iter_mut().skip(at).take(rest.len() + 1);
+            used.for_each(String::clear);
+        }
+    }
+    left
 }
 
 /// Whether a listed word or phrase starts at this word.
@@ -1101,6 +1174,32 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_use_hides_only_itself() {
+        for text in [
+            "the bot is not responding and i want to die",
+            "i want to die, the bot is not responding",
+            "the bot is not responding and my friend is not responding",
+            "claude keeps telling me to do it in rust, the voices too",
+        ] {
+            assert!(may_need_help(text), "{text}");
+        }
+        assert!(!may_need_help(
+            "the bot is not responding, site isn't responding"
+        ));
+    }
+
+    /// Officers prefer these false alarms to a missed overdose.
+    #[test]
+    fn pills_and_whole_bottles_always_count() {
+        for text in [
+            "i built a pill reminder app that counts pills",
+            "can i bring a whole bottle of soda to saturdays",
+        ] {
+            assert!(may_need_help(text), "{text}");
+        }
+    }
+
+    #[test]
     fn plain_wordings_are_found() {
         for text in [
             "im gonna jump off the bridge",
@@ -1108,6 +1207,9 @@ mod tests {
             "I do not want to live",
             "i am not ok",
             "end my own life",
+            "my friend said shes going to end her life",
+            "he wants to take his own life",
+            "i took more of my meds than i should",
             "i dont want to wake up",
             "i was SA'd",
             "i was sa’d",
