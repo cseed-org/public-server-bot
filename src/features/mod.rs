@@ -8,9 +8,11 @@ use crate::{
     Boxed,
     clock::Clock,
     config::Reader,
-    error::Failure,
+    error::{Failure, SendError},
     officer_channel::Audience,
-    outbound::{InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers},
+    outbound::{
+        ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
+    },
     services::Services,
     store::{Migrations, Store},
 };
@@ -44,6 +46,9 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     mentions::register(reader, registry);
 }
 
+/// Takes the latest result of answering in threads.
+pub type ThreadAlert = Arc<dyn Fn(&Result<(), SendError>) + Send + Sync>;
+
 /// What the features contribute at startup.
 #[derive(Default)]
 pub struct Registry {
@@ -55,6 +60,9 @@ pub struct Registry {
     pub mail: Option<Arc<dyn MailSender>>,
     /// Looks up memberships. Without one, a lookup fails with a clear error.
     pub member_lookup: Option<Arc<dyn MemberLookup>>,
+    /// Tells officers when the bot cannot answer in threads, and when it can again. Set by the
+    /// feature that owns the officers' alerts.
+    pub thread_alert: Option<ThreadAlert>,
     /// Where officer notices go. Without one, a notice fails with a clear error.
     pub officer_channel: Option<Id<ChannelMarker>>,
     /// Who may see that channel. Notices are held back while anyone else can.
@@ -79,6 +87,8 @@ pub struct Context {
     /// Private answers to the person who pressed a button or sent a form.
     pub interactions: Arc<dyn InteractionReplies>,
     pub members: Arc<dyn ServerMembers>,
+    /// What was said before a direct @mention. See the rules on the trait.
+    pub history: Arc<dyn ChannelHistory>,
     pub member_lookup: Arc<dyn MemberLookup>,
 }
 
@@ -91,7 +101,7 @@ pub struct Mention {
     pub message: Id<MessageMarker>,
     pub channel: Id<ChannelMarker>,
     pub author: Id<UserMarker>,
-    /// What the person typed, the @mention included. Never log or store it.
+    /// What the person typed, without the mention of the bot. Never log or store it.
     pub text: String,
 }
 

@@ -170,6 +170,15 @@ pub(crate) async fn close<Q: Queue + Unpin>(shard: &mut Shard<Q>) {
     }
 }
 
+/// The text without mentions of the bot itself. Those of others stay.
+fn without_mention(text: &str, bot: Option<Id<UserMarker>>) -> String {
+    let Some(bot) = bot else {
+        return text.to_owned();
+    };
+    let text = text.replace(&format!("<@{bot}>"), " ");
+    text.replace(&format!("<@!{bot}>"), " ").trim().to_owned()
+}
+
 /// What the events so far say about the connection.
 #[derive(Debug)]
 struct Session {
@@ -214,7 +223,7 @@ impl Session {
                     message: message.id,
                     channel: message.channel_id,
                     author: message.author.id,
-                    text: message.message.content,
+                    text: without_mention(&message.content, self.bot),
                 })));
             }
             Event::MemberAdd(member) if member.guild_id == self.guild => {

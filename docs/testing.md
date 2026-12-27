@@ -76,6 +76,13 @@ assert!(app.history_reads().is_empty());
 These need the Discord test server:
 
 - What live events contain, with `privacy_check`: see [CONTRIBUTING.md](../CONTRIBUTING.md#privacy-check).
+- Threads, because Discord's documentation leaves these open:
+  - Whether the bot gets a mention in a public thread that it has not joined, and in a private thread that it has.
+  - That a second try to start a thread gives error 160004, and that the same `nonce` in a thread posts nothing twice.
+  - Whether starting a thread notifies its message's author, adds them to it, or adds a line in the channel.
+  - That a button in a thread gives a private answer.
+  - Whether a thread stays when its message is deleted, and that a reply to a deleted message is refused.
+  - That the hourly check of permissions agrees with what Discord allows, in a channel with its own settings.
 - That Discord accepts the bot's intents, permissions, slash commands, buttons and forms.
 - How messages and forms look on a phone and a computer.
 - A real TLS connection from the image.

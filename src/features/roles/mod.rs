@@ -9,7 +9,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use super::{Context, Feature, Incoming, Registry, officer_command};
+use super::{Context, Feature, Incoming, Registry, ThreadAlert, officer_command};
 use crate::{
     Boxed,
     config::Reader,
@@ -139,6 +139,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         let signals = signals.clone();
         Arc::new(Watched { inner, signals }) as _
     });
+    registry.thread_alert = Some(thread_alert(signals.clone()));
     registry
         .features
         .push(Arc::new(RolesFeature(Arc::new(roles))));
@@ -157,6 +158,10 @@ fn viewers(reader: &mut Reader<'_>) -> Vec<Id<GenericMarker>> {
         );
         vec![]
     })
+}
+
+fn thread_alert(signals: Arc<Signals>) -> ThreadAlert {
+    Arc::new(move |result| signals.note(Service::Threads, result))
 }
 
 fn is_origin(url: &str) -> bool {

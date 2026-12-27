@@ -856,6 +856,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "futures-util",
+ "icu_normalizer",
  "proptest",
  "public-server-bot",
  "reqwest",

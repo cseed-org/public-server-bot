@@ -39,10 +39,11 @@ pub enum Service {
     MentorRole,
     MembershipList,
     LaunchpadList,
+    Threads,
 }
 
 impl Service {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Discord,
         Self::People,
         Self::Email,
@@ -56,6 +57,7 @@ impl Service {
         Self::MentorRole,
         Self::MembershipList,
         Self::LaunchpadList,
+        Self::Threads,
     ];
 
     /// How it is named to officers and in the database.
@@ -74,6 +76,7 @@ impl Service {
             Self::MentorRole => "The Launchpad mentor role",
             Self::MembershipList => "The membership list",
             Self::LaunchpadList => "The Launchpad list",
+            Self::Threads => "Answering mentions in threads",
         }
     }
 }
