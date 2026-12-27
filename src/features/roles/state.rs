@@ -898,7 +898,7 @@ pub async fn counts(store: &Store, since: i64) -> Result<Counts, Failure> {
 pub const MET: &str = "_met";
 
 /// Requests about a person that Discord may have shown more often than it confirmed.
-pub const UNSURE: &str = "SELECT id FROM roles_requests WHERE discord_id = ?1
+const UNSURE: &str = "SELECT id FROM roles_requests WHERE discord_id = ?1
     AND tries > (message_id IS NOT NULL) ORDER BY id";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -922,8 +922,7 @@ pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, 
     Ok(forgotten.unwrap_or_default())
 }
 
-/// The same, but only if `condition` holds at that moment. What `condition` writes is saved together
-/// with the deletion, or not at all. Check first whether the file is intact, as [`forget`] does.
+/// The same, but only if `condition` holds at that moment. Check first whether the file is intact, as [`forget`] does.
 pub async fn forget_if(
     store: &Store,
     person: Id<UserMarker>,
@@ -978,6 +977,11 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
             .collect::<rusqlite::Result<_>>()?,
         ..Forgotten::default()
     };
+    // Kept until officers were told, which can fail or be cut short.
+    for request in &forgotten.unsure {
+        let note = "INSERT OR IGNORE INTO roles_left_unsure (request_id) VALUES (?1)";
+        transaction.execute(note, [request])?;
+    }
     for table in tables_about_people(transaction)? {
         let only_marks = table.ends_with(MET);
         let table = table.replace('"', "\"\"");

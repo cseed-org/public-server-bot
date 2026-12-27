@@ -698,6 +698,25 @@ async fn nobody_is_deleted_from_a_damaged_database() {
 }
 
 #[tokio::test]
+async fn an_officers_answer_that_fails_is_made_up_for_by_a_notice() {
+    for (fault, notices) in [(Fault::AnswerRefused, 1), (Fault::None, 0)] {
+        let mut rig = Rig::new(builders([])).await;
+        rig.join(PERSON, &[]);
+        let quirks = quirks(&mut rig, Fault::AnswerLost);
+        let ask = press_by(PERSON, &[], "help:asked");
+        rig.press(&ask).await.unwrap();
+        quirks.set(fault);
+        let forget = rig.press(&officer(&format!("forget:{PERSON}"))).await;
+        assert_eq!(forget.is_err(), notices == 1, "{fault:?}");
+        assert_eq!(rig.tables(PERSON).await, [""; 0]);
+        quirks.set(Fault::None);
+        rig.minutes(10).await;
+        let told = rig.notices_with("still names them: 1");
+        assert_eq!(told, notices, "{fault:?}");
+    }
+}
+
+#[tokio::test]
 async fn many_unsure_messages_are_all_named() {
     let rig = Rig::new(builders([])).await;
     let many = i64::try_from(messages::LINKS).unwrap() + 1;

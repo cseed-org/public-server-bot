@@ -1549,11 +1549,18 @@ enum Fault {
     DeletedAtFetch,
     DeletedAtChange,
     DeletedAtPost,
+    /// The same at the response, and nothing can be deleted after that.
+    DeletedThenFails,
+    /// Discord takes the press, but refuses the answer to it.
+    AnswerRefused,
     /// The database cannot save any more once a message is posted. Messages cannot be edited.
     FullAtPost,
 }
 
 const CANNOT_SAVE: &str = "PRAGMA query_only = 1";
+/// Every deletion of a person writes this.
+const CANNOT_DELETE: &str = "CREATE TRIGGER fails BEFORE INSERT ON roles_state
+    WHEN NEW.name = 'last-deleted-request' BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
 
 const TOO_HIGH: SendError = SendError::Refused("the role is not below the bot's highest role");
 
@@ -1689,6 +1696,11 @@ impl InteractionReplies for Quirks {
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             self.delete_at(Fault::DeletedAtResponse).await;
+            if self.has(Fault::DeletedThenFails) {
+                self.delete_at(Fault::DeletedThenFails).await;
+                let fails = |db: &mut rusqlite::Connection| db.execute_batch(CANNOT_DELETE);
+                self.store.call(fails).await.unwrap();
+            }
             self.world.respond(to, response).await
         })
     }
@@ -1698,6 +1710,9 @@ impl InteractionReplies for Quirks {
         to: &'a Interaction,
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
+        if self.has(Fault::AnswerRefused) {
+            return Box::pin(async { Err(SendError::Refused("synthetic")) });
+        }
         InteractionReplies::edit(&*self.world, to, message)
     }
 }
@@ -2305,6 +2320,37 @@ async fn a_deletion_during_an_approval_leaves_nothing_behind() {
         assert!(!text.contains(&PERSON.to_string()), "{text}");
         assert_eq!(text.contains("check it in Discord"), changes == 1);
     }
+}
+
+#[tokio::test]
+async fn officers_are_told_if_a_deletion_during_a_decision_is_not_complete() {
+    for decision in ["yes:1", "no:1"] {
+        let mut rig = waiting_help().await;
+        quirks(&mut rig, Fault::DeletedThenFails);
+        let press = officer(decision);
+        rig.sql(|db| db.execute("UPDATE roles_requests SET message_id = 500", []))
+            .await;
+        rig.press(&press).await.unwrap_err();
+        let text = rig.last_edit().text;
+        assert!(text.contains("run `/roles-forget` for them again"), "{text}");
+        assert!(!text.contains(&PERSON.to_string()), "{text}");
+        assert!(!text.contains("check it in Discord"), "no role changed: {text}");
+        assert!(rig.last_edit().components.is_empty());
+
+        // Nothing replaces that text later.
+        rig.minutes(5).await;
+        let effects = rig.fakes.world.effects();
+        let replaced = effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OfficerEdit(..)));
+        assert!(!replaced, "{effects:?}");
+        assert_eq!(rig.sql(count_redactions).await, 0);
+    }
+}
+
+fn count_redactions(db: &mut rusqlite::Connection) -> rusqlite::Result<i64> {
+    let count = "SELECT count(*) FROM roles_redactions";
+    db.query_row(count, [], |row| row.get(0))
 }
 
 #[tokio::test]

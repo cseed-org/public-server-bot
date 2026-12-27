@@ -357,13 +357,11 @@ pub fn forgotten(
     message
 }
 
-/// Asks officers to look for messages about people whose data was deleted because they left. At most
-/// [`LINKS`] requests.
+/// Asks officers to look for messages about people whose data was deleted. At most [`LINKS`] requests.
 pub fn left_unsure(requests: &[i64], channel: Id<ChannelMarker>) -> Outgoing {
     let mut message = format!(
-        "The bot deleted what it stored about people who left more than 30 days ago. Discord did \
-         not confirm every message about them. Search <#{channel}> for these requests, and delete \
-         by hand what still names them:"
+        "The bot deleted people's data, but Discord did not confirm every message about them. \
+         Search <#{channel}> for these requests, and delete by hand what still names them:"
     );
     for request in requests {
         let _ = write!(message, " {request}");
@@ -406,6 +404,20 @@ pub fn redacted_late(request: i64) -> Outgoing {
         .text
         .push_str(" Their role was changed at the same moment, so check it in Discord.");
     message
+}
+
+/// The same, when what the decision stored could not be deleted. `touched` says whether the role may
+/// have changed.
+pub fn delete_again(request: i64, touched: bool) -> Outgoing {
+    let mut message = format!(
+        "**Request {request}** is closed: the person's data was being deleted at the same moment. \
+         Some of it may still be stored. Once the bot's database works again, run `/roles-forget` \
+         for them again."
+    );
+    if touched {
+        message.push_str(" Their role may have changed too, so check it in Discord.");
+    }
+    text(message)
 }
 
 /// An answer that only the person who pressed can see.
