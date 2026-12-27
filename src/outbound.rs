@@ -380,11 +380,22 @@ impl Outbound {
 
     /// Changes a role and records it in `role_log`, before and after.
     pub async fn change_role(&self, change: RoleChange) -> Result<Sent, SendError> {
+        self.try_role_change(change, &mut false).await
+    }
+
+    /// The same. Also sets `touched` if the role may have changed, which an error alone does not
+    /// say: Discord's answer can get lost.
+    pub(crate) async fn try_role_change(
+        &self,
+        change: RoleChange,
+        touched: &mut bool,
+    ) -> Result<Sent, SendError> {
         let id = self.log_role_change(change).await?;
         self.rehearse(change).await;
         let result = self
             .send("a role change", || self.senders.roles.change(change))
             .await;
+        *touched |= !matches!(result, Ok(Sent::Practice) | Err(SendError::Refused(_)));
         let status = match result {
             Ok(Sent::Yes) => "done",
             Ok(Sent::Practice) => "practice",

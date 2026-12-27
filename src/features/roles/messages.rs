@@ -135,13 +135,26 @@ pub fn try_again(request: &Request, problem: &str) -> Outgoing {
     message
 }
 
-/// The question again, because the decision could not be saved. Its role may have changed by then.
-pub fn not_saved(request: &Request, officer: Id<UserMarker>) -> Outgoing {
-    let problem = format!(
-        "**Not saved.** The bot could not record the decision by <@{officer}>. The role may \
-         already have changed, so check it in Discord. Press the button again in 5 minutes."
+/// The question again, because the decision could not be saved. `problem` is what stopped it before
+/// that, and `touched` says whether the role may have changed.
+pub fn not_saved(
+    request: &Request,
+    officer: Id<UserMarker>,
+    problem: Option<&str>,
+    touched: bool,
+) -> Outgoing {
+    let role = if touched {
+        "The role may already have changed, so check it in Discord."
+    } else {
+        "No role was changed."
+    };
+    let mut message = problem.map_or_else(String::new, |problem| format!("{problem}\n"));
+    let _ = write!(
+        message,
+        "**Not saved.** The bot could not record the decision by <@{officer}>. {role} Press the \
+         same button again in 5 minutes."
     );
-    try_again(request, &problem)
+    try_again(request, &message)
 }
 
 pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {

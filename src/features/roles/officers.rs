@@ -4,7 +4,7 @@ use super::{
     DAY, Roles,
     alerts::Service,
     messages,
-    review::{Outcome, change_role, service},
+    review::{Outcome, service, try_change},
     state::{self, Decision, Filed, Kind, List, Request},
 };
 use crate::{
@@ -266,8 +266,10 @@ impl Roles {
             state::release(store, id).await?;
             return Err(error.into());
         }
+        // Whether the role may have changed.
+        let mut touched = false;
         let result = match decision {
-            Decision::Yes => self.carry_out(&request, context).await,
+            Decision::Yes => self.carry_out(&request, context, &mut touched).await,
             _ => Ok((
                 Decision::No,
                 match request.kind {
@@ -277,22 +279,23 @@ impl Roles {
             )),
         };
         let changed = matches!(result, Ok((Decision::Yes, _)));
+        let mut problem = None;
         let message = match result {
             Ok((decision, outcome)) => {
                 let text = format!("**{outcome}** by <@{officer}>.");
                 let finished = state::finish(store, id, decision, now).await;
                 finished.map(|done| done.then(|| messages::settled(&request, &text)))
             }
-            Err(problem) => {
-                let text = format!("Not done: {problem}.");
+            Err(error) => {
+                let text = problem.insert(format!("Not done: {error}."));
                 let released = state::release(store, id).await;
-                released.map(|done| done.then(|| messages::try_again(&request, &text)))
+                released.map(|done| done.then(|| messages::try_again(&request, text)))
             }
         };
         let message = match message {
             Ok(message) => message,
             Err(error) => {
-                let message = messages::not_saved(&request, officer);
+                let message = messages::not_saved(&request, officer, problem.as_deref(), touched);
                 context.interactions.edit(press, &message).await?;
                 return Err(error);
             }
@@ -320,11 +323,13 @@ impl Roles {
         Ok(())
     }
 
-    /// Gives or takes the role. On an error, the request stays open.
+    /// Gives or takes the role, and sets `touched` if it may have changed. On an error, the request
+    /// stays open.
     async fn carry_out(
         &self,
         request: &Request,
         context: &Context,
+        touched: &mut bool,
     ) -> Result<(Decision, &'static str), Failure> {
         let (action, reason, done) = match request.kind {
             Kind::Help => (RoleAction::Add, "approved by an officer", "Approved"),
@@ -343,7 +348,7 @@ impl Roles {
         if !state::is_claimed(&context.store, request.id).await? {
             return Ok((Decision::Closed, "Closed"));
         }
-        match change_role(context, change).await? {
+        match try_change(context, change, touched).await? {
             Outcome::Changed => Ok((Decision::Yes, done)),
             Outcome::Already => Ok((Decision::Yes, "Nothing left to change. Closed")),
             Outcome::Left => Ok((Decision::Closed, "They left the server. Closed")),

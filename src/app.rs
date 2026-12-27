@@ -147,8 +147,8 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
     };
     let mut outbound = Outbound::new(senders, config.practice_mode, store.clone(), clock.clone());
     if let Some(channel) = registry.officer_channel {
-        let roles = registry.member_roles.clone();
-        let channel = OfficerChannel::new(channel, roles, discord.clone());
+        let audience = registry.officer_audience.clone();
+        let channel = OfficerChannel::new(channel, audience, discord.clone());
         outbound = outbound.with_officer_channel(Arc::new(channel));
     }
     Context {

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     clock::Clock as _,
     config::ConfigError,
-    officer_channel::OfficerChannel,
+    officer_channel::{NotPrivate, OfficerChannel},
     outbound::{
         Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp, OfficerNotices,
         Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders, ServerMembers,
@@ -1511,7 +1511,7 @@ enum Fault {
     /// The role is fine, but Discord refuses to give it to these people.
     PeopleRefused,
     MembersRefused,
-    /// Discord posts the message, but the bot never hears so.
+    /// Discord posts the message or changes the role, but the bot never hears so.
     AnswerLost,
     /// Posting takes a moment.
     Slow,
@@ -1546,6 +1546,12 @@ impl RoleChanges for Quirks {
     fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
         if self.has(Fault::RoleRefused) || self.has(Fault::PeopleRefused) {
             return Box::pin(async { Err(TOO_HIGH) });
+        }
+        if self.has(Fault::AnswerLost) {
+            return Box::pin(async move {
+                self.world.change(change).await?;
+                Err(SendError::Temporary("Discord could not be reached"))
+            });
         }
         self.world.change(change)
     }
@@ -2657,11 +2663,11 @@ async fn a_confirmation_does_not_cover_a_shorter_list() {
 }
 
 /// Says that the officer channel is private, or why not.
-struct Privacy(Mutex<Result<(), SendError>>);
+struct Privacy(Mutex<Result<(), NotPrivate>>);
 
 impl crate::officer_channel::ChannelPrivacy for Privacy {
-    fn check<'a>(&'a self, _: &'a [Id<RoleMarker>]) -> Boxed<'a, Result<(), SendError>> {
-        let answer = *self.0.lock().unwrap();
+    fn check<'a>(&'a self, _: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>> {
+        let answer = self.0.lock().unwrap().clone();
         Box::pin(async move { answer })
     }
 }
@@ -2670,8 +2676,10 @@ impl crate::officer_channel::ChannelPrivacy for Privacy {
 async fn nothing_is_lost_while_notices_are_held_back() {
     let mut rig = Rig::with(Fakes::new(), 401, refusal()).await;
     rig.join(PERSON, &[]);
-    let privacy = Arc::new(Privacy(Mutex::new(Err(SendError::Refused("synthetic")))));
-    let channel = OfficerChannel::new(Id::new(CHANNEL), vec![], privacy.clone());
+    let privacy = Arc::new(Privacy(Mutex::new(Err(
+        SendError::Refused("synthetic").into()
+    ))));
+    let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
     let channel = Arc::new(channel);
     let outbound = rig.fakes.context.outbound.clone();
     rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
@@ -2797,7 +2805,7 @@ async fn a_full_disk_is_never_taken_for_success() {
     assert_eq!(store.problem().await, None);
     assert_eq!(rig.requests().await, ["help 400 open", "help 7 open"]);
     let next = state::next_unposted(&store, now).await.unwrap();
-    assert_eq!(next.unwrap().person, Id::new(7));
+    assert_eq!(next.unwrap().request.person, Id::new(7));
 
     // Full only after the role has changed.
     state::clear_log(&store).await;
@@ -2844,6 +2852,102 @@ async fn officers_hear_once_about_messages_to_delete_by_hand() {
     assert_eq!(rig.notices_with("by hand"), 0);
 }
 
+#[tokio::test]
+async fn holding_back_does_not_forget_earlier_tries() {
+    for posted_again in [false, true] {
+        let mut rig = Rig::new(builders([])).await;
+        rig.join(PERSON, &[]);
+        let quirks = quirks(&mut rig, Fault::AnswerLost);
+        let privacy = Arc::new(Privacy(Mutex::new(Ok(()))));
+        let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+        let channel = Arc::new(channel);
+        let outbound = rig.fakes.context.outbound.clone();
+        rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+        channel.check_when_due().await;
+        let questions = || {
+            let posted = quirks.posted.lock().unwrap();
+            let is_question = |text: &&String| text.contains("Help request");
+            posted.iter().filter(is_question).count()
+        };
+        // Discord posts it, but the bot never hears so. Then the channel cannot be checked.
+        let ask = press_by(PERSON, &[], "help:asked");
+        rig.press(&ask).await.unwrap();
+        assert_eq!(questions(), 1);
+        *privacy.0.lock().unwrap() = Err(SendError::Refused("synthetic").into());
+        channel.note_change();
+        channel.check_when_due().await;
+        rig.minutes(30).await;
+        assert_eq!(questions(), 1);
+        if posted_again {
+            quirks.set(Fault::None);
+            *privacy.0.lock().unwrap() = Ok(());
+            channel.note_change();
+            channel.check_when_due().await;
+            rig.minutes(1).await;
+            assert_eq!(questions(), 2);
+        }
+        let forget = officer(&format!("forget:{PERSON}"));
+        rig.press(&forget).await.unwrap();
+        let text = rig.last_response().1;
+        assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
+        assert!(text.ends_with(": 1"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_unsaved_decision_claims_only_what_is_true() {
+    const MAYBE: &str = "The role may already have changed, so check it in Discord.";
+    const NO: &str = "No role was changed.";
+    // The bot cannot note that it is about to change a role, so it does not.
+    const NO_LOG: &str = "CREATE TRIGGER no_log BEFORE INSERT ON role_log
+                          BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+    // An earlier press may have given it.
+    const HAS_ROLE: &str = "-- They have the role by now.";
+    for (action, fault, sql, problem, role) in [
+        ("no:1", Fault::None, "", "", NO),
+        ("yes:1", Fault::None, "", "", MAYBE),
+        (
+            "yes:1",
+            Fault::AnswerLost,
+            "",
+            "could not be reached",
+            MAYBE,
+        ),
+        ("yes:1", Fault::RoleRefused, "", "not below the bot's", NO),
+        ("yes:1", Fault::None, NO_LOG, "database", NO),
+        ("yes:1", Fault::None, HAS_ROLE, "", MAYBE),
+    ] {
+        let mut rig = waiting_help().await;
+        quirks(&mut rig, fault);
+        if sql == HAS_ROLE {
+            rig.join(PERSON, &[MEMBER]);
+        }
+        rig.sql(move |db| {
+            db.execute_batch(sql)?;
+            db.execute_batch(
+                "CREATE TRIGGER unsaved BEFORE UPDATE ON roles_requests
+                 WHEN OLD.status = 'claimed' BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+            )
+        })
+        .await;
+        rig.press(&officer(action)).await.unwrap_err();
+        let told = rig.last_edit();
+        let what = format!("{action} {fault:?} {sql}: {}", told.text);
+        let end = format!(
+            "**Not saved.** The bot could not record the decision by <@{OFFICER}>. {role} Press \
+             the same button again in 5 minutes."
+        );
+        assert!(told.text.ends_with(&end), "{what}");
+        assert!(told.text.contains(problem), "{what}");
+        assert_eq!(
+            told.text.contains("Not done: "),
+            !problem.is_empty(),
+            "{what}"
+        );
+        assert_eq!(buttons(&told), ["roles:yes:1", "roles:no:1"]);
+    }
+}
+
 // Registration.
 
 const GOOD: [(&str, &str); 5] = [
@@ -2860,7 +2964,7 @@ fn registered(settings: &[(&str, &str)]) -> (Registry, ConfigError) {
     std::fs::write(&secret, "not-a-real-secret").unwrap();
     let mut settings: HashMap<_, _> = settings.iter().copied().collect();
     if !settings.is_empty() {
-        for name in &SETTINGS[6..] {
+        for name in &SETTINGS[7..] {
             settings.insert(name, secret.to_str().unwrap());
         }
     }
@@ -2914,6 +3018,35 @@ fn the_feature_needs_all_of_its_settings_or_none() {
         assert!(url == "https://" || !problems.contains(url), "{problems}");
     }
     settings.push(("ROLES_DASHBOARD_URL", "https://dashboard.example.com"));
+    settings.push(("DISCORD_GUILD_ID", "200"));
+    let mut with_viewers = |viewers: &'static str| {
+        settings.push((VIEWERS, viewers));
+        registered(&settings)
+    };
+    for (viewers, expected) in [("", vec![804]), ("7, 806", vec![7, 806, 804])] {
+        let (registry, problems) = with_viewers(viewers);
+        assert!(problems.is_empty(), "{problems}");
+        let expected: Vec<_> = expected.into_iter().map(Id::new).collect();
+        assert_eq!(registry.officer_audience.allowed, expected);
+        assert_eq!(
+            registry.officer_audience.never,
+            [801, 802, 803].map(Id::new)
+        );
+    }
+    for (viewers, problem) in [
+        ("7,", "must be Discord IDs"),
+        ("0", "must be Discord IDs"),
+        ("officers", "must be Discord IDs"),
+        // Everyone, and each role that the bot gives out.
+        ("7,200", "must not name everyone"),
+        ("801", "must not name everyone"),
+        ("802", "must not name everyone"),
+        ("803,7", "must not name everyone"),
+    ] {
+        let problems = with_viewers(viewers).1.to_string();
+        assert!(problems.contains(problem), "{viewers}: {problems}");
+    }
+    settings.push((VIEWERS, ""));
     settings.push(("ROLES_BUILDER_ID", "804"));
     assert!(
         registered(&settings)

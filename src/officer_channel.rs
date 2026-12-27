@@ -12,7 +12,7 @@ use tokio::{
 };
 use twilight_model::id::{
     Id,
-    marker::{ChannelMarker, RoleMarker},
+    marker::{ChannelMarker, GenericMarker, RoleMarker, UserMarker},
 };
 
 /// Discord also reports changes, but one can be missed.
@@ -24,10 +24,64 @@ const RETRY: Duration = Duration::from_secs(60);
 pub const HELD_BACK: SendError =
     SendError::Temporary("officer notices are held back until their channel is private");
 
+/// Who may see the officer channel. The bot, the server's owner and roles with the Administrator
+/// permission always may, and nobody else.
+#[derive(Clone, Debug, Default)]
+pub struct Audience {
+    /// Roles and people: the officers, and whoever a setting adds.
+    pub allowed: Vec<Id<GenericMarker>>,
+    /// Roles that never may, whatever else is true. Everyone never may either.
+    pub never: Vec<Id<RoleMarker>>,
+}
+
+/// Someone who can see the officer channel but may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Viewer {
+    Everyone,
+    Role(Id<RoleMarker>),
+    Person(Id<UserMarker>),
+}
+
+impl fmt::Display for Viewer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Everyone => f.write_str("everyone"),
+            Self::Role(id) => write!(f, "role {id}"),
+            Self::Person(id) => write!(f, "person {id}"),
+        }
+    }
+}
+
+/// Why the officer channel does not count as private. It is logged, so it holds IDs and no names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotPrivate {
+    Seen(Vec<Viewer>),
+    /// It could not be found out.
+    Unknown(SendError),
+}
+
+impl fmt::Display for NotPrivate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Seen(viewers) => {
+                let viewers: Vec<_> = viewers.iter().map(Viewer::to_string).collect();
+                write!(f, "{} can see the officer channel", viewers.join(", "))
+            }
+            Self::Unknown(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<SendError> for NotPrivate {
+    fn from(error: SendError) -> Self {
+        Self::Unknown(error)
+    }
+}
+
 /// Finds out who can see the officer channel.
 pub trait ChannelPrivacy: Send + Sync {
-    /// An error if everyone, or someone with one of `roles`, can see it, or if that is not known.
-    fn check<'a>(&'a self, roles: &'a [Id<RoleMarker>]) -> Boxed<'a, Result<(), SendError>>;
+    /// An error if anyone can see it who may not, or if that is not known.
+    fn check<'a>(&'a self, audience: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>>;
 }
 
 #[derive(Debug, Default)]
@@ -37,12 +91,12 @@ struct State {
     /// How many of these the last check had seen.
     checked: u64,
     /// What the last check said. `None` before the first one.
-    verdict: Option<Result<(), SendError>>,
+    verdict: Option<Result<(), NotPrivate>>,
     next_check: Option<Instant>,
 }
 
 impl State {
-    /// A change since the last check may have opened the channel to everyone.
+    /// A change since the last check may have opened the channel to others.
     fn is_open(&self) -> bool {
         self.verdict == Some(Ok(())) && self.checked == self.changes
     }
@@ -51,8 +105,7 @@ impl State {
 /// The officer channel, and whether notices may go there. Until the first check they may not.
 pub struct OfficerChannel {
     pub id: Id<ChannelMarker>,
-    /// Roles whose members must not see it, besides everyone.
-    pub roles: Vec<Id<RoleMarker>>,
+    audience: Audience,
     privacy: Arc<dyn ChannelPrivacy>,
     state: Mutex<State>,
     changed: Notify,
@@ -72,12 +125,12 @@ impl OfficerChannel {
     #[must_use]
     pub fn new(
         id: Id<ChannelMarker>,
-        roles: Vec<Id<RoleMarker>>,
+        audience: Audience,
         privacy: Arc<dyn ChannelPrivacy>,
     ) -> Self {
         Self {
             id,
-            roles,
+            audience,
             privacy,
             state: Mutex::default(),
             changed: Notify::new(),
@@ -122,11 +175,11 @@ impl OfficerChannel {
         }
         // A change during the check is not covered by it.
         let changes = self.state().changes;
-        let verdict = self.privacy.check(&self.roles).await;
+        let verdict = self.privacy.check(&self.audience).await;
         let (before, opened) = {
             let mut state = self.state();
             let was_open = state.is_open();
-            let before = state.verdict.replace(verdict);
+            let before = state.verdict.replace(verdict.clone());
             state.checked = changes;
             let wait = if verdict.is_ok() { CHECK_EVERY } else { RETRY };
             state.next_check = Some(Instant::now() + wait);
@@ -134,8 +187,8 @@ impl OfficerChannel {
         };
         // Once for each reason, however often the check repeats.
         match verdict {
-            Err(error) if before != Some(verdict) => {
-                tracing::error!("officer notices are held back: {error}");
+            Err(reason) if before != Some(Err(reason.clone())) => {
+                tracing::error!("officer notices are held back: {reason}");
             }
             Ok(()) if matches!(before, Some(Err(_))) => {
                 tracing::info!("the officer channel is private again");
@@ -154,18 +207,18 @@ mod tests {
     use crate::testing::Logs;
     use tracing::Level;
 
-    const PUBLIC: SendError = SendError::Refused("synthetic: public");
-    const UNKNOWN: SendError = SendError::Temporary("synthetic: unknown");
+    const PUBLIC: NotPrivate = NotPrivate::Unknown(SendError::Refused("synthetic: public"));
+    const UNKNOWN: NotPrivate = NotPrivate::Unknown(SendError::Temporary("synthetic: unknown"));
 
     /// Answers as told, and counts the checks.
     struct Fake {
-        answer: Mutex<Result<(), SendError>>,
+        answer: Mutex<Result<(), NotPrivate>>,
         checks: Mutex<u64>,
         release: Option<Notify>,
     }
 
     impl Fake {
-        fn answer(&self, answer: Result<(), SendError>) {
+        fn answer(&self, answer: Result<(), NotPrivate>) {
             *self.answer.lock().unwrap() = answer;
         }
 
@@ -175,10 +228,10 @@ mod tests {
     }
 
     impl ChannelPrivacy for Fake {
-        fn check<'a>(&'a self, _: &'a [Id<RoleMarker>]) -> Boxed<'a, Result<(), SendError>> {
+        fn check<'a>(&'a self, _: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>> {
             Box::pin(async {
                 *self.checks.lock().unwrap() += 1;
-                let answer = *self.answer.lock().unwrap();
+                let answer = self.answer.lock().unwrap().clone();
                 if let Some(release) = &self.release {
                     release.notified().await;
                 }
@@ -193,7 +246,7 @@ mod tests {
             checks: Mutex::default(),
             release,
         });
-        let channel = OfficerChannel::new(Id::new(1), vec![], fake.clone());
+        let channel = OfficerChannel::new(Id::new(1), Audience::default(), fake.clone());
         (Arc::new(channel), fake)
     }
 

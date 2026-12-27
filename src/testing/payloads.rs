@@ -110,6 +110,14 @@ pub fn overwrite(role: u64, allow: u64, deny: u64) -> Value {
     })
 }
 
+/// The same for one person.
+#[must_use]
+pub fn person_overwrite(person: u64, allow: u64, deny: u64) -> Value {
+    let mut overwrite = overwrite(person, allow, deny);
+    overwrite["type"] = json!(1);
+    overwrite
+}
+
 /// A button press: in the server when `in_server`, else in a DM, where no member is included.
 #[must_use]
 pub fn button_json(custom_id: &str, in_server: bool) -> Value {

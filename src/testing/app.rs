@@ -181,6 +181,19 @@ impl TestApp {
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
     }
 
+    /// Drops the connection. The bot tries to come back, but Discord does not answer until
+    /// [`Self::reconnect`].
+    pub async fn disconnect(&mut self) {
+        let running = self.running.as_mut().unwrap();
+        running.connection.close(4000).await;
+    }
+
+    pub async fn reconnect(&mut self) {
+        let (connection, _) = within(self.gateway.accept()).await;
+        self.running.as_mut().unwrap().connection = connection;
+        self.event("RESUMED", json!({})).await;
+    }
+
     /// Stops the bot and starts it again a minute later, with the same database.
     pub async fn restart(&mut self) {
         self.restart_after(60).await;

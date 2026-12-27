@@ -518,41 +518,62 @@ pub async fn exists(store: &Store, id: i64) -> Result<bool, Failure> {
     Ok(exists)
 }
 
+/// The next request to show to officers, and the tries before this one.
+#[derive(Debug)]
+pub struct Next {
+    pub request: Request,
+    tries: i64,
+    tried_at: Option<i64>,
+}
+
 /// Takes the next request to show to officers, and notes the try. Two callers never get the same
 /// one. After a try that failed, it waits a minute, then ten, then an hour each time: the first of
 /// these is short enough for Discord to notice a repeat.
-pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Request>, Failure> {
+pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Next>, Failure> {
     let next = store
         .call(move |db| {
             let transaction = db.transaction()?;
-            let next = transaction
+            let found: Option<(i64, i64, Option<i64>)> = transaction
                 .query_row(
-                    &format!(
-                        "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
-                        SELECT id FROM roles_requests
-                        WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
-                            tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
-                        ORDER BY id LIMIT 1
-                     ) {RETURNING}"
-                    ),
+                    "SELECT id, tries, tried_at FROM roles_requests
+                     WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
+                         tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
+                     ORDER BY id LIMIT 1",
                     [now],
-                    request,
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
+            let Some((id, tries, tried_at)) = found else {
+                return Ok(None);
+            };
+            let request = transaction.query_row(
+                &format!(
+                    "UPDATE roles_requests SET tries = tries + 1, tried_at = ?2 WHERE id = ?1
+                     {RETURNING}"
+                ),
+                [id, now],
+                request,
+            )?;
             transaction.commit()?;
-            Ok(next)
+            Ok(Some(Next {
+                request,
+                tries,
+                tried_at,
+            }))
         })
         .await?;
     Ok(next)
 }
 
-/// Practice mode is on, so nothing was tried.
-pub async fn not_tried(store: &Store, id: i64) -> Result<(), Failure> {
+/// Undoes the note of this try, because nothing was sent. Earlier tries stay noted: Discord may
+/// have posted one of them.
+pub async fn not_tried(store: &Store, next: &Next) -> Result<(), Failure> {
+    let (id, tries, tried_at) = (next.request.id, next.tries, next.tried_at);
     store
         .call(move |db| {
             db.execute(
-                "UPDATE roles_requests SET tries = 0, tried_at = NULL WHERE id = ?1",
-                [id],
+                "UPDATE roles_requests SET tries = ?2, tried_at = ?3 WHERE id = ?1",
+                params![id, tries, tried_at],
             )
         })
         .await?;

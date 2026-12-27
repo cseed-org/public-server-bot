@@ -9,6 +9,7 @@ use crate::{
     clock::Clock,
     config::Reader,
     error::Failure,
+    officer_channel::Audience,
     outbound::{InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers},
     services::Services,
     store::{Migrations, Store},
@@ -26,7 +27,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     },
 };
 
@@ -56,9 +57,8 @@ pub struct Registry {
     pub member_lookup: Option<Arc<dyn MemberLookup>>,
     /// Where officer notices go. Without one, a notice fails with a clear error.
     pub officer_channel: Option<Id<ChannelMarker>>,
-    /// Roles whose members are not officers. Notices are held back while one of them, or everyone,
-    /// can see the officer channel.
-    pub member_roles: Vec<Id<RoleMarker>>,
+    /// Who may see that channel. Notices are held back while anyone else can.
+    pub officer_audience: Audience,
 }
 
 impl fmt::Debug for Registry {

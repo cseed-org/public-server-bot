@@ -4,16 +4,19 @@ use public_server_bot::testing::{
     BOT, CHANNEL, GUILD, PERSON,
     app::{Setup, TestApp, channel_line},
     http::{FakeHttp, Route},
-    payloads::{button_json, channel, command_json, member_json, overwrite, role, user},
+    payloads::{button_json, channel, command_json, guild, member_json, overwrite, role, user},
     until,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const MEMBER: u64 = 801;
 const BUILDER: u64 = 802;
 const MENTOR: u64 = 803;
 const OFFICER_ROLE: u64 = 804;
 const BOT_ROLE: u64 = 805;
+/// A role that has nothing to do with the bot.
+const OTHER_ROLE: u64 = 806;
 const OFFICER: u64 = 901;
 const DAY: i64 = 24 * 60 * 60;
 /// What the person in these journeys is called. The bot must never keep it.
@@ -54,7 +57,16 @@ fn discord() -> Vec<Route> {
     let everyone_role = role(GUILD, VIEW);
     let given = [MEMBER, BUILDER, MENTOR].map(|id| role(id, 0));
     let [member, builder, mentor] = given;
-    let roles = json!([everyone_role, member, builder, mentor, bot_role]);
+    let (officer, other) = (role(OFFICER_ROLE, 0), role(OTHER_ROLE, 0));
+    let roles = json!([
+        everyone_role,
+        member,
+        builder,
+        mentor,
+        officer,
+        bot_role,
+        other
+    ]);
     vec![
         ("GET /api/v10/users/@me", 200, user(BOT, true)),
         ("GET /api/v10/guilds/200/roles", 200, roles),
@@ -316,4 +328,78 @@ async fn nothing_is_posted_while_everyone_can_see_the_officer_channel() {
     let reason = "held back: everyone can see the officer channel";
     assert_eq!(logs.matches(reason).count(), 2, "once each time");
     app.assert_private(&[NAME]);
+}
+
+/// Makes the channel private, and waits until the bot knows and is not checking it any more. A
+/// check that is still to come would hide that an event causes none.
+async fn private_again(app: &mut TestApp) {
+    let channel = officer_channel(false);
+    app.discord.answer((CHANNEL_LINE, 200, channel.clone()));
+    app.event("CHANNEL_UPDATE", channel).await;
+    until(|| app.is_healthy()).await;
+    let checks = || app.discord.matching(CHANNEL_LINE).len();
+    let mut before = 0;
+    while checks() != before {
+        before = checks();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+const HELD_BACK: &str = "held back: everyone can see the officer channel";
+
+#[tokio::test]
+async fn notices_wait_while_any_other_role_can_see_the_officer_channel() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let hidden = overwrite(GUILD, 0, VIEW);
+    let open = channel(CHANNEL, &[hidden, overwrite(OTHER_ROLE, VIEW, 0)]);
+    app.discord.answer((CHANNEL_LINE, 200, open.clone()));
+    app.event("CHANNEL_UPDATE", open).await;
+    until(|| !app.is_healthy()).await;
+    let ask = button_json("roles:help:asked", false);
+    app.event("INTERACTION_CREATE", ask).await;
+    app.discord.wait_for("PATCH /api/v10/webhooks/", 1).await;
+    app.stop().await;
+    assert_eq!(notices(&app, ""), 0);
+    let logs = app.logs();
+    assert!(logs.contains("held back: role 806 can see"), "{logs}");
+    app.assert_private(&[NAME]);
+}
+
+#[tokio::test]
+async fn events_that_may_hide_a_change_cause_a_check() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let server = GUILD.to_string();
+    let changed = json!({"guild_id": server, "role": role(OTHER_ROLE, 0)});
+    let deleted = json!({"guild_id": server, "role_id": OTHER_ROLE.to_string()});
+    // Any role, a new session, and an event that the bot cannot read.
+    for (event, data) in [
+        ("GUILD_ROLE_CREATE", changed.clone()),
+        ("GUILD_ROLE_UPDATE", changed),
+        ("GUILD_ROLE_DELETE", deleted),
+        ("GUILD_CREATE", guild()),
+        ("CHANNEL_UPDATE", json!({"id": "synthetic"})),
+    ] {
+        private_again(&mut app).await;
+        app.discord
+            .answer((CHANNEL_LINE, 200, officer_channel(true)));
+        app.event(event, data).await;
+        until(|| !app.is_healthy()).await;
+    }
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn a_lost_connection_causes_a_check() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    private_again(&mut app).await;
+    app.discord
+        .answer((CHANNEL_LINE, 200, officer_channel(true)));
+    app.disconnect().await;
+    // Before the bot is back.
+    until(|| app.logs().contains(HELD_BACK)).await;
+    app.reconnect().await;
+    app.stop().await;
 }

@@ -49,7 +49,9 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
     .union(EventTypeFlags::GUILD_DELETE)
     .union(EventTypeFlags::CHANNEL_UPDATE)
     .union(EventTypeFlags::CHANNEL_DELETE)
+    .union(EventTypeFlags::ROLE_CREATE)
     .union(EventTypeFlags::ROLE_UPDATE)
+    .union(EventTypeFlags::ROLE_DELETE)
     .union(EventTypeFlags::INTERACTION_CREATE)
     .union(EventTypeFlags::MEMBER_ADD)
     .union(EventTypeFlags::MEMBER_UPDATE)
@@ -238,10 +240,10 @@ fn concerns(event: &Event, channel: &OfficerChannel, guild: Id<GuildMarker>) -> 
         Event::GuildCreate(created) => created.id() == guild,
         Event::ChannelUpdate(updated) => updated.id == channel.id,
         Event::ChannelDelete(deleted) => deleted.id == channel.id,
-        // Everyone has the role that shares the server's ID.
-        Event::RoleUpdate(updated) => {
-            updated.role.id == guild.cast() || channel.roles.contains(&updated.role.id)
-        }
+        // Any role may be able to see it.
+        Event::RoleCreate(created) => created.guild_id == guild,
+        Event::RoleUpdate(updated) => updated.guild_id == guild,
+        Event::RoleDelete(deleted) => deleted.guild_id == guild,
         _ => false,
     }
 }
@@ -295,6 +297,7 @@ pub async fn run(
     tokio::pin!(watching);
     let mut dispatcher = Dispatcher::start(features, context);
     let mut healthy = false;
+    let mut connected = false;
     let mut heard = Instant::now();
     let mut tick = time::interval(gateway.health_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -353,6 +356,14 @@ pub async fn run(
                 Some(Err(error)) => tracing::warn!("{}", describe(&error)),
             },
         }
+        let was_connected = std::mem::replace(&mut connected, shard.state().is_identified());
+        if was_connected
+            && !connected
+            && let Some(channel) = officer_channel
+        {
+            // Changes go unnoticed until the bot is back, but it can still post.
+            channel.note_change();
+        }
         let patience = gateway.health_interval * DATABASE_PATIENCE;
         let late = (answered.1.elapsed() >= patience).then_some("it does not answer");
         let now_problem = late.or(answered.0);
@@ -363,7 +374,7 @@ pub async fn run(
                 None => tracing::info!("the database works again"),
             }
         }
-        let now_healthy = shard.state().is_identified()
+        let now_healthy = connected
             && session.guild_available
             && problem.is_none()
             && officer_channel.is_none_or(OfficerChannel::is_private);

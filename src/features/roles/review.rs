@@ -59,20 +59,32 @@ pub const fn too_many(gone: i64, all: i64) -> bool {
 
 /// Changes one role after looking at the person again. Doing it twice does no harm.
 pub async fn change_role(context: &Context, change: RoleChange) -> Result<Outcome, SendError> {
+    try_change(context, change, &mut false).await
+}
+
+/// The same. Also sets `touched` if the role may have changed, now or by an earlier try.
+pub async fn try_change(
+    context: &Context,
+    change: RoleChange,
+    touched: &mut bool,
+) -> Result<Outcome, SendError> {
     let Some(member) = context.members.fetch(change.member).await? else {
         return Ok(Outcome::Left);
     };
     let adding = change.action == RoleAction::Add;
     if member.roles.contains(&change.role) == adding {
+        *touched = true;
         return Ok(Outcome::Already);
     }
     if adding && member.pending {
         return Ok(Outcome::Screening);
     }
-    Ok(match context.outbound.change_role(change).await? {
-        Sent::Yes => Outcome::Changed,
-        Sent::Practice => Outcome::Practice,
-    })
+    Ok(
+        match context.outbound.try_role_change(change, touched).await? {
+            Sent::Yes => Outcome::Changed,
+            Sent::Practice => Outcome::Practice,
+        },
+    )
 }
 
 /// Whether to give a Launchpad role now. `given_at` is when the bot last gave it to this person.
