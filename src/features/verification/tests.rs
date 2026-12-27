@@ -1067,6 +1067,160 @@ async fn address_hashes_are_deleted_after_thirty_days() {
     );
 }
 
+// ---- Deletion while the role is being given ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    /// The bot has read that the role is owed, and looks at the person.
+    Before,
+    /// Discord is making the change.
+    During,
+}
+
+/// Runs `sql` at one moment of giving an owed role. Discord then answers the change with `result`.
+struct Meanwhile {
+    world: Arc<FakeWorld>,
+    store: Store,
+    at: Moment,
+    sql: &'static str,
+    result: Result<(), SendError>,
+}
+
+impl Meanwhile {
+    async fn reached(&self, moment: Moment) {
+        let sql = self.sql;
+        if moment == self.at {
+            let run = move |db: &mut rusqlite::Connection| {
+                let owed = "SELECT count(*) FROM verification_roles_due";
+                let owed: i64 = db.query_row(owed, [], |row| row.get(0))?;
+                if owed > 0 {
+                    db.execute_batch(sql)
+                } else {
+                    Ok(())
+                }
+            };
+            self.store.call(run).await.unwrap();
+        }
+    }
+}
+
+impl crate::outbound::ServerMembers for Meanwhile {
+    fn fetch(&self, who: Person) -> Boxed<'_, Result<Option<Member>, SendError>> {
+        Box::pin(async move {
+            self.reached(Moment::Before).await;
+            self.world.fetch(who).await
+        })
+    }
+
+    fn page(&self, after: Option<Person>) -> Boxed<'_, Result<Vec<Member>, SendError>> {
+        self.world.page(after)
+    }
+}
+
+impl crate::outbound::RoleChanges for Meanwhile {
+    fn change(&self, change: crate::outbound::RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(async move {
+            self.reached(Moment::During).await;
+            crate::outbound::RoleChanges::change(&*self.world, change).await?;
+            self.result
+        })
+    }
+
+    fn check(&self, role: Role) -> Boxed<'_, Result<(), SendError>> {
+        self.world.check(role)
+    }
+}
+
+/// What an officer's deletion does. The next change in the role log then uses the same ID again.
+const DELETION: &str = "DELETE FROM verification_roles_due; DELETE FROM members;
+     DELETE FROM role_log;
+     INSERT INTO role_log (id, at, discord_id, role_id, action, reason, status)
+     VALUES (1, 1800000000, 401, 800, 'add', 'synthetic', 'started')";
+
+/// The background job, or the press itself, gives the role to someone who is linked.
+async fn role_given_while(
+    by_job: bool,
+    at: Moment,
+    sql: &'static str,
+    result: Result<(), SendError>,
+) -> (Bot, Vec<Effect>) {
+    let mut bot = Bot::new();
+    bot.round().await;
+    let code = mailed(&bot.email(PERSON, EMAIL).await).unwrap().1;
+    if by_job {
+        bot.run(
+            "INSERT INTO members VALUES (400, 'm-1', 0);
+             INSERT INTO verification_roles_due (discord_id, due_at) VALUES (400, 0)",
+        )
+        .await;
+    }
+    let meanwhile = Arc::new(Meanwhile {
+        world: bot.fakes.world.clone(),
+        store: bot.fakes.context.store.clone(),
+        at,
+        sql,
+        result,
+    });
+    bot.fakes.context.members = meanwhile.clone();
+    let mut senders = senders(&bot.fakes.world);
+    senders.roles = meanwhile;
+    bot.use_senders(senders);
+    let effects = if by_job {
+        bot.round().await
+    } else {
+        bot.code(PERSON, &code).await
+    };
+    (bot, effects)
+}
+
+const LEFT_OVER: &str = "SELECT (SELECT count(*) FROM role_log WHERE discord_id = 400)
+     + (SELECT count(*) FROM members) + (SELECT count(*) FROM verification_roles_due)";
+const UNTOUCHED: &str = "SELECT count(*) FROM role_log WHERE discord_id = 401
+     AND status = 'started'";
+
+#[tokio::test]
+async fn someone_deleted_just_before_gets_no_role_and_no_log_entry() {
+    for by_job in [true, false] {
+        let (bot, effects) = role_given_while(by_job, Moment::Before, DELETION, Ok(())).await;
+        assert_eq!(bot.number(LEFT_OVER).await, 0, "{by_job}");
+        assert_eq!(roles_given(&effects), 0, "{by_job}");
+        assert_eq!(notices(&effects), [""; 0]);
+        assert_eq!(bot.number(UNTOUCHED).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn officers_hear_of_a_role_given_during_a_deletion() {
+    let refused = SendError::Refused("synthetic");
+    for by_job in [true, false] {
+        for (result, told) in [(Ok(()), 1), (Err(BROKEN), 1), (Err(refused), 0)] {
+            let (bot, effects) = role_given_while(by_job, Moment::During, DELETION, result).await;
+            assert_eq!(bot.number(LEFT_OVER).await, 0, "{result:?}");
+            assert_eq!(bot.number(UNTOUCHED).await, 1, "another person's entry");
+            let notices = notices(&effects);
+            assert_eq!(notices.len(), told, "{result:?}: {notices:?}");
+            for notice in notices {
+                assert!(notice.contains("may have the role now"), "{notice}");
+                assert!(!notice.contains("400"), "{notice}");
+            }
+        }
+    }
+}
+
+/// Leaving the server ends what the bot owes, but nobody has to check anything.
+#[tokio::test]
+async fn someone_who_leaves_meanwhile_is_no_deletion() {
+    let leaves = "DELETE FROM verification_roles_due";
+    let (bot, before) = role_given_while(true, Moment::Before, leaves, Ok(())).await;
+    assert_eq!(roles_given(&before), 0);
+    assert_eq!(notices(&before), [""; 0]);
+    assert_eq!(bot.number("SELECT count(*) FROM role_log").await, 0);
+    let (bot, during) = role_given_while(true, Moment::During, leaves, Ok(())).await;
+    assert_eq!(notices(&during), [""; 0]);
+    let done = "SELECT count(*) FROM role_log WHERE status = 'done'";
+    assert_eq!(bot.number(done).await, 1);
+}
+
 // ---- Two at once, and two accounts ----
 
 #[tokio::test]

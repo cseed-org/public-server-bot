@@ -258,6 +258,23 @@ pub(super) fn claim_role(db: &mut Connection, now: i64) -> rusqlite::Result<Opti
     Ok(Id::new_checked(id.cast_unsigned()))
 }
 
+pub(super) fn role_owed(db: &Connection, who: Person) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM verification_roles_due WHERE discord_id = ?1)",
+        [sql(who)],
+        |row| row.get(0),
+    )
+}
+
+/// Leaving the server does not end this, but an officer's deletion does.
+pub(super) fn is_linked(db: &Connection, who: Person) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM members WHERE discord_id = ?1)",
+        [sql(who)],
+        |row| row.get(0),
+    )
+}
+
 pub(super) fn role_settled(db: &Connection, who: Person) -> rusqlite::Result<()> {
     db.execute(
         "DELETE FROM verification_roles_due WHERE discord_id = ?1",

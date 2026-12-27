@@ -416,10 +416,21 @@ impl Verification {
                 action: RoleAction::Add,
                 reason: ROLE_REASON,
             };
-            match context.outbound.change_role(change).await {
-                Ok(Sent::Yes) => {}
-                // Still owed. It is given after practice mode.
-                Ok(Sent::Practice) => return Ok(false),
+            let result = context.outbound.change_role_if(change, people::role_owed);
+            let result = result.await;
+            // Unless Discord refused, it may have made the change, even if its answer got lost.
+            let maybe_given = matches!(result, Ok(Some(Sent::Yes)) | Err(SendError::Temporary(_)));
+            let linked = context.store.call(move |db| people::is_linked(db, who));
+            if !linked.await? {
+                if maybe_given {
+                    self.report_deleted_meanwhile(context).await;
+                }
+                return Ok(false);
+            }
+            match result {
+                Ok(Some(Sent::Yes)) => {}
+                // Practice: still owed, and given after practice mode. None: no longer owed.
+                Ok(Some(Sent::Practice) | None) => return Ok(false),
                 Err(error) => {
                     let text = "The Member role could not be given. The bot will keep trying";
                     self.alert("role", text, Some(error), context).await;
@@ -429,6 +440,17 @@ impl Verification {
         }
         self.settle_role(who, context).await?;
         Ok(true)
+    }
+
+    /// Their entry in the role log is gone too, so nothing else would tell officers.
+    async fn report_deleted_meanwhile(&self, context: &Context) {
+        let text = "An officer deleted someone's data just as the bot was giving them the Member \
+                    role, so they may have the role now. The bot no longer knows who it was. \
+                    Please check in Discord whoever was deleted last.";
+        let notice = ui::message(text, &[]);
+        if let Err(error) = context.outbound.officer_notice(&notice).await {
+            tracing::error!("officers were not told to check a deleted person's role: {error}");
+        }
     }
 
     async fn settle_role(&self, who: Person, context: &Context) -> Result<(), Failure> {
