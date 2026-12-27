@@ -13,7 +13,9 @@ CREATE TABLE verification_people (
         'waiting',      -- has not finished join screening
         'invite_due', 'inviting', 'invited',
         'reminder_due', 'reminding', 'reminded',
-        'declined'
+        'declined',
+        -- Practice mode only logged the message. The next start makes it due again.
+        'invite_practiced', 'reminder_practiced'
     )),
     due_at INTEGER NOT NULL,
     tries INTEGER NOT NULL DEFAULT 0

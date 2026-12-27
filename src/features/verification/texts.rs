@@ -14,7 +14,7 @@ macro_rules! texts {
         pub(super) struct Texts { $(pub $name: String,)+ }
 
         impl Texts {
-            fn parse(file: &str) -> Result<Self, &'static str> {
+            fn parse(file: &str, privacy_url: &str) -> Result<Self, &'static str> {
                 let mut sections = sections(file)?;
                 let texts = Self {
                     $($name: sections
@@ -23,7 +23,7 @@ macro_rules! texts {
                         .ok_or("names a file that lacks one of the texts")?,)+
                 };
                 if sections.is_empty() {
-                    texts.check()
+                    texts.check(privacy_url)
                 } else {
                     Err("names a file with a text that the bot does not know")
                 }
@@ -89,17 +89,25 @@ fn sections(file: &str) -> Result<HashMap<&str, String>, &'static str> {
 
 impl Texts {
     /// Reads the file at `path`, or the built-in texts.
-    pub(super) fn load(path: Option<&str>) -> Result<Self, &'static str> {
+    pub(super) fn load(path: Option<&str>, privacy_url: &str) -> Result<Self, &'static str> {
         match path {
-            None => Self::parse(DEFAULTS),
+            None => Self::parse(DEFAULTS, privacy_url),
             Some(path) => Self::parse(
                 &fs::read_to_string(path)
                     .map_err(|_| "names a file that cannot be read as text")?,
+                privacy_url,
             ),
         }
     }
 
-    fn check(self) -> Result<Self, &'static str> {
+    fn check(mut self, privacy_url: &str) -> Result<Self, &'static str> {
+        for text in [&mut self.invite, &mut self.channel] {
+            if !text.contains("{privacy_link}") {
+                return Err("names a file whose invite or channel text lacks {privacy_link}");
+            }
+            // Without < and >, Discord adds a large preview of the page.
+            *text = text.replace("{privacy_link}", &format!("<{privacy_url}>"));
+        }
         let (subject, body) = self.email.split_once('\n').unwrap_or((&self.email, ""));
         if subject.contains('{') {
             // It shows on a locked screen.
@@ -151,10 +159,15 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
+    const LINK: &str = "https://example.com/privacy";
+
     #[test]
     fn the_built_in_texts_are_complete() {
-        let texts = Texts::load(None).unwrap();
+        let texts = Texts::load(None, LINK).unwrap();
         assert!(texts.invite.contains("**Verify**"));
+        for text in [&texts.invite, &texts.channel] {
+            assert!(text.contains("<https://example.com/privacy>"), "{text}");
+        }
         assert!(texts.wrong_code.contains("{left}"));
         let (subject, body) = texts.email("person_1", "012345");
         assert!(!subject.contains("012"), "{subject}");
@@ -169,7 +182,7 @@ mod tests {
         assert_eq!(plain_username("free.example"), "free\u{2024}example");
         assert_eq!(plain_username("a\r\n<b>{code} https://x"), "abcodehttpsx");
         assert_eq!(plain_username(&"x".repeat(99)).len(), 32);
-        let texts = Texts::load(None).unwrap();
+        let texts = Texts::load(None, LINK).unwrap();
         // A name that looks like a placeholder is not filled in.
         assert!(!texts.email("{code}", "012345").1.contains("\"012"));
     }
@@ -179,11 +192,11 @@ mod tests {
         let load = |text: &str| {
             let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(text.as_bytes()).unwrap();
-            Texts::load(file.path().to_str())
+            Texts::load(file.path().to_str(), LINK)
         };
         assert_eq!(
             load(DEFAULTS).unwrap().invite,
-            Texts::load(None).unwrap().invite
+            Texts::load(None, LINK).unwrap().invite
         );
         let edited = DEFAULTS.replace("=== declined ===", "=== declined ===\nEdited.");
         assert!(load(&edited).unwrap().declined.starts_with("Edited."));
@@ -192,12 +205,13 @@ mod tests {
             (format!("{DEFAULTS}\n=== other ===\nx"), "does not know"),
             (format!("{DEFAULTS}\n=== invite ===\nx"), "twice"),
             (DEFAULTS.replace("{code}", "code"), "lacks {code}"),
+            (DEFAULTS.replace("{privacy_link}", ""), "{privacy_link}"),
             (DEFAULTS.replace("Your cseed Discord", "{code}"), "subject"),
             (DEFAULTS.replace("Hi again!", &"x".repeat(2000)), "too long"),
         ] {
             let error = load(&text).unwrap_err();
             assert!(error.contains(problem), "{error}");
         }
-        assert!(Texts::load(Some("missing")).is_err());
+        assert!(Texts::load(Some("missing"), LINK).is_err());
     }
 }

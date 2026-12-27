@@ -39,7 +39,7 @@ fn feature() -> Verification {
             &"synthetic-code-key".into(),
             &"synthetic-address-key".into(),
         ),
-        texts: Texts::load(None).unwrap(),
+        texts: Texts::load(None, PRIVACY_URL).unwrap(),
     }))
 }
 
@@ -106,11 +106,15 @@ impl Bot {
 
     /// Stops the bot and starts it again with the same database file.
     fn restart(&mut self) {
+        self.restart_with(false);
+    }
+
+    fn restart_with(&mut self, practice_mode: bool) {
         let store = Store::open(&self.fakes.dir.path().join("bot.sqlite3")).unwrap();
         self.fakes.context.store = store.clone();
         self.fakes.context.outbound = Outbound::new(
             senders(&self.fakes.world),
-            false,
+            practice_mode,
             store,
             self.fakes.clock.clone(),
         );
@@ -438,7 +442,8 @@ async fn known_and_unknown_addresses_get_the_same_replies() {
     assert!(mailed(&bot.fakes.world.effects()).is_none());
     assert_eq!(known, unknown);
 
-    // The script is worth something only if it met every reply.
+    // The script is worth something only if it met every reply. The other limits, which depend on
+    // more than one person, have their own test below.
     let texts = &bot.feature.0.texts;
     for text in [
         &texts.code_sent,
@@ -460,6 +465,70 @@ async fn known_and_unknown_addresses_get_the_same_replies() {
     }
 }
 
+/// Several people ask for one address until it is refused, on one day and later in the month.
+/// Returns everything they see.
+async fn asked_by_many(address: &str, bot: &Bot) -> Vec<Effect> {
+    let mut seen = Vec::new();
+    for day in 0..3 {
+        for who in 0..5 {
+            let who = 500 + 10 * day + who;
+            bot.fakes.world.join(member(who, &[]));
+            seen.push(bot.email(who, address).await);
+            seen.push(bot.code(who, "not it").await);
+        }
+        bot.fakes.clock.advance(DAY);
+    }
+    bot.fakes.clock.advance(30 * DAY);
+    seen.push(bot.email(500, address).await);
+    seen.concat()
+}
+
+#[tokio::test]
+async fn an_address_is_refused_under_the_same_conditions_whether_known_or_not() {
+    let is_answer =
+        |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
+    let mut all = Vec::new();
+    for address in [EMAIL, UNKNOWN] {
+        let bot = Bot::new();
+        let mut seen = asked_by_many(address, &bot).await;
+        assert_eq!(mailed(&seen).is_some(), address == EMAIL);
+        seen.retain(is_answer);
+        let refused = edits(&seen)
+            .iter()
+            .filter(|edit| edit.text == bot.feature.0.texts.address_limit)
+            .count();
+        // Three a day and six a month leave two refusals, two more, and then all five.
+        assert_eq!(refused, 9, "{address}");
+        all.push(seen);
+    }
+    assert_eq!(all[0], all[1]);
+}
+
+#[tokio::test]
+async fn when_the_days_emails_are_used_up_known_and_unknown_addresses_look_the_same() {
+    let mut all = Vec::new();
+    for address in [EMAIL, UNKNOWN] {
+        let mut bot = Bot::new();
+        let lookup = Arc::new(Watching(bot.fakes.world.clone(), Mutex::new(false)));
+        bot.fakes.context.member_lookup = lookup.clone();
+        bot.run(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO verification_requests SELECT 'x' || i, 1800000000, 1, x'00', 1 FROM n",
+        )
+        .await;
+        let mut seen = bot.email(PERSON, address).await;
+        assert_eq!(answer(&seen).text, bot.feature.0.texts.capacity);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(!*lookup.1.lock().unwrap(), "a refusal needs no lookup");
+        // It was not counted, and nothing waits for a code.
+        seen.extend(bot.code(PERSON, "123456").await);
+        let kept = "SELECT count(*) FROM verification_requests WHERE discord_id = 400";
+        assert_eq!(bot.number(kept).await, 0);
+        all.push(seen);
+    }
+    assert_eq!(all[0], all[1]);
+}
+
 #[tokio::test]
 async fn a_failing_mail_service_gives_nothing_away() {
     let mut bot = Bot::new();
@@ -476,7 +545,7 @@ async fn a_failing_mail_service_gives_nothing_away() {
     assert_eq!(known[..2], unknown[..]);
 }
 
-/// Checks that the person has their answer when the lookup starts.
+/// Records whether there was a lookup after the person had their answer.
 struct Watching(Arc<FakeWorld>, Mutex<bool>);
 
 impl MemberLookup for Watching {
@@ -1336,6 +1405,37 @@ async fn practice_mode_contacts_nobody() {
     assert_eq!(posted.len(), 2);
 }
 
+#[tokio::test]
+async fn practice_mode_uses_up_no_invitation_and_no_reminder() {
+    let mut bot = Bot::with(Fakes::with_practice_mode(true));
+    // Here at the very first start, so never contacted.
+    bot.fakes.world.join(newcomer(399, 0));
+    bot.round().await;
+    for who in [401, 402, 403, 404] {
+        bot.fakes.world.join(newcomer(who, 60));
+        bot.send(joined(&newcomer(who, 60))).await.0.unwrap();
+    }
+    bot.act(by(402, press("remind"))).await;
+    bot.act(by(403, press("decline"))).await;
+    // Discord sends no event for this one to the bot.
+    bot.fakes.world.members.lock().unwrap().remove(&Id::new(404));
+    bot.restart_with(true);
+    assert_eq!(bot.days(5).await, []);
+    let practiced = "SELECT count(*) FROM verification_people
+         WHERE stage IN ('invite_practiced', 'reminder_practiced')";
+    assert_eq!(bot.number(practiced).await, 2);
+
+    bot.restart();
+    let reminder = (402, vec!["verification:start".to_owned()]);
+    assert_eq!(messages(&bot.round().await).len(), 1, "one for each round");
+    let mut sent = messages(&bot.fakes.world.effects());
+    sent.extend(messages(&bot.round().await));
+    sent.sort();
+    assert_eq!(sent, [invite(401), vec![reminder]].concat());
+    bot.restart();
+    assert_eq!(bot.days(5).await, []);
+}
+
 fn officer_command_press() -> Interaction {
     let mut press = command(BUTTON_COMMAND);
     press.member.as_mut().unwrap().roles = vec![Id::new(OFFICER_ROLE)];
@@ -1433,6 +1533,7 @@ fn bad_settings_are_named() {
             "file:synthetic-code-key-0123456789abcdef",
         ),
         ("VERIFICATION_MESSAGES_FILE", "missing"),
+        ("VERIFICATION_PRIVACY_URL", "http://example.com"),
     ] {
         let (_, problems) = register_with(&[(name, value)]);
         assert_eq!(problems.lines().count(), 2, "{problems}");

@@ -8,6 +8,8 @@ If you're a cseed member, press **Verify** to get the Member role. I'll email a 
 
 Not now? **Remind me** sends one reminder in 3 days. Otherwise, I won't message you again.
 
+What I store: {privacy_link}
+
 === reminder ===
 Hi again! Here's the reminder you asked for. If you're a cseed member, press **Verify** to get the Member role.
 
@@ -18,6 +20,8 @@ This is the only reminder I'll send.
 Press **Verify** to get the Member role. I'll email a code to your school address. Only you can see my replies.
 
 Not a member yet? You can join at cseed.co.
+
+What I store: {privacy_link}
 
 === code_sent ===
 If that address belongs to a cseed member, a 6-digit code is on its way to it. The code works once and lasts 10 minutes.

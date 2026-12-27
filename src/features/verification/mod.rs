@@ -12,6 +12,7 @@
 //! | `VERIFICATION_CODE_KEY_FILE` | A random value for hashing codes |
 //! | `VERIFICATION_ADDRESS_KEY_FILE` | Another random value, for hashing addresses |
 //! | `VERIFICATION_MESSAGES_FILE` | Optional. Replaces `messages.txt` in this directory |
+//! | `VERIFICATION_PRIVACY_URL` | Optional. The page that says what the bot stores |
 //!
 //! With none of them set, the feature is off. With only some set, the bot does not start.
 //!
@@ -64,7 +65,11 @@ const RESEND_URL: &str = "https://api.resend.com";
 /// The least length of a key for hashing.
 const KEY_LENGTH: usize = 32;
 
-const SETTINGS: [&str; 10] = [
+/// Where people can read what the bot stores.
+const PRIVACY_URL: &str =
+    "https://github.com/cseed-org/public-server-bot/blob/main/PRIVACY.md";
+
+const SETTINGS: [&str; 11] = [
     "VERIFICATION_MEMBER_ROLE_ID",
     "VERIFICATION_OFFICER_ROLE_ID",
     "VERIFICATION_LOOKUP_URL",
@@ -75,6 +80,7 @@ const SETTINGS: [&str; 10] = [
     "VERIFICATION_CODE_KEY_FILE",
     "VERIFICATION_ADDRESS_KEY_FILE",
     "VERIFICATION_MESSAGES_FILE",
+    "VERIFICATION_PRIVACY_URL",
 ];
 
 type Role = Id<RoleMarker>;
@@ -97,7 +103,12 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     let officer_role = reader.id("VERIFICATION_OFFICER_ROLE_ID");
     let keys = keys(reader);
     let messages = reader.text("VERIFICATION_MESSAGES_FILE");
-    let texts = Texts::load(messages.as_deref())
+    let privacy_url = reader.text("VERIFICATION_PRIVACY_URL");
+    let privacy_url = privacy_url.as_deref().unwrap_or(PRIVACY_URL);
+    if !privacy_url.starts_with("https://") {
+        reader.problem("VERIFICATION_PRIVACY_URL", "must start with https://");
+    }
+    let texts = Texts::load(messages.as_deref(), privacy_url)
         .map_err(|problem| reader.problem("VERIFICATION_MESSAGES_FILE", problem));
     services(reader, registry);
     if let (Some(member_role), Some(officer_role), Some(keys), Ok(texts)) =

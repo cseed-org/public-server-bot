@@ -9,6 +9,7 @@ use super::{
 use crate::{
     error::{Failure, SendError},
     features::Context,
+    outbound::Sent,
 };
 use std::time::Duration;
 
@@ -183,6 +184,9 @@ impl Verification {
             .outbound
             .direct_message(due.person, &message)
             .await
-            .map(|_| Ended::Done)
+            .map(|sent| match sent {
+                Sent::Yes => Ended::Done,
+                Sent::Practice => Ended::Practiced,
+            })
     }
 }

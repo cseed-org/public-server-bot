@@ -354,7 +354,7 @@ pub(super) fn left(db: &mut Connection, who: Person) -> rusqlite::Result<()> {
         "DELETE FROM verification_codes WHERE discord_id = ?1",
         "DELETE FROM verification_roles_due WHERE discord_id = ?1",
         "UPDATE verification_people SET stage = 'invited'
-         WHERE discord_id = ?1 AND stage = 'reminder_due'",
+         WHERE discord_id = ?1 AND stage IN ('reminder_due', 'reminder_practiced')",
     ] {
         tx.execute(statement, [sql(who)])?;
     }

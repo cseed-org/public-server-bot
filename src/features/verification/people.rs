@@ -42,10 +42,13 @@ pub(super) fn start(db: &Connection, now: i64) -> rusqlite::Result<()> {
         "INSERT OR IGNORE INTO verification_marks (name, at) VALUES (?1, ?2)",
         params![FIRST_START, now],
     )?;
-    // The bot stopped while sending these, so they may have arrived.
+    // The bot stopped while sending the first two, so they may have arrived. The others were never
+    // sent, because practice mode was on. It can be off now.
     db.execute_batch(
         "UPDATE verification_people SET stage = 'invited' WHERE stage = 'inviting';
-         UPDATE verification_people SET stage = 'reminded' WHERE stage = 'reminding';",
+         UPDATE verification_people SET stage = 'reminded' WHERE stage = 'reminding';
+         UPDATE verification_people SET stage = 'invite_due' WHERE stage = 'invite_practiced';
+         UPDATE verification_people SET stage = 'reminder_due' WHERE stage = 'reminder_practiced';",
     )
 }
 
@@ -62,7 +65,7 @@ fn meet(db: &Connection, who: Person) -> rusqlite::Result<bool> {
 pub(super) fn forget_uncontacted(db: &Connection, who: Person) -> rusqlite::Result<()> {
     let deleted = db.execute(
         "DELETE FROM verification_people WHERE discord_id = ?1
-         AND stage IN ('waiting', 'invite_due')",
+         AND stage IN ('waiting', 'invite_due', 'invite_practiced')",
         [sql(who)],
     )?;
     if deleted > 0 {
@@ -159,6 +162,8 @@ pub(super) fn claim_message(db: &mut Connection, now: i64) -> rusqlite::Result<O
 pub(super) enum Ended {
     /// Sent, or impossible to send. Either way, never try again.
     Done,
+    /// Only logged, because practice mode is on. It must still be sent after practice mode.
+    Practiced,
     /// Not sent. Try again later, but only a few times.
     Later,
     /// Not even tried. Keep it for later.
@@ -182,6 +187,8 @@ pub(super) fn end_message(
         Kind::Reminder => ("reminding", "reminder_due", "reminded"),
     };
     let next = match ended {
+        Ended::Practiced if due.kind == Kind::Invite => "invite_practiced",
+        Ended::Practiced => "reminder_practiced",
         Ended::Left if due.kind == Kind::Invite => ready,
         Ended::Done | Ended::Left => done,
         Ended::Unneeded => "seen",
