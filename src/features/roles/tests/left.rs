@@ -23,6 +23,8 @@ struct Members {
     pages: Mutex<Pages>,
     /// What asking about one person gives instead of the truth.
     one: Mutex<Option<Result<(), SendError>>>,
+    /// Asking about this person fails.
+    unsure: Mutex<Option<u64>>,
 }
 
 impl Members {
@@ -33,10 +35,17 @@ impl Members {
     fn one(&self, answer: Option<Result<(), SendError>>) {
         *self.one.lock().unwrap() = answer;
     }
+
+    fn unsure(&self, person: Option<u64>) {
+        *self.unsure.lock().unwrap() = person;
+    }
 }
 
 impl ServerMembers for Members {
     fn fetch(&self, person: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>> {
+        if *self.unsure.lock().unwrap() == Some(person.get()) {
+            return Box::pin(async { Err(TEMPORARY) });
+        }
         match *self.one.lock().unwrap() {
             None => self.world.fetch(person),
             Some(answer) => Box::pin(async move { answer.map(|()| None) }),
@@ -71,6 +80,7 @@ fn members(rig: &mut Rig) -> Arc<Members> {
         world: rig.fakes.world.clone(),
         pages: Mutex::new(Pages::Right),
         one: Mutex::default(),
+        unsure: Mutex::default(),
     });
     rig.fakes.context.members = members.clone();
     members
@@ -728,18 +738,23 @@ async fn shorter_list(missing: std::ops::RangeInclusive<u64>) -> (Rig, Arc<Membe
 
 #[tokio::test]
 async fn an_officers_yes_is_kept_while_discord_does_not_answer() {
-    let (rig, members) = shorter_list(1..=6).await;
-    rig.later(COMPARE_EVERY).await;
-    rig.tick().await;
-    rig.press(&officer("accept:server:1")).await.unwrap();
-    members.one(Some(Err(TEMPORARY)));
-    rig.later(60).await;
-    assert_eq!(rig.counting().await, []);
-    members.one(Some(Ok(())));
-    rig.later(CONFIRMED_RETRY).await;
-    rig.tick().await;
-    assert_eq!(rig.counting().await.len(), 6);
-    assert_eq!(rig.notices_with("Problem: The list of people"), 1);
+    // About everyone, or about one of them.
+    for (one, unsure) in [(Err(TEMPORARY), None), (Ok(()), Some(6))] {
+        let (rig, members) = shorter_list(1..=6).await;
+        rig.later(COMPARE_EVERY).await;
+        rig.tick().await;
+        rig.press(&officer("accept:server:1")).await.unwrap();
+        members.one(Some(one));
+        members.unsure(unsure);
+        rig.later(60).await;
+        assert_eq!(rig.counting().await, []);
+        members.one(Some(Ok(())));
+        members.unsure(None);
+        rig.later(CONFIRMED_RETRY).await;
+        rig.tick().await;
+        assert_eq!(rig.counting().await.len(), 6);
+        assert_eq!(rig.notices_with("Problem: The list of people"), 1);
+    }
 }
 
 #[tokio::test]
