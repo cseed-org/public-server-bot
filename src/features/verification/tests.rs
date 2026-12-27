@@ -635,7 +635,10 @@ async fn people_and_addresses_have_daily_and_monthly_limits() {
         assert_eq!(ask(who, EMAIL).await, texts.code_sent);
     }
     // Written differently, it is still the same mailbox.
-    assert_eq!(ask(504, "ADA.SYNTHETIC+x@uw.edu").await, texts.address_limit);
+    assert_eq!(
+        ask(504, "ADA.SYNTHETIC+x@uw.edu").await,
+        texts.address_limit
+    );
     bot.fakes.clock.advance(DAY);
     assert_eq!(ask(PERSON, "d@uw.edu").await, texts.code_sent);
     for who in [504, 505, 506] {
