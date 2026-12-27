@@ -349,6 +349,8 @@ impl Roles {
             let done = match list {
                 List::Members => self.review_members(context).await?,
                 List::Launchpad => self.review_launchpad(context).await?,
+                // Has a job of its own.
+                List::Server => continue,
             };
             let next = if done {
                 REVIEW_EVERY

@@ -36,9 +36,8 @@ type Person = Id<UserMarker>;
 /// Everyone about whom something is stored that a deletion removes, apart from when they left.
 fn known(db: &Connection) -> rusqlite::Result<BTreeSet<Person>> {
     // Officers who decided about someone else.
-    let mut query = String::from(
-        "SELECT officer_id FROM roles_requests WHERE officer_id IS NOT NULL",
-    );
+    let mut query =
+        String::from("SELECT officer_id FROM roles_requests WHERE officer_id IS NOT NULL");
     for table in tables_about_people(db)? {
         if table != TABLE && !table.ends_with(MET) {
             query.push_str(" UNION SELECT discord_id FROM \"");
@@ -52,10 +51,7 @@ fn known(db: &Connection) -> rusqlite::Result<BTreeSet<Person>> {
 fn ids(db: &Connection, query: &str) -> rusqlite::Result<BTreeSet<Person>> {
     db.prepare(query)?
         .query_map([], |row| row.get::<_, i64>(0))?
-        .filter_map(|id| {
-            id.map(|id| Id::new_checked(id.cast_unsigned()))
-                .transpose()
-        })
+        .filter_map(|id| id.map(|id| Id::new_checked(id.cast_unsigned())).transpose())
         .collect()
 }
 
@@ -241,7 +237,11 @@ impl Roles {
         let doubtful = !missing.is_empty()
             && (sharp_drop(last.unwrap_or(total), total)
                 || sharp_drop(expected, expected - count(missing.len())));
-        if doubtful && !self.is_list_confirmed(total, &missing, now, context).await? {
+        if doubtful
+            && !self
+                .is_list_confirmed(total, &missing, now, context)
+                .await?
+        {
             return Ok(false);
         }
         self.signals.works(Service::ServerList);
@@ -303,9 +303,7 @@ impl Roles {
                 }
                 Err(_) => continue,
             }
-            let turn = self.deletions.lock().await;
             let forgotten = forget_left(store, person, now).await?;
-            drop(turn);
             let Some(forgotten) = forgotten else { continue };
             self.stop_waiting(person);
             tracing::info!("deleted what was stored about someone who left 30 days ago");

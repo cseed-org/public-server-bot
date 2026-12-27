@@ -310,7 +310,12 @@ impl Roles {
         Ok(true)
     }
 
-    pub(super) fn list_trouble(&self, list: Service, text: &'static str, question: Option<Question>) {
+    pub(super) fn list_trouble(
+        &self,
+        list: Service,
+        text: &'static str,
+        question: Option<Question>,
+    ) {
         let trouble = Trouble {
             text,
             lasting: true,

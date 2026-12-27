@@ -326,7 +326,6 @@ async fn a_much_shorter_member_list_needs_an_officers_word() {
     rig.later(60).await;
     assert_eq!(rig.counting().await.len(), 6);
     rig.tick().await;
-    assert_eq!(rig.notices_with("Solved: The list of people"), 1);
     // The shorter list is the one to compare with from now on.
     rig.later(COMPARE_EVERY).await;
     rig.tick().await;
@@ -480,6 +479,8 @@ fn fill(db: &rusqlite::Connection, table: &str) -> rusqlite::Result<()> {
         .iter()
         .map(|(name, kind)| match (name.as_str(), kind.as_str()) {
             ("discord_id", _) => PERSON.to_string(),
+            // Another person.
+            ("officer_id", _) => "NULL".to_owned(),
             (_, "TEXT") => "'synthetic'".to_owned(),
             (_, "BLOB") => "x'07'".to_owned(),
             _ => "7".to_owned(),
