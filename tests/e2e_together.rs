@@ -463,6 +463,8 @@ async fn deletion_leaves_only_that_the_bot_met_the_person() {
 async fn someone_who_left_is_deleted_and_can_verify_again() {
     let services = Services::start().await;
     let mut app = TestApp::start(services.setup()).await;
+    app.event("GUILD_MEMBER_ADD", member_json(PERSON, &[]))
+        .await;
     let code = services.code(&mut app, PERSON, 1).await;
     app.event("INTERACTION_CREATE", form("code", &code)).await;
     told(&app, "Welcome to cseed").await;
