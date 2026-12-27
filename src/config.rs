@@ -26,6 +26,8 @@ pub struct Config {
     pub database: PathBuf,
     pub health_file: PathBuf,
     pub log_level: Level,
+    /// False if these are not the settings that someone chose. The bot is unhealthy then.
+    pub settings_fit: bool,
 }
 
 impl Config {
@@ -60,6 +62,7 @@ impl Config {
                     database: database.unwrap_or_else(|| "data/bot.sqlite3".into()).into(),
                     health_file: health_file(get),
                     log_level,
+                    settings_fit: true,
                 };
                 Ok((config, registry))
             }

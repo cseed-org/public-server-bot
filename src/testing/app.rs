@@ -101,6 +101,11 @@ impl TestApp {
     }
 
     async fn run(&mut self) {
+        self.run_until(true).await;
+    }
+
+    /// `healthy` says whether to wait until it is.
+    async fn run_until(&mut self, healthy: bool) {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_owned();
         let mut settings = vec![
             ("DISCORD_GUILD_ID", GUILD.to_string()),
@@ -139,7 +144,9 @@ impl TestApp {
         }));
         let (mut connection, _) = within(self.gateway.accept_ready()).await;
         connection.dispatch(2, "GUILD_CREATE", guild()).await;
-        until(|| health::is_healthy(&health)).await;
+        if healthy {
+            until(|| health::is_healthy(&health)).await;
+        }
         self.running = Some(Running {
             task,
             stop,
@@ -220,6 +227,22 @@ impl TestApp {
         self.stop().await;
         self.clock.advance(seconds);
         self.run().await;
+    }
+
+    /// Restarts it without the settings and secrets whose names start like this. Unlike the other
+    /// starts, it only waits until the bot has read that the server is there, not for its health.
+    pub async fn restart_without(&mut self, prefix: &str) {
+        self.stop().await;
+        self.setup
+            .settings
+            .retain(|(name, _)| !name.starts_with(prefix));
+        self.setup
+            .secrets
+            .retain(|(name, _)| !name.starts_with(prefix));
+        self.clock.advance(60);
+        self.run_until(false).await;
+        let running = self.running.as_mut().unwrap();
+        within(running.connection.synced(running.sequence)).await;
     }
 
     /// Starts a stopped bot again a minute later, with the same database.

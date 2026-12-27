@@ -125,6 +125,9 @@ pub async fn run(
             })?;
             // Before the bot does anything with settings that may be out of date.
             following.check().await;
+            following.remember_roles().await.map_err(|error| {
+                tracing::error!("cannot save what the roles are for: {error}");
+            })?;
             let loaded = following.settings().map_err(|error| {
                 tracing::error!("{error}");
             })?;
@@ -139,6 +142,23 @@ pub async fn run(
         };
         (config, registry) = loaded;
         follower = Some(following);
+    } else {
+        match settings::left_over(&store).await {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::error!(
+                    "the database has settings from the dashboard, but no dashboard is set up, so \
+                     the bot stays in practice mode; set up the roles feature again, or start with \
+                     a new database"
+                );
+                config.practice_mode = true;
+                config.settings_fit = false;
+            }
+            Err(error) => {
+                tracing::error!("cannot read the settings from the dashboard: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     registry.features.extend(extra);
     tracing::info!(practice_mode = config.practice_mode, features = ?registry, "starting");
@@ -154,6 +174,7 @@ pub async fn run(
         .flat_map(|feature| feature.commands())
         .collect();
     let context = context(&config, &registry, store, discord.clone());
+    let (officer_role, checked) = (registry.officer_role, discord.clone());
     tokio::spawn(async move {
         // The bot works without them, so a failure here must not stop it.
         if let Err(error) = discord.set_commands(commands).await {
@@ -164,10 +185,15 @@ pub async fn run(
         Some(follower) => Either::Left(follower.follow(context.clone())),
         None => Either::Right(std::future::pending()),
     };
+    let log_unusable = async {
+        settings::log_unusable(&checked, officer_role).await;
+        std::future::pending::<()>().await;
+    };
     let shutdown = async {
         tokio::select! {
             () = &mut shutdown => {}
             () = new_settings => {}
+            () = log_unusable => {}
         }
     };
     tokio::pin!(shutdown);
@@ -177,6 +203,7 @@ pub async fn run(
         silence_limit: SILENCE_LIMIT,
         health_interval: health::INTERVAL,
         url: registry.services.gateway_url(),
+        settings_fit: config.settings_fit,
     };
     match discord::run(&gateway, registry.features, context, &mut shutdown).await {
         Ok(()) => {

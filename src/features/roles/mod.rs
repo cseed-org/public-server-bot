@@ -114,6 +114,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         return;
     };
     registry.officer_channel = Some(channel);
+    registry.officer_role = Some(officer);
     registry.officer_audience = Audience { allowed, never };
     let settings = Settings {
         member,

@@ -20,6 +20,7 @@ const NEW_BUILDER: u64 = 10_000_000_000_000_001;
 const NEW_MENTOR: u64 = 10_000_000_000_000_003;
 const POWERFUL: u64 = 10_000_000_000_000_002;
 const VIEW: u64 = 1 << 10;
+const SEND: u64 = 1 << 11;
 
 const SETTINGS_LINE: &str = "GET /api/bot/settings";
 const GIVE: &str = "PUT /api/v10/guilds/200/members/400/roles/";
@@ -27,7 +28,10 @@ const GIVE: &str = "PUT /api/v10/guilds/200/members/400/roles/";
 fn discord() -> Vec<Route> {
     let mut bot_role = role(BOT_ROLE, 1 << 28);
     bot_role["position"] = json!(5);
-    let mut roles = vec![role(GUILD, VIEW), bot_role, role(POWERFUL, 1 << 3)];
+    // Discord made this role for the bot.
+    bot_role["tags"] = json!({"bot_id": BOT.to_string()});
+    let everyone = role(GUILD, VIEW | SEND);
+    let mut roles = vec![everyone, bot_role, role(POWERFUL, 1 << 3)];
     let harmless = [
         MEMBER,
         BUILDER,
@@ -37,7 +41,11 @@ fn discord() -> Vec<Route> {
         NEW_MENTOR,
     ];
     roles.extend(harmless.map(|id| role(id, 0)));
-    let overwrites = [overwrite(GUILD, 0, VIEW), overwrite(OFFICER_ROLE, VIEW, 0)];
+    let overwrites = [
+        overwrite(GUILD, 0, VIEW),
+        overwrite(OFFICER_ROLE, VIEW, 0),
+        overwrite(BOT_ROLE, VIEW, 0),
+    ];
     let person = member_json(PERSON, &[]);
     vec![
         ("GET /api/v10/users/@me", 200, user(BOT, true)),
@@ -149,7 +157,7 @@ async fn a_save_in_the_dashboard_restarts_the_bot_with_it() {
 async fn a_refused_save_is_told_once_and_a_good_one_follows() {
     let dashboard = dashboard().await;
     let mut app = TestApp::start(setup(&dashboard)).await;
-    let bad = json!({"builderRoleId": POWERFUL.to_string(), "practiceMode": true});
+    let bad = json!({"builderRoleId": POWERFUL.to_string()});
     save(&dashboard, 1, bad);
     let refused = |app: &TestApp| {
         let sent = app.discord.matching(&channel_line());
@@ -160,7 +168,7 @@ async fn a_refused_save_is_told_once_and_a_good_one_follows() {
     };
     until(|| refused(&app) == 1).await;
     asked_again(&dashboard).await;
-    app.saved("SELECT 1 FROM settings_dashboard WHERE told_revision = 1")
+    app.saved("SELECT 1 FROM settings_dashboard WHERE told <> ''")
         .await;
     assert!(app.is_healthy());
     app.restart().await;
@@ -174,4 +182,59 @@ async fn a_refused_save_is_told_once_and_a_good_one_follows() {
     assert!(app.logs().contains("practice_mode=true"));
     app.stop().await;
     app.assert_private(&[]);
+}
+
+/// The files count as they are, so what is wrong in Discord is only logged.
+#[tokio::test]
+async fn files_that_do_not_fit_discord_are_logged_and_the_bot_starts() {
+    let dashboard = dashboard().await;
+    let mut setup = setup(&dashboard);
+    let mut roles = vec![role(BOT_ROLE, 1 << 28)];
+    roles.extend([GUILD, MEMBER, BUILDER, MENTOR].map(|id| role(id, 0)));
+    let hidden = channel(CHANNEL, &[overwrite(GUILD, 0, VIEW)]);
+    let unusable = [
+        ("GET /api/v10/guilds/200/roles", 200, json!(roles)),
+        ("GET /api/v10/channels/300", 200, hidden),
+    ];
+    setup.discord.splice(0..0, unusable);
+    let mut app = TestApp::start(setup).await;
+    for problem in [
+        "ROLES_OFFICER_ID cannot be used: the role does not exist",
+        "ROLES_OFFICER_CHANNEL_ID cannot be used: the bot lacks View Channel",
+    ] {
+        until(|| app.logs().contains(problem)).await;
+    }
+    app.stop().await;
+    app.assert_private(&[]);
+}
+
+#[tokio::test]
+async fn a_save_while_the_bot_is_off_counts_from_its_first_moment() {
+    let dashboard = dashboard().await;
+    let mut setup = setup(&dashboard);
+    // It asks only before it connects.
+    setup.settings_every = None;
+    let mut app = TestApp::start(setup).await;
+    app.discord.wait_for(&format!("{GIVE}{BUILDER}"), 1).await;
+    app.stop().await;
+    let builder = NEW_BUILDER.to_string();
+    save(&dashboard, 1, json!({"builderRoleId": builder}));
+    app.restart_stopped().await;
+    app.discord.wait_for(&format!("{GIVE}{builder}"), 1).await;
+    app.stop().await;
+}
+
+/// Its files say that practice mode is off, but the dashboard's last word was another.
+#[tokio::test]
+async fn saved_settings_without_a_dashboard_keep_the_bot_in_practice_mode() {
+    let dashboard = dashboard().await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    save(&dashboard, 1, json!({"practiceMode": true}));
+    app.restarts_itself().await;
+    let before = app.logs().matches("practice_mode=true").count();
+    app.restart_without("ROLES_").await;
+    assert_eq!(app.logs().matches("practice_mode=true").count(), before + 1);
+    assert!(app.logs().contains("but no dashboard is set up"));
+    assert!(!app.is_healthy());
+    app.stop().await;
 }

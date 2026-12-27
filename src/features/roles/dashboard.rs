@@ -12,6 +12,8 @@ use std::collections::{BTreeSet, HashMap};
 use twilight_model::id::{Id, marker::UserMarker};
 
 const PATH: &str = "/api/bot/launchpad-roles";
+/// Enough for more than 10,000 people.
+const LIST_BYTES: usize = 1024 * 1024;
 
 const UNREADABLE: SendError = SendError::Temporary("the dashboard's answer could not be read");
 
@@ -63,7 +65,7 @@ impl Dashboard {
 
     /// All of the list or an error, never a part of it: a missing person may lose a role.
     pub async fn launchpad(&self) -> Result<LaunchpadList, SendError> {
-        let body = self.get(PATH).await.map_err(explain)?;
+        let body = self.get(PATH, LIST_BYTES).await.map_err(explain)?;
         // {"roles": [{"discordId": "…", "kind": "builder"}]}
         let mut body: HashMap<String, Vec<HashMap<String, String>>> =
             serde_json::from_value(body).map_err(|_| UNREADABLE)?;

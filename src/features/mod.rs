@@ -31,7 +31,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -70,6 +70,8 @@ pub struct Registry {
     pub officer_channel: Option<Id<ChannelMarker>>,
     /// Who may see that channel. Notices are held back while anyone else can.
     pub officer_audience: Audience,
+    /// Who counts as an officer.
+    pub officer_role: Option<Id<RoleMarker>>,
     /// The officer dashboard. If it is set up, owners can change settings there.
     pub dashboard: Option<Dashboard>,
 }

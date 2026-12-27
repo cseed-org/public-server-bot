@@ -14,6 +14,9 @@
 //! A new revision counts as a whole or not at all. It is put together with the files and goes
 //! through the same checks as they do, and through the checks against Discord. If it passes, it is
 //! saved and the bot restarts with it. Otherwise the bot keeps what it has and tells officers.
+//!
+//! There is one exception: a clear `practiceMode: true` counts at once, whatever else is wrong. It
+//! ends only with a revision that is accepted.
 
 #[cfg(test)]
 mod tests;
@@ -21,18 +24,26 @@ mod tests;
 use crate::{
     config::{Config, ConfigError},
     dashboard::{Dashboard, NoAnswer},
-    discord::rest::Rest,
+    discord::rest::{BAD_TOKEN, IS_THREAD, NOT_IN_SERVER, Rest},
     error::SendError,
     features::{Context, Registry},
-    officer_channel::{ChannelPrivacy, NotPrivate},
-    outbound::{Outgoing, RoleChanges},
+    officer_channel::{ChannelPrivacy, NotPrivate, Viewer},
+    outbound::{ChannelMessages as _, Outgoing, RoleChanges, Sent},
     services::Services,
     store::{Store, StoreError},
 };
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, params};
 use serde_json::{Map, Value};
-use std::{sync::Arc, time::Duration};
-use twilight_model::id::{Id, marker::GuildMarker};
+use std::{
+    collections::BTreeSet,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    sync::Arc,
+    time::Duration,
+};
+use twilight_model::id::{
+    Id,
+    marker::{GuildMarker, RoleMarker},
+};
 
 pub const NAME: &str = "settings";
 
@@ -47,6 +58,15 @@ const PATH: &str = "/api/bot/settings";
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
 /// While officers still have to hear about a refusal.
 const RETRY: Duration = Duration::from_secs(60);
+
+/// The dashboard's own limit for a list.
+const LIST_MAX: u64 = 20;
+
+/// Many times what the largest settings need.
+const ANSWER_MAX: usize = 64 * 1024;
+
+/// How many of those who can see the officer channel a refusal names. Discord takes 2000 characters.
+const NAMED: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -118,7 +138,10 @@ const FIELDS: [Field; 8] = [
 
 /// The roles that the bot gives out, by the setting that names each.
 const GIVEN: [&str; 3] = ["ROLES_MEMBER_ID", "ROLES_BUILDER_ID", "ROLES_MENTOR_ID"];
+const OFFICER: &str = "ROLES_OFFICER_ID";
 const CHANNEL: &str = "ROLES_OFFICER_CHANNEL_ID";
+const VIEWERS: &str = "ROLES_OFFICER_CHANNEL_VIEWERS";
+const MENTIONS: &str = "MENTIONS_CHANNEL_IDS";
 
 /// The field that replaces this setting.
 fn field(setting: &str) -> Option<&'static Field> {
@@ -165,7 +188,7 @@ impl Chosen {
                     field,
                     match field.kind {
                         Kind::Id => "must be a Discord ID, 17 to 20 digits",
-                        Kind::Ids => "must be a list of Discord IDs, 17 to 20 digits each",
+                        Kind::Ids => "must be a list of up to 20 Discord IDs, 17 to 20 digits each",
                         Kind::Flag => "must be on or off",
                     },
                 ));
@@ -208,8 +231,10 @@ fn as_setting(kind: Kind, value: &Value) -> Option<String> {
     match kind {
         Kind::Id => id(value).map(str::to_owned),
         Kind::Ids => {
-            let ids: Option<Vec<_>> = value.as_array()?.iter().map(id).collect();
-            Some(ids?.join(","))
+            let ids = value.as_array()?;
+            let ids: Option<Vec<_>> = ids.iter().map(id).collect();
+            let ids = ids.filter(|ids| ids.len() as u64 <= LIST_MAX)?;
+            Some(ids.join(","))
         }
         Kind::Flag => value.as_bool().map(|on| on.to_string()),
     }
@@ -230,6 +255,93 @@ pub async fn claim(store: &Store, guild: Id<GuildMarker>) -> Result<bool, StoreE
     Ok(owner.await? == guild)
 }
 
+/// Whether the dashboard changed something that would be lost without it.
+pub async fn left_over(store: &Store) -> Result<bool, StoreError> {
+    let left = store.call(|db| {
+        db.query_row(
+            "SELECT practice = 1 OR settings <> '{}' FROM settings_dashboard",
+            [],
+            |row| row.get(0),
+        )
+    });
+    left.await
+}
+
+/// The roles that have a purpose in these settings.
+#[derive(Clone, Debug, Default)]
+struct Purposes {
+    given: BTreeSet<Id<RoleMarker>>,
+    officer: BTreeSet<Id<RoleMarker>>,
+}
+
+impl Purposes {
+    fn of(get: &Files) -> Self {
+        let role = |setting: &str| get(setting)?.parse().ok();
+        Self {
+            given: GIVEN.into_iter().filter_map(role).collect(),
+            officer: role(OFFICER).into_iter().collect(),
+        }
+    }
+
+    /// Adds what earlier settings and the role log say.
+    fn read_earlier(mut self, db: &Connection) -> rusqlite::Result<Self> {
+        let mut earlier = db.prepare(
+            "SELECT role_id, purpose FROM settings_roles
+             UNION SELECT role_id, 'given' FROM role_log",
+        )?;
+        let mut rows = earlier.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = Id::new_checked(row.get::<_, i64>(0)?.cast_unsigned()) else {
+                continue;
+            };
+            if row.get::<_, String>(1)? == "given" {
+                self.given.insert(id);
+            } else {
+                self.officer.insert(id);
+            }
+        }
+        Ok(self)
+    }
+
+    fn save(&self, db: &Connection) -> rusqlite::Result<()> {
+        for (roles, purpose) in [(&self.given, "given"), (&self.officer, "officer")] {
+            for role in roles {
+                db.execute(
+                    "INSERT OR IGNORE INTO settings_roles VALUES (?1, ?2)",
+                    params![role.get().cast_signed(), purpose],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Members may still have a role that the bot gave out before, so it must never make an
+    /// officer. And whoever the dashboard lists must never get a role that makes one.
+    fn check(&self, get: &Files) -> Result<(), Answer> {
+        const GIVEN_OUT: &str =
+            "the bot gives this role to members, or did before, so they would count as officers";
+        let new = Self::of(get);
+        if !new.officer.is_disjoint(&self.given) {
+            return Err(refuse(OFFICER, GIVEN_OUT));
+        }
+        let viewers = get(VIEWERS).unwrap_or_default();
+        for id in viewers.split(',').map(str::trim) {
+            if id.parse().is_ok_and(|id| self.given.contains(&id)) {
+                let why = format!("{id} is a role that the bot gives to members, or did before");
+                return Err(refuse(VIEWERS, &why));
+            }
+        }
+        for setting in GIVEN {
+            let role = get(setting).and_then(|id| id.parse().ok());
+            if role.is_some_and(|role| self.officer.contains(&role)) {
+                let why = "this role makes someone an officer, or did before";
+                return Err(refuse(setting, why));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What came of asking the dashboard.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
@@ -246,13 +358,20 @@ pub struct Follower {
     services: Services,
     dashboard: Dashboard,
     store: Store,
-    /// The last revision that was valid when it was saved.
+    /// The last revision that was accepted.
     revision: i64,
     /// Its settings, or `None` if they cannot be used any more, for example because the files
     /// changed.
     chosen: Option<Chosen>,
+    /// A newer revision turned practice mode on, but was not accepted as a whole.
+    practice: bool,
     refused: Option<(i64, Refusal)>,
-    told_revision: i64,
+    /// Stands for the refused revision and its content.
+    refused_key: String,
+    /// The key of the last refusal that officers were told about.
+    told: String,
+    /// The same for one that was only logged, because practice mode is on.
+    rehearsed: String,
     /// The last trouble that was logged, so that each is logged once.
     logged: Option<String>,
 }
@@ -267,13 +386,19 @@ impl Follower {
     ) -> Result<Self, StoreError> {
         let read = store.call(|db| {
             db.query_row(
-                "SELECT revision, settings, told_revision FROM settings_dashboard",
+                "SELECT revision, settings, practice, told FROM settings_dashboard",
                 [],
-                |row| Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
             )
-            .optional()
         });
-        let (revision, saved, told_revision) = read.await?.unwrap_or_default();
+        let (revision, saved, practice, told) = read.await?;
         let saved: Option<Value> = serde_json::from_str(&saved).ok();
         let chosen = saved
             .as_ref()
@@ -287,31 +412,52 @@ impl Follower {
             store,
             revision,
             chosen,
+            practice,
             refused: None,
-            told_revision,
+            refused_key: String::new(),
+            told,
+            rehearsed: String::new(),
             logged: None,
         })
     }
 
     /// The settings to run with: the files, with the dashboard's last good ones in their place.
     pub fn settings(&self) -> Result<(Config, Registry), ConfigError> {
-        if let Some(chosen) = &self.chosen {
-            return combine(&self.files, chosen, &self.services);
+        if self.chosen.is_none() {
+            tracing::error!(
+                revision = self.revision,
+                "the saved settings from the dashboard cannot be used any more, so the bot runs \
+                 with the ones from its files, in practice mode, until they are saved again"
+            );
+        } else if self.practice {
+            tracing::warn!(
+                "practice mode is on because of a revision from the dashboard that is not \
+                 accepted yet"
+            );
         }
-        tracing::error!(
-            revision = self.revision,
-            "the saved settings from the dashboard cannot be used any more, so the bot runs with \
-             the ones from its files, in practice mode, until they are saved again"
-        );
-        let (mut config, registry) = combine(&self.files, &Chosen::default(), &self.services)?;
-        // Nobody chose this mix, so it must not change anything outside the bot.
-        config.practice_mode = true;
+        self.current()
+    }
+
+    fn current(&self) -> Result<(Config, Registry), ConfigError> {
+        let none = Chosen::default();
+        let chosen = self.chosen.as_ref().unwrap_or(&none);
+        let (mut config, registry) = combine(&self.files, chosen, &self.services)?;
+        // Nobody chose the files alone, so they must not change anything outside the bot.
+        config.settings_fit = self.chosen.is_some();
+        config.practice_mode |= self.practice || self.chosen.is_none();
         Ok((config, registry))
     }
 
-    /// Asks for a new revision, and saves it if it is good. True if so.
+    /// Notes what the roles in use are for, so that no later settings can mix them up.
+    pub async fn remember_roles(&self) -> Result<(), StoreError> {
+        let chosen = self.chosen.clone().unwrap_or_default();
+        let roles = Purposes::of(&chosen.over(&self.files));
+        self.store.call(move |db| roles.save(db)).await
+    }
+
+    /// Asks for a new revision, and saves it if it is good. True if the bot has to restart.
     pub async fn check(&mut self) -> bool {
-        let answer = match self.dashboard.get(PATH).await {
+        let answer = match self.dashboard.get(PATH, ANSWER_MAX).await {
             Ok(answer) => answer,
             Err(problem) => {
                 self.log_once(explain(problem));
@@ -323,7 +469,18 @@ impl Follower {
             self.log_once(explain(NoAnswer::Unreadable));
             return false;
         };
-        match self.judge(revision, &answer["settings"]).await {
+        if revision == 0 {
+            // Going back to the files is a save with a number of its own.
+            if self.revision > 0 {
+                self.log_once("the dashboard has lost them, so the bot keeps the ones it has");
+            }
+            return false;
+        }
+        let Some(settings) = answer["settings"].as_object() else {
+            self.log_once(explain(NoAnswer::Unreadable));
+            return false;
+        };
+        match self.judge(revision, settings).await {
             Answer::Unchanged => {
                 self.refused = None;
                 self.log_solved();
@@ -335,36 +492,64 @@ impl Follower {
                     "revision {revision} is refused, so the bot keeps its settings: {field} {why}"
                 ));
                 self.refused = Some((revision, refusal));
+                self.refused_key = key(revision, settings);
             }
-            Answer::Good(chosen) => {
-                if let Err(error) = self.save(revision, &chosen).await {
-                    self.log_once(&format!("revision {revision} could not be saved: {error}"));
-                    return false;
+            Answer::Good(chosen) => match self.save(revision, &chosen).await {
+                Ok(()) => {
+                    self.log_solved();
+                    tracing::info!(revision, "new settings from the dashboard were saved");
+                    self.revision = revision;
+                    self.chosen = Some(chosen);
+                    self.practice = false;
+                    self.refused = None;
+                    self.told.clear();
+                    return true;
                 }
-                self.log_solved();
-                tracing::info!(revision, "new settings from the dashboard were saved");
-                self.revision = revision;
-                self.chosen = Some(chosen);
-                self.refused = None;
-                self.told_revision = 0;
-                return true;
-            }
+                Err(error) => {
+                    self.log_once(&format!("revision {revision} could not be saved: {error}"));
+                }
+            },
         }
-        false
+        settings.get("practiceMode") == Some(&Value::Bool(true)) && self.practice_at_once().await
     }
 
-    async fn judge(&self, revision: i64, settings: &Value) -> Answer {
-        // A lower one counts too: the dashboard may have been restored from a backup.
-        if revision == self.revision && self.chosen.is_some() {
-            return Answer::Unchanged;
+    /// Turns practice mode on although the revision that says so is not accepted. True if the bot
+    /// was live until now.
+    async fn practice_at_once(&mut self) -> bool {
+        if self.practice || self.revision_is_practicing() {
+            return false;
         }
-        let Some(settings) = settings.as_object() else {
-            return Answer::Unclear(explain(NoAnswer::Unreadable));
-        };
+        let was_live = self
+            .current()
+            .is_ok_and(|(config, _)| !config.practice_mode);
+        self.practice = true;
+        tracing::warn!("the dashboard turned practice mode on, so it is on from now on");
+        let save = self
+            .store
+            .call(|db| db.execute("UPDATE settings_dashboard SET practice = 1", []));
+        if let Err(error) = save.await {
+            // The bot asks the dashboard again before it connects.
+            tracing::error!("that practice mode is on could not be saved: {error}");
+        }
+        was_live
+    }
+
+    /// Whether the accepted settings already say so, and not only the files.
+    fn revision_is_practicing(&self) -> bool {
+        let chosen = self.chosen.as_ref();
+        chosen.is_some_and(|chosen| chosen.setting("PRACTICE_MODE").as_deref() == Some("true"))
+    }
+
+    async fn judge(&self, revision: i64, settings: &Map<String, Value>) -> Answer {
         let chosen = match Chosen::parse(settings) {
             Ok(chosen) => chosen,
             Err(refusal) => return Answer::Bad(refusal),
         };
+        // The number alone is not enough, and neither is a higher one: the dashboard may have been
+        // restored from a backup.
+        if revision == self.revision && self.chosen.as_ref() == Some(&chosen) && !self.practice {
+            return Answer::Unchanged;
+        }
         match combine(&self.files, &chosen, &self.services) {
             Err(error) => {
                 let mut problems = error.problems().iter();
@@ -375,6 +560,14 @@ impl Follower {
                 )
             }
             Ok((config, registry)) => {
+                let known = Purposes::of(&self.files);
+                let known = self.store.call(move |db| known.read_earlier(db)).await;
+                let Ok(known) = known else {
+                    return Answer::Unclear("they could not be checked, because of the database");
+                };
+                if let Err(refused) = known.check(&chosen.over(&self.files)) {
+                    return refused;
+                }
                 match check_discord(&chosen.over(&self.files), &config, &registry).await {
                     Ok(()) => Answer::Good(chosen),
                     Err(answer) => answer,
@@ -385,13 +578,18 @@ impl Follower {
 
     async fn save(&self, revision: i64, chosen: &Chosen) -> Result<(), StoreError> {
         let settings = Value::Object(chosen.0.clone()).to_string();
+        let roles = Purposes::of(&chosen.over(&self.files));
         let save = self.store.call(move |db| {
-            db.execute(
-                "UPDATE settings_dashboard SET revision = ?1, settings = ?2, told_revision = 0",
+            let transaction = db.transaction()?;
+            roles.save(&transaction)?;
+            transaction.execute(
+                "UPDATE settings_dashboard
+                 SET revision = ?1, settings = ?2, practice = 0, told = ''",
                 params![revision, settings],
-            )
+            )?;
+            transaction.commit()
         });
-        save.await.map(drop)
+        save.await
     }
 
     /// Tells officers about a refused revision, once. True if they still have to hear of it.
@@ -399,25 +597,31 @@ impl Follower {
         let Some((revision, refusal)) = &self.refused else {
             return false;
         };
-        let revision = *revision;
-        if revision == self.told_revision {
+        let key = self.refused_key.clone();
+        if key == self.told || key == self.rehearsed {
             return false;
         }
-        if let Err(error) = context
+        match context
             .outbound
-            .officer_notice(&notice(revision, refusal))
+            .officer_notice(&notice(*revision, refusal))
             .await
         {
-            tracing::warn!("officers could not be told about the refused settings yet: {error}");
-            return true;
+            Ok(Sent::Yes) => {}
+            Ok(Sent::Practice) => {
+                self.rehearsed = key;
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "officers could not be told about the refused settings yet: {error}"
+                );
+                return true;
+            }
         }
-        self.told_revision = revision;
-        let save = self.store.call(move |db| {
-            db.execute(
-                "UPDATE settings_dashboard SET told_revision = ?1",
-                [revision],
-            )
-        });
+        self.told.clone_from(&key);
+        let save = self
+            .store
+            .call(move |db| db.execute("UPDATE settings_dashboard SET told = ?1", [key]));
         if let Err(error) = save.await {
             tracing::error!("that officers were told about the settings was not saved: {error}");
         }
@@ -429,7 +633,7 @@ impl Follower {
         let every = self.services.settings_every;
         loop {
             let waiting = self.tell(&context).await;
-            tokio::time::sleep(if waiting { every.min(RETRY) } else { every }).await;
+            tokio::time::sleep(pause(every, waiting)).await;
             if self.check().await {
                 tracing::info!("stopping, to start again with the new settings");
                 return;
@@ -451,6 +655,22 @@ impl Follower {
     }
 }
 
+/// How long to wait before asking again.
+fn pause(every: Duration, officers_wait: bool) -> Duration {
+    if officers_wait {
+        every.min(RETRY)
+    } else {
+        every
+    }
+}
+
+/// Stands for a revision and its content, without holding any of it.
+fn key(revision: i64, settings: &Map<String, Value>) -> String {
+    let mut hash = DefaultHasher::new();
+    Value::Object(settings.clone()).to_string().hash(&mut hash);
+    format!("{revision}-{:016x}", hash.finish())
+}
+
 /// The files with the dashboard's fields in their place, through the same checks as the files.
 fn combine(
     files: &Files,
@@ -460,7 +680,7 @@ fn combine(
     Config::load_with(&*chosen.over(files), services.clone())
 }
 
-/// Whether the bot can work with these roles and this channel. While it runs, it keeps checking.
+/// Whether the bot can work with these roles and channels. While it runs, it keeps checking most.
 async fn check_discord(get: &Files, config: &Config, registry: &Registry) -> Result<(), Answer> {
     let discord = Rest::new(
         &config.discord_token,
@@ -468,33 +688,107 @@ async fn check_discord(get: &Files, config: &Config, registry: &Registry) -> Res
         registry.officer_channel,
         registry.services.discord_host(),
     );
-    let refuse = |setting: &str, why: String| match field(setting) {
-        Some(field) => Answer::Bad(Refusal::new(field, why)),
-        None => Answer::Unclear("a check has no field"),
-    };
     for setting in GIVEN {
-        let Some(role) = get(setting).and_then(|id| id.parse().ok()) else {
-            return Err(refuse(setting, "is not set".to_owned()));
-        };
-        match RoleChanges::check(&discord, role).await {
-            Ok(()) => {}
-            Err(SendError::Refused(why)) => {
-                return Err(refuse(setting, format!("cannot be used: {why}")));
+        let role = parse(get(setting))?;
+        verdict(setting, RoleChanges::check(&discord, role).await)?;
+    }
+    let officer = parse(get(OFFICER))?;
+    verdict(OFFICER, discord.check_role_exists(officer).await)?;
+    verdict(CHANNEL, discord.check_officer_access().await)?;
+    match ChannelPrivacy::check(&discord, &registry.officer_audience).await {
+        Ok(()) => {}
+        Err(NotPrivate::Unknown(error)) => verdict(CHANNEL, Err(error))?,
+        Err(NotPrivate::Seen(viewers)) => return Err(refuse(CHANNEL, &can_see(&viewers))),
+    }
+    let channels = get(MENTIONS).unwrap_or_default();
+    for id in channels
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        match discord.check_access(parse(Some(id.to_owned()))?).await {
+            Err(IS_THREAD) => {
+                let why = format!("{id} is a thread; it needs the channel instead");
+                return Err(refuse(MENTIONS, &why));
             }
-            Err(_) => return Err(DISCORD_SILENT),
+            // There can be many, so say which.
+            Err(SendError::Refused(why)) if !is_the_bots(why) => {
+                return Err(refuse(MENTIONS, &format!("{id}: {why}")));
+            }
+            other => verdict(MENTIONS, other)?,
         }
     }
-    match ChannelPrivacy::check(&discord, &registry.officer_audience).await {
-        Ok(()) => Ok(()),
-        Err(NotPrivate::Unknown(SendError::Temporary(_) | SendError::Limited)) => {
-            Err(DISCORD_SILENT)
-        }
-        Err(why) => Err(refuse(CHANNEL, format!("cannot be used: {why}"))),
+    Ok(())
+}
+
+fn can_see(viewers: &[Viewer]) -> String {
+    let named: Vec<_> = viewers.iter().take(NAMED).map(Viewer::to_string).collect();
+    let others = match viewers.len() - named.len() {
+        0 => String::new(),
+        1 => " and 1 other".to_owned(),
+        others => format!(" and {others} others"),
+    };
+    format!("{}{others} can see the officer channel", named.join(", "))
+}
+
+fn parse<T>(id: Option<String>) -> Result<Id<T>, Answer> {
+    let id = id.and_then(|id| id.parse().ok());
+    // `combine` has already read it.
+    id.ok_or(Answer::Unclear("a setting could not be read again"))
+}
+
+fn refuse(setting: &str, why: &str) -> Answer {
+    match field(setting) {
+        Some(field) => Answer::Bad(Refusal::new(field, format!("cannot be used: {why}"))),
+        None => Answer::Unclear("a check has no field"),
     }
 }
 
-const DISCORD_SILENT: Answer =
-    Answer::Unclear("they could not be checked, because Discord did not answer");
+/// Trouble of the bot itself, which no field can cause.
+fn is_the_bots(why: &'static str) -> bool {
+    [BAD_TOKEN, NOT_IN_SERVER].contains(&SendError::Refused(why))
+}
+
+/// Only a clear no from Discord is a reason to refuse. Anything else is decided later.
+fn verdict(setting: &str, result: Result<(), SendError>) -> Result<(), Answer> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(SendError::Refused(why)) if !is_the_bots(why) => Err(refuse(setting, why)),
+        Err(_) => Err(Answer::Unclear(
+            "they could not be checked, because Discord did not answer or refused the bot",
+        )),
+    }
+}
+
+/// Logs, once Discord answers, if the officer role is gone or the bot cannot post in the officer
+/// channel. The features report the other roles and channels themselves.
+pub async fn log_unusable(discord: &Rest, officer: Option<Id<RoleMarker>>) {
+    let Some(officer) = officer else { return };
+    let mut role = None;
+    let mut channel = None;
+    loop {
+        if role.is_none() {
+            role = settled(OFFICER, discord.check_role_exists(officer).await);
+        }
+        if channel.is_none() {
+            channel = settled(CHANNEL, discord.check_officer_access().await);
+        }
+        if role.is_some() && channel.is_some() {
+            return;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+/// `None` if Discord has to be asked again.
+fn settled(setting: &str, result: Result<(), SendError>) -> Option<()> {
+    match result {
+        Ok(()) => {}
+        Err(SendError::Refused(why)) => tracing::error!("{setting} cannot be used: {why}"),
+        Err(_) => return None,
+    }
+    Some(())
+}
 
 const fn explain(problem: NoAnswer) -> &'static str {
     match problem {

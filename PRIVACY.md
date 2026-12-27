@@ -20,7 +20,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 | A notice about that to the officers, if it cannot be sent at once: your Discord ID, and that of the other account | So that officers still get it | Until it is sent, for 30 days at most, or until you leave the server |
 | Each time you @mention the bot in a channel where officers turned on its answers: your Discord ID, the ID of your message, the time, and whether the bot said that you ask too often. Not what you asked | To limit how often the bot answers | About a day. If officers turn the answers off before that, until they turn them on again or delete it |
 | Each time you press a button under such an answer: your Discord ID, the ID of the press, the time, and whether the bot said that you press too often. Not which button | To limit how often the bot answers | The same |
-| If owners list you in the dashboard as someone who may see the officer channel: your Discord ID | To check that nobody else can see that channel | Until they take you off the list |
+| If owners list you in the dashboard as someone who may see the officer channel: your Discord ID | To check that nobody else can see that channel | Until owners take you off the list there and the bot has taken that over |
 
 "Scrambled" means that the bot stores a code made from the address with a secret key. The key is not in the database. Without it, nobody can turn the code back into your address.
 
@@ -60,6 +60,7 @@ Ask any officer, or write to questions@cseed.co. You don't have to give a reason
 This remains afterwards:
 
 - **Your Discord ID**, in the list of people the bot has met. Without it, the bot would invite you again.
+- **Your Discord ID in the list of people who may see the officer channel**, if owners put you on it. Only an owner can take you off that list, in the dashboard. The bot then takes that over, normally within about 5 minutes.
 - **Messages in the officer channel** about your role changes or a second account. Officers can delete those by hand. The bot takes your name out of help requests there itself, or asks officers to delete them.
 - **The bot's answers to your @mentions, and the threads it started for them.** Discord hides such a thread after an hour without a message, but it stays public. They may stay even if you delete your message. Officers can delete them by hand.
 - **Emails at Resend**, for up to 30 days.
