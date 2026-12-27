@@ -9,7 +9,7 @@ CREATE TABLE settings_dashboard (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     -- 0 until something was saved in the dashboard.
     revision INTEGER NOT NULL,
-    -- JSON with the fields that the dashboard sets. The files hold the others.
+    -- JSON with the fields that the dashboard sets. The files hold the rest.
     settings TEXT NOT NULL,
     told_revision INTEGER NOT NULL
 ) STRICT;
