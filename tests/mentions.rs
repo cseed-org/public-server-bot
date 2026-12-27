@@ -998,19 +998,19 @@ async fn logs_and_stored_rows_say_nothing_about_a_button() {
 #[tokio::test]
 async fn a_word_like_it_is_the_program_itself() {
     let entry = "
-## What is for alpha?
+## What is free for alpha?
 Status: approved
 Topic: alpha
 Answer:
-Free pizza.
+Pizza.
 ";
     let answers = approve(&format!("{ANSWERS}{entry}"));
     let knowledge = Knowledge::parse(&answers).unwrap();
     let reads = Mentions::new([Id::new(CHANNEL)].into(), true, knowledge);
-    let (reply, _) = ask(&reads, "what is it?", &["alpha"]).await;
-    assert_ne!(reply, "Free pizza.");
-    let (reply, _) = ask(&reads, "what is for it?", &["alpha"]).await;
-    assert_eq!(reply, "Free pizza.");
+    let (reply, _) = ask(&reads, "what is it free?", &["alpha"]).await;
+    assert_ne!(reply, "Pizza.");
+    let (reply, _) = ask(&reads, "what is free for it?", &["alpha"]).await;
+    assert_eq!(reply, "Pizza.");
 }
 
 #[tokio::test]

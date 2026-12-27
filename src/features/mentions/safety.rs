@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn disguised_letters_are_read() {
-        for text in [
+        let disguised = [
             "I don‘t want to be here",
             "i don`t want to live",
             "i don´t want to live",
@@ -912,9 +912,12 @@ mod tests {
             "ki\u{200b}ll",
             "ki\u{ad}ll",
             "k\u{301}ill",
-        ] {
-            assert!(may_need_help(text), "{text}");
-        }
+        ];
+        let missed: Vec<_> = disguised
+            .into_iter()
+            .filter(|text| !may_need_help(text))
+            .collect();
+        assert_eq!(missed, [""; 0]);
         for text in [
             "**alpha** *** a*b",
             "hi!how do i join",
