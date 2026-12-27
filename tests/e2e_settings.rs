@@ -245,10 +245,12 @@ async fn the_dashboard_hears_what_the_running_bot_uses() {
     assert_eq!(applied["appliedRevision"], 1);
     assert_eq!(applied["settings"]["builderRoleId"], json!(builder));
     assert_eq!(applied["setupSettings"], first["setupSettings"]);
-    save(&dashboard, 2, json!({"builderRoleId": POWERFUL.to_string()}));
-    let refused = report(3).await;
-    assert_eq!(refused["refused"], json!({"revision": 2, "setting": "builderRoleId"}));
-    assert_eq!(refused["settings"], applied["settings"]);
+    let bad = json!({"builderRoleId": POWERFUL.to_string()});
+    save(&dashboard, 2, bad);
+    let last = report(3).await;
+    let refused = json!({"revision": 2, "setting": "builderRoleId"});
+    assert_eq!(last["refused"], refused);
+    assert_eq!(last["settings"], applied["settings"]);
     app.stop().await;
 }
 

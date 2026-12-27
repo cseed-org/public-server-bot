@@ -668,9 +668,10 @@ impl Follower {
         let (config, _) = self.current().ok()?;
         let (setup, _) = combine(&self.files, &Chosen::default(), &self.services).ok()?;
         let chosen = self.chosen.clone().unwrap_or_default();
-        let refused = self.refused.as_ref().map(
-            |(revision, refusal)| json!({"revision": revision, "setting": refusal.field}),
-        );
+        let refused = match &self.refused {
+            Some((revision, refusal)) => json!({"revision": revision, "setting": refusal.field}),
+            None => Value::Null,
+        };
         Some(json!({
             "appliedRevision": (self.revision > 0).then_some(self.revision),
             "refused": refused,
