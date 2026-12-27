@@ -3,13 +3,15 @@
 use crate::{
     clock::{Clock, SystemClock},
     error::Failure,
-    outbound,
+    outbound, settings,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub struct Services {
     pub clock: Arc<dyn Clock>,
+    /// How often to ask the dashboard for new settings.
+    pub(crate) settings_every: Duration,
     /// Only `testing` sets this.
     pub(crate) fakes: Option<FakeAddresses>,
 }
@@ -27,6 +29,7 @@ impl Default for Services {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
+            settings_every: settings::EVERY,
             fakes: None,
         }
     }

@@ -4,6 +4,7 @@
 pub mod app;
 pub mod clock;
 pub mod config;
+pub mod dashboard;
 pub mod discord;
 pub mod error;
 pub mod features;
@@ -12,6 +13,7 @@ pub mod officer_channel;
 pub mod outbound;
 pub mod privacy_check;
 pub mod services;
+pub mod settings;
 pub mod store;
 #[cfg(feature = "testing")]
 pub mod testing;

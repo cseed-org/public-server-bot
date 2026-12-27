@@ -262,7 +262,7 @@ impl Rest {
         let channel: Value = serde_json::from_str(&channel).map_err(|_| UNREADABLE)?;
         let everyone = self.guild.to_string();
         if channel["guild_id"] != everyone.as_str() {
-            return Err(SendError::Refused("the officer channel is not in this server").into());
+            return Err(NOT_THIS_SERVER.into());
         }
         // Text and announcement channels. A thread, for example, has no settings of its own.
         if channel["type"] != 0 && channel["type"] != 5 {
@@ -362,14 +362,16 @@ impl Rest {
 
     async fn check_channel(&self, channel: Id<ChannelMarker>) -> Result<(), SendError> {
         let channel = self.channel(channel).await?;
+        let server = channel["guild_id"].as_str();
+        if server.is_some_and(|server| server != self.guild.to_string()) {
+            return Err(SendError::Refused("the channel is not in this server"));
+        }
         // Every post in a forum is a thread that a member started. The bot only replies there.
         let forum = match channel["type"].as_u64() {
             Some(TEXT_CHANNEL | ANNOUNCEMENT_CHANNEL) => false,
             Some(FORUM | MEDIA_CHANNEL) => true,
             Some(kind) if THREADS.contains(&kind) => {
-                return Err(SendError::Refused(
-                    "MENTIONS_CHANNEL_IDS names a thread; it needs the channel instead",
-                ));
+                return Err(IS_THREAD);
             }
             _ => return Err(NO_THREADS),
         };
@@ -403,12 +405,49 @@ impl Rest {
         Err(SendError::Refused(problem))
     }
 
+    /// Whether the server has this role, whatever it may do.
+    pub(crate) async fn check_role_exists(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+        let roles = self.roles().await?;
+        let exists = roles.iter().any(|one| id_of(one) == Some(role));
+        exists.then_some(()).ok_or(NO_ROLE)
+    }
+
+    /// Whether the bot can post in the officer channel. Who else can see it is another check.
+    pub(crate) async fn check_officer_access(&self) -> Result<(), SendError> {
+        const CANNOT_SEE_IT: SendError =
+            SendError::Refused("the bot lacks View Channel in the officer channel");
+        let id = self.officer_channel.ok_or(NO_CHANNEL)?;
+        let channel = self.channel(id).await.map_err(|error| match error {
+            CANNOT_SEE => CANNOT_SEE_IT,
+            other => other,
+        })?;
+        if channel["guild_id"] != self.guild.to_string() {
+            return Err(NOT_THIS_SERVER);
+        }
+        let roles = self.roles().await?;
+        let bot = self
+            .fetch(self.own_id().await?)
+            .await?
+            .ok_or(NOT_IN_SERVER)?;
+        let allowed = allowed(&channel, &roles, &bot, self.guild);
+        let lacks = |permission: Permissions| allowed & u128::from(permission.bits()) == 0;
+        if lacks(Permissions::VIEW_CHANNEL) {
+            return Err(CANNOT_SEE_IT);
+        }
+        if lacks(Permissions::SEND_MESSAGES) {
+            return Err(SendError::Refused(
+                "the bot lacks Send Messages in the officer channel",
+            ));
+        }
+        Ok(())
+    }
+
     async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
         let roles = self.roles().await?;
         let role = roles
             .iter()
             .find(|candidate| candidate["id"].as_str() == Some(role.to_string().as_str()))
-            .ok_or(SendError::Refused("the role does not exist"))?;
+            .ok_or(NO_ROLE)?;
         if role["managed"] != false {
             return Err(SendError::Refused(
                 "the role is managed by Discord or an integration",
@@ -506,6 +545,10 @@ const MEDIA_CHANNEL: u64 = 16;
 /// In an announcement channel, public and private.
 const THREADS: std::ops::RangeInclusive<u64> = 10..=12;
 
+const NO_ROLE: SendError = SendError::Refused("the role does not exist");
+const NOT_THIS_SERVER: SendError = SendError::Refused("the officer channel is not in this server");
+pub(crate) const IS_THREAD: SendError =
+    SendError::Refused("MENTIONS_CHANNEL_IDS names a thread; it needs the channel instead");
 const CANNOT_SEE: SendError =
     SendError::Refused("the bot lacks View Channel in a channel where it answers");
 const NO_THREADS: SendError =
@@ -541,9 +584,9 @@ fn allowed(channel: &Value, roles: &[Value], bot: &Member, guild: Id<GuildMarker
 
 const UNREADABLE: SendError = SendError::Temporary("Discord's answer could not be read");
 
-const NOT_IN_SERVER: SendError = SendError::Refused("the bot is not in the server");
+pub(crate) const NOT_IN_SERVER: SendError = SendError::Refused("the bot is not in the server");
 
-const BAD_TOKEN: SendError = SendError::Refused("Discord refused the bot's token");
+pub(crate) const BAD_TOKEN: SendError = SendError::Refused("Discord refused the bot's token");
 
 /// Discord's own number for an error.
 fn code(error: &twilight_http::Error) -> Option<u64> {
@@ -789,7 +832,12 @@ impl ServerMembers for Rest {
             match self.client.guild_member(self.guild, member).await {
                 Ok(response) => response.model().await.map(Some).map_err(|_| UNREADABLE),
                 Err(error) => match error.kind() {
-                    ErrorType::Response { status, .. } if status.get() == 404 => Ok(None),
+                    // Unknown member, or an account that no longer exists. Any other 404, such as
+                    // one for the server itself, says nothing about the person.
+                    ErrorType::Response {
+                        error: ApiError::General(general),
+                        ..
+                    } if matches!(general.code, 10_007 | 10_013) => Ok(None),
                     _ => Err(send_error(&error)),
                 },
             }

@@ -4,6 +4,7 @@ use public_server_bot::{app, health, privacy_check, testing::TOKEN};
 use std::{
     path::Path,
     process::{Command, Output},
+    sync::Arc,
 };
 
 fn bot(dir: &Path, arguments: &[&str], settings: &[(&str, &str)]) -> Output {
@@ -75,7 +76,7 @@ async fn a_crash_logs_only_its_place() {
     const PRIVATE: &str = "private-words";
     let nothing = |_: &str| None;
     match std::env::var(CRASH).as_deref() {
-        Ok("bot") => drop(app::main(Some("healthcheck"), &nothing).await),
+        Ok("bot") => drop(app::main(Some("healthcheck"), Arc::new(nothing)).await),
         Ok("privacy_check") => drop(privacy_check::main(&nothing).await),
         _ => {
             for program in ["bot", "privacy_check"] {

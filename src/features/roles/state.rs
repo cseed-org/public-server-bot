@@ -13,7 +13,7 @@ use twilight_model::id::{
 
 /// A press that was never finished, because the bot stopped, blocks its request for this long.
 /// Longer than the dispatcher lets a handler run.
-const CLAIM_SECONDS: i64 = 5 * 60;
+pub const CLAIM_SECONDS: i64 = 5 * 60;
 
 const HELP_WINDOW: i64 = 30 * 24 * 60 * 60;
 const HELP_REQUESTS: i64 = 3;
@@ -190,6 +190,8 @@ pub async fn reviews(store: &Store, role: Id<RoleMarker>) -> Result<Reviews, Fai
 pub enum List {
     Members,
     Launchpad,
+    /// Everyone in the Discord server.
+    Server,
 }
 
 impl List {
@@ -197,11 +199,12 @@ impl List {
         match self {
             Self::Members => "members",
             Self::Launchpad => "launchpad",
+            Self::Server => "server",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Members, Self::Launchpad]
+        [Self::Members, Self::Launchpad, Self::Server]
             .into_iter()
             .find(|list| list.name() == name)
     }
@@ -211,6 +214,7 @@ impl List {
         match self {
             Self::Members => "members-checked",
             Self::Launchpad => "launchpad-checked",
+            Self::Server => "server-checked",
         }
     }
 }
@@ -893,6 +897,10 @@ pub async fn counts(store: &Store, since: i64) -> Result<Counts, Failure> {
 /// Ends the name of a table that only marks who the bot has met.
 pub const MET: &str = "_met";
 
+/// Requests about a person that Discord may have shown more often than it confirmed.
+pub const UNSURE: &str = "SELECT id FROM roles_requests WHERE discord_id = ?1
+    AND tries > (message_id IS NOT NULL) ORDER BY id";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Forgotten {
     pub rows: usize,
@@ -906,19 +914,37 @@ pub struct Forgotten {
 
 /// Deletes every row about a person, in the base tables and every feature's: each table that is
 /// about a person calls their Discord ID `discord_id`. A table whose name ends in `_met` holds only
-/// the IDs of people the bot has met, and is kept.
+/// the IDs of people the bot has met, and is kept. If the file is damaged, it deletes nothing: rows
+/// that an index lacks would stay without an error.
 pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, Failure> {
+    let intact = |db: &Connection| store::check_intact(db, true).map(|()| true);
+    let forgotten = forget_if(store, person, intact).await?;
+    Ok(forgotten.unwrap_or_default())
+}
+
+/// The same, but only if `condition` holds at that moment. What `condition` writes is saved together
+/// with the deletion, or not at all. Check first whether the file is intact, as [`forget`] does.
+pub async fn forget_if(
+    store: &Store,
+    person: Id<UserMarker>,
+    condition: impl FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
+) -> Result<Option<Forgotten>, Failure> {
     let forgotten = store
         .call(move |db| {
             let transaction = db.transaction()?;
+            if !condition(&transaction)? {
+                return Ok(None);
+            }
             // Tables may refer to each other, so check that only at the end.
             transaction.pragma_update(None, "defer_foreign_keys", true)?;
             let forgotten = delete_person(&transaction, stored(person))?;
             transaction.commit()?;
-            Ok(forgotten)
+            Ok(Some(forgotten))
         })
         .await?;
-    clear_log(store).await;
+    if forgotten.is_some() {
+        clear_log(store).await;
+    }
     Ok(forgotten)
 }
 
@@ -934,8 +960,6 @@ pub async fn clear_log(store: &Store) {
 }
 
 fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result<Forgotten> {
-    // Rows that an index lacks would stay without an error.
-    store::check_intact(transaction, true)?;
     transaction.execute(
         "INSERT OR IGNORE INTO roles_redactions (message_id, channel_id, request_id)
          SELECT message_id, channel_id, id FROM roles_requests
@@ -949,10 +973,7 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
     )?;
     let mut forgotten = Forgotten {
         unsure: transaction
-            .prepare(
-                "SELECT id FROM roles_requests WHERE discord_id = ?1
-                 AND tries > (message_id IS NOT NULL) ORDER BY id",
-            )?
+            .prepare(UNSURE)?
             .query_map([person], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?,
         ..Forgotten::default()

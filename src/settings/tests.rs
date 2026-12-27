@@ -1,0 +1,955 @@
+//! The rules for one answer of the dashboard, against a fake dashboard and a fake Discord.
+
+use super::*;
+use crate::{
+    services::FakeAddresses,
+    testing::{
+        BOT, Effect, Fakes, GUILD, Logs, TOKEN,
+        http::FakeHttp,
+        payloads::{channel, member_json, overwrite, role, user},
+    },
+};
+use serde_json::json;
+use std::{collections::HashMap, fs, path::Path};
+use tempfile::TempDir;
+use tracing::Level;
+
+const URL: &str = "https://dashboard.example.com";
+const VIEW: u64 = 1 << 10;
+const SEND: u64 = 1 << 11;
+const READ_HISTORY: u64 = 1 << 16;
+const PUBLIC_THREADS: u64 = 1 << 35;
+const SEND_IN_THREADS: u64 = 1 << 38;
+const MANAGE_ROLES: u64 = 1 << 28;
+const ADMINISTRATOR: u64 = 1 << 3;
+
+// From the files.
+const MEMBER: u64 = 801;
+const BUILDER: u64 = 802;
+const MENTOR: u64 = 803;
+const OFFICER: u64 = 804;
+const CHANNEL_ID: u64 = 300;
+const BOT_ROLE: u64 = 805;
+// From the dashboard, which takes only IDs of a real length.
+const NEW_MEMBER: u64 = 10_000_000_000_000_001;
+const POWERFUL: u64 = 10_000_000_000_000_002;
+const TOO_HIGH: u64 = 10_000_000_000_000_003;
+const MANAGED: u64 = 10_000_000_000_000_004;
+const NEW_CHANNEL: u64 = 10_000_000_000_000_005;
+const OPEN_CHANNEL: u64 = 10_000_000_000_000_006;
+
+/// Like the officer channel, but the bot cannot post there.
+const SILENT_CHANNEL: u64 = 10_000_000_000_000_007;
+/// Only officers can see it.
+const HIDDEN_CHANNEL: u64 = 10_000_000_000_000_008;
+/// In another server that the bot is in too.
+const FOREIGN_CHANNEL: u64 = 10_000_000_000_000_009;
+const THREAD: u64 = 10_000_000_000_000_010;
+/// Harmless roles.
+const SPARE: [u64; 7] = [
+    10_000_000_000_000_021,
+    10_000_000_000_000_022,
+    10_000_000_000_000_023,
+    10_000_000_000_000_024,
+    10_000_000_000_000_025,
+    10_000_000_000_000_026,
+    10_000_000_000_000_027,
+];
+/// There is nothing with this ID.
+const GONE: u64 = 10_000_000_000_000_011;
+
+struct Rig {
+    files: Files,
+    services: Services,
+    store: Store,
+    dashboard: FakeHttp,
+    discord: FakeHttp,
+    _dir: TempDir,
+}
+
+fn private_channel(id: u64) -> Value {
+    let (all, officer) = (overwrite(GUILD, 0, VIEW), overwrite(OFFICER, VIEW, 0));
+    channel(id, &[all, officer, overwrite(BOT_ROLE, VIEW, 0)])
+}
+
+/// The server's roles. The bot may do what everyone may, and give out roles.
+fn server_roles() -> Value {
+    let mut bot = role(BOT_ROLE, MANAGE_ROLES);
+    bot["position"] = json!(5);
+    // Discord made this role for the bot.
+    bot["tags"] = json!({"bot_id": BOT.to_string()});
+    let mut high = role(TOO_HIGH, 0);
+    high["position"] = json!(9);
+    let mut managed = role(MANAGED, 0);
+    managed["managed"] = json!(true);
+    let everyone = VIEW | SEND | READ_HISTORY | PUBLIC_THREADS | SEND_IN_THREADS;
+    let mut roles = vec![role(GUILD, everyone), bot, high, managed];
+    roles.push(role(POWERFUL, ADMINISTRATOR));
+    roles.extend(SPARE.map(|id| role(id, 0)));
+    roles.extend([MEMBER, BUILDER, MENTOR, OFFICER, NEW_MEMBER].map(|id| role(id, 0)));
+    json!(roles)
+}
+
+async fn discord() -> FakeHttp {
+    let silent = [
+        overwrite(GUILD, 0, VIEW | SEND),
+        overwrite(OFFICER, VIEW | SEND, 0),
+        overwrite(BOT_ROLE, VIEW, 0),
+    ];
+    let hidden = [overwrite(GUILD, 0, VIEW), overwrite(OFFICER, VIEW, 0)];
+    let mut foreign = private_channel(FOREIGN_CHANNEL);
+    foreign["guild_id"] = json!("201");
+    let mut thread = channel(THREAD, &[]);
+    thread["type"] = json!(11);
+    let bot = member_json(BOT, &[BOT_ROLE]);
+    FakeHttp::start(vec![
+        ("GET /api/v10/users/@me", 200, user(BOT, true)),
+        ("GET /api/v10/guilds/200/roles", 200, server_roles()),
+        ("GET /api/v10/guilds/200/members/100", 200, bot),
+        ("channels/300", 200, private_channel(CHANNEL_ID)),
+        (
+            "channels/10000000000000005",
+            200,
+            private_channel(NEW_CHANNEL),
+        ),
+        (
+            "channels/10000000000000006",
+            200,
+            channel(OPEN_CHANNEL, &[]),
+        ),
+        (
+            "channels/10000000000000007",
+            200,
+            channel(SILENT_CHANNEL, &silent),
+        ),
+        (
+            "channels/10000000000000008",
+            200,
+            channel(HIDDEN_CHANNEL, &hidden),
+        ),
+        ("channels/10000000000000009", 200, foreign),
+        ("channels/10000000000000010", 200, thread),
+    ])
+    .await
+}
+
+fn files(dir: &Path, extra: &[(&str, &str)]) -> Files {
+    let mut settings = HashMap::new();
+    for (name, value) in [
+        ("DISCORD_TOKEN_FILE", TOKEN),
+        ("ROLES_DASHBOARD_TOKEN_FILE", "synthetic-dashboard-token"),
+        ("ROLES_ACCESS_ID_FILE", "synthetic-access-id"),
+        ("ROLES_ACCESS_SECRET_FILE", "synthetic-access-secret"),
+    ] {
+        fs::write(dir.join(name), value).unwrap();
+        let path = dir.join(name).to_str().unwrap().to_owned();
+        settings.insert(name.to_owned(), path);
+    }
+    let ids = [
+        ("DISCORD_GUILD_ID", GUILD),
+        ("ROLES_MEMBER_ID", MEMBER),
+        ("ROLES_BUILDER_ID", BUILDER),
+        ("ROLES_MENTOR_ID", MENTOR),
+        ("ROLES_OFFICER_ID", OFFICER),
+        ("ROLES_OFFICER_CHANNEL_ID", CHANNEL_ID),
+    ];
+    settings.extend(ids.map(|(name, id)| (name.to_owned(), id.to_string())));
+    settings.insert("ROLES_DASHBOARD_URL".into(), URL.into());
+    let extra = extra.iter();
+    settings.extend(extra.map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+    Arc::new(move |name| settings.get(name).cloned())
+}
+
+impl Rig {
+    async fn new(extra: &[(&str, &str)]) -> Self {
+        crate::outbound::install_tls();
+        let dir = tempfile::tempdir().unwrap();
+        let (dashboard, discord) = (FakeHttp::start(vec![]).await, discord().await);
+        Self {
+            files: files(dir.path(), extra),
+            services: Services {
+                fakes: Some(FakeAddresses {
+                    gateway_url: String::new(),
+                    discord_host: discord.host.clone(),
+                    urls: vec![(URL.into(), dashboard.url.clone())],
+                }),
+                ..Services::default()
+            },
+            store: Store::open(&dir.path().join("bot.sqlite3")).unwrap(),
+            dashboard,
+            discord,
+            _dir: dir,
+        }
+    }
+
+    /// As after a start.
+    async fn follower(&self) -> Follower {
+        let (_, registry) = Config::load_with(&*self.files, self.services.clone()).unwrap();
+        let (files, services) = (self.files.clone(), self.services.clone());
+        let dashboard = registry.dashboard.unwrap();
+        Follower::load(files, services, dashboard, self.store.clone())
+            .await
+            .unwrap()
+    }
+
+    fn save(&self, revision: i64, settings: Value) {
+        self.answer(200, json!({"revision": revision, "settings": settings}));
+    }
+
+    fn answer(&self, status: u16, body: Value) {
+        self.dashboard
+            .answer(("GET /api/bot/settings", status, body));
+    }
+}
+
+fn practice(follower: &Follower) -> bool {
+    follower.settings().unwrap().0.practice_mode
+}
+
+fn officer_channel(follower: &Follower) -> u64 {
+    follower
+        .settings()
+        .unwrap()
+        .1
+        .officer_channel
+        .unwrap()
+        .get()
+}
+
+fn refused_field(follower: &Follower) -> &'static str {
+    follower.refused.as_ref().unwrap().1.field
+}
+
+const OFF: &[(&str, &str)] = &[("PRACTICE_MODE", "false")];
+
+#[tokio::test]
+async fn a_good_revision_wins_over_the_files_and_outlives_the_dashboard() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    assert!(!practice(&follower));
+    assert_eq!(officer_channel(&follower), CHANNEL_ID);
+    rig.save(
+        3,
+        json!({
+            "memberRoleId": NEW_MEMBER.to_string(),
+            "officerChannelId": NEW_CHANNEL.to_string(),
+            "practiceMode": true,
+            "builderRoleId": null,
+            "somethingNew": {"a": 1},
+        }),
+    );
+    assert!(follower.check().await);
+    assert!(!follower.check().await, "it is the same revision");
+    let request = rig.dashboard.matching("/api/bot/settings").remove(0);
+    assert!(request.headers.contains("bearer synthetic-dashboard-token"));
+    assert!(request.headers.contains("synthetic-access-secret"));
+
+    // The next start, without the dashboard.
+    rig.answer(503, json!({}));
+    let mut follower = rig.follower().await;
+    assert!(!follower.check().await);
+    assert!(practice(&follower));
+    assert_eq!(officer_channel(&follower), NEW_CHANNEL);
+    let get = follower.chosen.as_ref().unwrap().over(&rig.files);
+    let read = |name: &str| get(name).unwrap_or_default();
+    assert_eq!(read("ROLES_MEMBER_ID"), NEW_MEMBER.to_string());
+    assert_eq!(read("ROLES_BUILDER_ID"), BUILDER.to_string());
+    // Verification is not set up in the files.
+    assert_eq!(read("VERIFICATION_MEMBER_ROLE_ID"), "");
+}
+
+#[tokio::test]
+async fn going_back_to_setup_and_a_restored_dashboard_count_as_changes() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    for (revision, settings, expected) in [
+        (8, json!({"practiceMode": true}), true),
+        (9, json!({}), false),
+        (10, json!({"practiceMode": true}), true),
+        // A backup from before revision 10.
+        (9, json!({}), false),
+    ] {
+        rig.save(revision, settings);
+        assert!(follower.check().await, "{revision}");
+        assert_eq!(practice(&follower), expected, "{revision}");
+        assert_eq!(practice(&rig.follower().await), expected, "{revision}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_clear_changes_nothing() {
+    let rig = Rig::new(&[("PRACTICE_MODE", "true")]).await;
+    let mut follower = rig.follower().await;
+    let off = json!({"practiceMode": false});
+    for (status, body) in [
+        (404, json!({"code": 0})),
+        (500, json!({"revision": 5, "settings": off})),
+        (302, Value::Null),
+        (401, json!({"error": {"code": "unauthorized"}})),
+        (403, json!({"error": {"code": "forbidden"}})),
+        (403, json!("Cloudflare Access")),
+        // Nothing, where a page of Cloudflare Access is no JSON either.
+        (200, Value::Null),
+        (200, json!([])),
+        (200, json!({"settings": off})),
+        (200, json!({"revision": "5", "settings": off})),
+        (200, json!({"revision": -5, "settings": off})),
+        (200, json!({"revision": 5.5, "settings": off})),
+        (200, json!({"revision": 5})),
+        (200, json!({"revision": 5, "settings": null})),
+        (200, json!({"revision": 5, "settings": [off]})),
+        (200, json!({"revision": 0, "settings": null})),
+    ] {
+        rig.answer(status, body.clone());
+        assert!(!follower.check().await, "{status} {body}");
+        assert!(practice(&follower), "{status} {body}");
+        assert_eq!(follower.refused, None, "{status} {body}");
+    }
+    assert_eq!(rig.discord.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn practice_mode_is_off_only_after_a_clear_false() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    let odd = [json!("false"), json!(0), json!(""), json!([]), json!({})];
+    for (revision, value) in (1..).zip(odd) {
+        rig.save(revision, json!({"practiceMode": value}));
+        assert!(!follower.check().await, "{value}");
+        assert_eq!(refused_field(&follower), "practiceMode");
+        assert!(practice(&follower), "{value}");
+    }
+    for (revision, settings) in [(20, json!({})), (21, json!({"practiceMode": null}))] {
+        rig.save(revision, settings);
+        assert!(follower.check().await);
+        assert!(practice(&follower), "the files do not turn it off");
+    }
+    rig.save(22, json!({"practiceMode": false}));
+    assert!(follower.check().await);
+    assert!(!practice(&follower));
+}
+
+#[tokio::test]
+async fn a_bad_field_refuses_the_whole_revision_and_is_named() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    let id = |id: u64| id.to_string();
+    let long = "1".repeat(20);
+    for (revision, (field, value)) in (1..).zip([
+        // Its form.
+        ("memberRoleId", json!(NEW_MEMBER)),
+        ("memberRoleId", json!("+10000000000000001")),
+        ("memberRoleId", json!("801")),
+        ("memberRoleId", json!("")),
+        ("officerChannelId", json!("99999999999999999999")),
+        ("officerChannelViewerIds", json!(id(NEW_MEMBER))),
+        ("mentionChannelIds", json!([id(NEW_CHANNEL), "x"])),
+        (
+            "mentionChannelIds",
+            json!([format!("{NEW_CHANNEL},{long}")]),
+        ),
+        // The same checks as for the files.
+        ("officerChannelViewerIds", json!([id(NEW_MEMBER)])),
+        // Discord.
+        ("memberRoleId", json!(id(POWERFUL))),
+        ("builderRoleId", json!(id(TOO_HIGH))),
+        ("mentorRoleId", json!(id(MANAGED))),
+        ("mentorRoleId", json!(id(NEW_CHANNEL))),
+        ("officerChannelId", json!(id(OPEN_CHANNEL))),
+        ("memberRoleId", json!(id(GONE))),
+        ("officerRoleId", json!(id(GONE))),
+        ("officerChannelId", json!(id(GONE))),
+        ("officerChannelId", json!(id(FOREIGN_CHANNEL))),
+        ("officerChannelId", json!(id(HIDDEN_CHANNEL))),
+        ("officerChannelId", json!(id(SILENT_CHANNEL))),
+        // One bad channel among good ones.
+        ("mentionChannelIds", json!([id(OPEN_CHANNEL), id(GONE)])),
+        ("mentionChannelIds", json!([id(FOREIGN_CHANNEL)])),
+        ("mentionChannelIds", json!([id(HIDDEN_CHANNEL)])),
+        ("mentionChannelIds", json!([id(THREAD)])),
+    ]) {
+        let mut settings = json!({"practiceMode": false, "memberRoleId": id(NEW_MEMBER)});
+        settings[field] = value.clone();
+        rig.save(revision, settings);
+        assert!(!follower.check().await, "{field} {value}");
+        assert_eq!(refused_field(&follower), field, "{value}");
+        assert!(practice(&follower), "a part of it was used: {field}");
+    }
+    assert_eq!(rig.follower().await.revision, 0);
+
+    // One role twice, together with the files.
+    let rig = Rig::new(&[("ROLES_BUILDER_ID", "10000000000000001")]).await;
+    let mut follower = rig.follower().await;
+    rig.save(1, json!({"memberRoleId": id(NEW_MEMBER)}));
+    assert!(!follower.check().await);
+    assert_eq!(refused_field(&follower), "officerRoleId");
+}
+
+#[tokio::test]
+async fn silence_from_discord_decides_nothing() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    rig.save(1, json!({"mentionChannelIds": [OPEN_CHANNEL.to_string()]}));
+    // Down, and a token that Discord refuses: no field is at fault. The Discord library itself waits
+    // and asks again after too many requests.
+    for status in [503, 401] {
+        for (line, body) in [
+            ("guilds/200/roles", server_roles()),
+            ("members/100", member_json(BOT, &[BOT_ROLE])),
+            ("channels/300", private_channel(CHANNEL_ID)),
+            ("channels/10000000000000006", channel(OPEN_CHANNEL, &[])),
+        ] {
+            rig.discord.answer((line, status, json!({})));
+            assert!(!follower.check().await, "{status} {line}");
+            assert_eq!(follower.refused, None, "{status} {line}");
+            rig.discord.answer((line, 200, body));
+        }
+    }
+    assert!(follower.check().await);
+    let (_, registry) = follower.settings().unwrap();
+    let names: Vec<_> = registry.features.iter().map(|one| one.name()).collect();
+    assert_eq!(names, ["roles", "mentions"]);
+}
+
+#[tokio::test]
+async fn officers_hear_once_about_each_refused_revision() {
+    let rig = Rig::new(&[]).await;
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    let fakes = Fakes::new();
+    let notices = || {
+        let effects = fakes.world.effects().into_iter();
+        let texts = effects.filter_map(|effect| match effect {
+            Effect::OfficerNotice(message) => Some(message.text),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let mut follower = rig.follower().await;
+    let bad = json!({"memberRoleId": POWERFUL.to_string()});
+    rig.save(4, bad.clone());
+    follower.check().await;
+    fakes
+        .world
+        .fail_with(Some(SendError::Temporary("synthetic: held back")));
+    assert!(follower.tell(&fakes.context).await, "not told yet");
+    fakes.world.fail_with(None);
+    let before = notices().len();
+    assert!(!follower.tell(&fakes.context).await);
+    // Again, and after a restart.
+    follower.check().await;
+    follower.tell(&fakes.context).await;
+    let mut follower = rig.follower().await;
+    follower.check().await;
+    follower.tell(&fakes.context).await;
+    let told = notices();
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    let last = told.last().unwrap();
+    assert!(last.contains("revision 4"), "{last}");
+    assert!(last.contains("**Member role** cannot be used"), "{last}");
+    assert!(last.contains("Administrator permission"), "{last}");
+    // One for each start.
+    let logs = logs.text();
+    assert_eq!(logs.matches("revision 4 is refused").count(), 2, "{logs}");
+    assert!(logs.contains("memberRoleId cannot be used"), "{logs}");
+    assert!(!logs.contains("synthetic-"), "{logs}");
+
+    rig.save(5, bad.clone());
+    follower.check().await;
+    follower.tell(&fakes.context).await;
+    assert_eq!(notices().len(), before + 2);
+    // The next one is good.
+    rig.save(6, json!({}));
+    assert!(follower.check().await);
+    assert!(!follower.tell(&fakes.context).await);
+    assert_eq!(notices().len(), before + 2);
+    // Another one with a number that was refused before.
+    rig.save(5, bad);
+    follower.check().await;
+    follower.tell(&fakes.context).await;
+    assert_eq!(notices().len(), before + 3);
+}
+
+#[tokio::test]
+async fn saved_settings_that_no_longer_fit_leave_practice_mode_on() {
+    let mut rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let new_member = NEW_MEMBER.to_string();
+    let settings = json!({"memberRoleId": new_member, "practiceMode": false});
+    rig.save(2, settings);
+    assert!(follower.check().await);
+    // Someone gives the same role another purpose in the files.
+    let builder = [("ROLES_BUILDER_ID", new_member.as_str()), OFF[0]];
+    rig.files = files(rig._dir.path(), &builder);
+    let mut follower = rig.follower().await;
+    assert!(practice(&follower));
+    assert!(!follower.check().await);
+    assert_eq!(refused_field(&follower), "officerRoleId");
+    // The same revision counts again once it fits.
+    rig.files = files(rig._dir.path(), OFF);
+    let follower = rig.follower().await;
+    assert!(!practice(&follower));
+
+    let damage = "UPDATE settings_dashboard SET settings = '{\"practiceMode\": 0}'";
+    rig.store
+        .call(move |db| db.execute(damage, []))
+        .await
+        .unwrap();
+    let mut follower = rig.follower().await;
+    assert!(practice(&follower));
+    assert!(follower.check().await, "the dashboard still has it");
+    assert!(!practice(&follower));
+}
+
+#[tokio::test]
+async fn lists_and_verification_follow_the_dashboard() {
+    let verification = [
+        ("VERIFICATION_MEMBER_ROLE_ID", "801"),
+        ("VERIFICATION_OFFICER_ROLE_ID", "804"),
+        ("MENTIONS_CHANNEL_IDS", "300"),
+        ("ROLES_OFFICER_CHANNEL_VIEWERS", "806"),
+    ];
+    let settings = |value: Value| Chosen::parse(value.as_object().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(dir.path(), &verification);
+    let ids = json!([NEW_CHANNEL.to_string(), OPEN_CHANNEL.to_string()]);
+    let get = settings(json!({
+        "memberRoleId": NEW_MEMBER.to_string(),
+        "officerRoleId": MANAGED.to_string(),
+        "mentionChannelIds": ids,
+        "officerChannelViewerIds": [],
+    }))
+    .over(&files);
+    let read = |name: &str| get(name).unwrap();
+    for name in ["VERIFICATION_MEMBER_ROLE_ID", "ROLES_MEMBER_ID"] {
+        assert_eq!(read(name), NEW_MEMBER.to_string());
+    }
+    for name in ["VERIFICATION_OFFICER_ROLE_ID", "ROLES_OFFICER_ID"] {
+        assert_eq!(read(name), MANAGED.to_string());
+    }
+    let two = format!("{NEW_CHANNEL},{OPEN_CHANNEL}");
+    assert_eq!(read("MENTIONS_CHANNEL_IDS"), two);
+    // An empty list means none. A missing one means the files'.
+    assert_eq!(read("ROLES_OFFICER_CHANNEL_VIEWERS"), "");
+    let get = settings(json!({})).over(&files);
+    assert_eq!(get("ROLES_OFFICER_CHANNEL_VIEWERS").unwrap(), "806");
+    assert_eq!(get("MENTIONS_CHANNEL_IDS").unwrap(), "300");
+}
+
+#[tokio::test]
+async fn a_database_belongs_to_one_server() {
+    let rig = Rig::new(&[]).await;
+    assert!(claim(&rig.store, Id::new(GUILD)).await.unwrap());
+    assert!(claim(&rig.store, Id::new(GUILD)).await.unwrap());
+    assert!(!claim(&rig.store, Id::new(201)).await.unwrap());
+}
+
+/// Docker would restart a bot that exits, again and again.
+#[tokio::test]
+async fn the_database_of_another_server_is_not_used() {
+    let rig = Rig::new(&[]).await;
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    let path = |name: &str| rig._dir.path().join(name);
+    claim(&rig.store, Id::new(201)).await.unwrap();
+    let database = path("bot.sqlite3").to_str().unwrap().to_owned();
+    let health = path("health").to_str().unwrap().to_owned();
+    let own = rig.files.clone();
+    let files: Files = Arc::new(move |name| match name {
+        "DATABASE_FILE" => Some(database.clone()),
+        "HEALTH_FILE" => Some(health.clone()),
+        _ => own(name),
+    });
+    let (config, registry) = Config::load_with(&*files, rig.services.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(crate::app::run(config, registry, files, vec![], async {
+        let _ = stopped.await;
+    }));
+    crate::testing::until(|| logs.text().contains("belongs to another server")).await;
+    assert!(!running.is_finished());
+    assert!(!crate::health::is_healthy(&path("health")));
+    stop.send(()).unwrap();
+    let code = running.await.unwrap();
+    assert_eq!(
+        format!("{code:?}"),
+        format!("{:?}", std::process::ExitCode::FAILURE)
+    );
+    assert_eq!(rig.discord.requests().len(), 0);
+    assert_eq!(rig.dashboard.requests().len(), 0);
+}
+
+/// Practice mode is off in the files, and what is wrong has nothing to do with it.
+#[tokio::test]
+async fn turning_practice_mode_on_does_not_wait_for_the_rest() {
+    let open = channel(CHANNEL_ID, &[]);
+    let powerful = json!({"practiceMode": true, "memberRoleId": POWERFUL.to_string()});
+    let malformed = json!({"practiceMode": true, "memberRoleId": 5});
+    let only = json!({"practiceMode": true});
+    for (what, settings, discord) in [
+        ("a refused role", powerful, None),
+        ("a malformed role", malformed, None),
+        (
+            "an open channel",
+            only.clone(),
+            Some(("channels/300", 200, open)),
+        ),
+        (
+            "no Discord",
+            only,
+            Some(("guilds/200/roles", 503, json!({}))),
+        ),
+    ] {
+        let rig = Rig::new(OFF).await;
+        if let Some(answer) = discord {
+            rig.discord.answer(answer);
+        }
+        let mut follower = rig.follower().await;
+        assert!(!practice(&follower));
+        rig.save(8, settings);
+        assert!(follower.check().await, "it has to restart: {what}");
+        assert!(practice(&follower), "{what}");
+        assert_eq!(follower.revision, 0, "the rest was not accepted: {what}");
+        assert!(!follower.check().await, "it restarts once: {what}");
+
+        // It outlasts a restart without the dashboard.
+        rig.answer(503, json!({}));
+        let mut follower = rig.follower().await;
+        follower.check().await;
+        assert!(practice(&follower), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn practice_mode_goes_off_again_only_with_an_accepted_revision() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let bad = POWERFUL.to_string();
+    rig.save(1, json!({"practiceMode": false}));
+    assert!(follower.check().await);
+    rig.save(2, json!({"practiceMode": true, "memberRoleId": bad}));
+    assert!(follower.check().await);
+    for (revision, settings) in [
+        (3, json!({"practiceMode": false, "memberRoleId": bad})),
+        (4, json!({"memberRoleId": bad})),
+        (5, json!({"practiceMode": null, "memberRoleId": bad})),
+    ] {
+        rig.save(revision, settings);
+        assert!(!follower.check().await, "{revision}");
+        assert!(practice(&follower), "{revision}");
+        assert!(practice(&rig.follower().await), "{revision}");
+    }
+    rig.save(6, json!({"practiceMode": false}));
+    assert!(follower.check().await);
+    assert!(!practice(&follower));
+
+    // The dashboard goes back to what was accepted.
+    rig.save(7, json!({"practiceMode": true, "memberRoleId": bad}));
+    assert!(follower.check().await);
+    rig.save(6, json!({"practiceMode": false}));
+    assert!(follower.check().await);
+    assert!(!practice(&rig.follower().await));
+}
+
+/// After the dashboard's database was restored, its numbers start again from an older one.
+#[tokio::test]
+async fn a_number_that_was_used_before_can_bring_other_settings() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let channel = NEW_CHANNEL.to_string();
+    for (revision, settings, on) in [
+        (9, json!({"practiceMode": false}), false),
+        (9, json!({"practiceMode": true}), true),
+        (
+            4,
+            json!({"practiceMode": false, "officerChannelId": channel}),
+            false,
+        ),
+    ] {
+        rig.save(revision, settings);
+        assert!(follower.check().await, "{revision} {on}");
+        assert_eq!(practice(&follower), on);
+        assert!(!follower.check().await, "it is the same now");
+    }
+    assert_eq!(officer_channel(&follower), NEW_CHANNEL);
+    // By the usual checks.
+    rig.save(3, json!({"officerChannelId": OPEN_CHANNEL.to_string()}));
+    assert!(!follower.check().await);
+    assert_eq!(refused_field(&follower), "officerChannelId");
+    assert_eq!(officer_channel(&follower), NEW_CHANNEL);
+}
+
+/// "Back to setup" is a save with a number of its own.
+#[tokio::test]
+async fn an_emptied_dashboard_changes_nothing() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    rig.save(6, json!({"practiceMode": true}));
+    assert!(follower.check().await);
+    rig.save(0, json!({}));
+    assert!(!follower.check().await);
+    assert!(practice(&follower) && practice(&rig.follower().await));
+}
+
+/// Files in which the Member and Officer roles have IDs that the dashboard can name too.
+async fn rig_with_real_roles() -> Rig {
+    let [member, officer, ..] = SPARE.map(|id| id.to_string());
+    let roles = [
+        ("ROLES_MEMBER_ID", member.as_str()),
+        ("ROLES_OFFICER_ID", officer.as_str()),
+    ];
+    let rig = Rig::new(&roles).await;
+    let private = [overwrite(GUILD, 0, VIEW), overwrite(BOT_ROLE, VIEW, 0)];
+    let private = channel(CHANNEL_ID, &private);
+    rig.discord.answer(("channels/300", 200, private));
+    rig
+}
+
+/// Everyone who has the old Member role would become an officer, or read what only they may.
+#[tokio::test]
+async fn a_role_that_was_given_out_never_makes_an_officer() {
+    let rig = rig_with_real_roles().await;
+    let mut follower = rig.follower().await;
+    let [member, _, one, two, three, logged, _] = SPARE.map(|id| id.to_string());
+    let role: i64 = logged.parse().unwrap();
+    let given = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                 VALUES (1, 2, ?1, 'add', 'synthetic', 'done')";
+    let log = rig.store.call(move |db| db.execute(given, [role]));
+    log.await.unwrap();
+    // Accepted, so that this role is given out from now on. Then it is not any more.
+    rig.save(1, json!({"memberRoleId": one}));
+    assert!(follower.check().await);
+    rig.save(2, json!({"memberRoleId": two}));
+    assert!(follower.check().await);
+    let mut follower = rig.follower().await;
+    for (revision, (old, field)) in (3..).zip([
+        (&member, "the files give it out"),
+        (&one, "accepted settings gave it out"),
+        (&logged, "the role log shows it"),
+    ]) {
+        rig.save(
+            revision * 10,
+            json!({"memberRoleId": three, "officerRoleId": old}),
+        );
+        assert!(!follower.check().await, "officer: {field}");
+        assert_eq!(refused_field(&follower), "officerRoleId", "{field}");
+        let viewers = json!({"memberRoleId": three, "officerChannelViewerIds": [old]});
+        rig.save(revision * 10 + 1, viewers);
+        assert!(!follower.check().await, "viewer: {field}");
+        assert_eq!(refused_field(&follower), "officerChannelViewerIds");
+    }
+}
+
+#[tokio::test]
+async fn a_role_that_made_officers_is_never_given_out() {
+    let rig = rig_with_real_roles().await;
+    let mut follower = rig.follower().await;
+    let [_, officer, one, two, ..] = SPARE.map(|id| id.to_string());
+    rig.save(1, json!({"officerRoleId": one}));
+    assert!(follower.check().await);
+    rig.save(2, json!({"officerRoleId": two}));
+    assert!(follower.check().await);
+    let mut follower = rig.follower().await;
+    let mut revision = 2;
+    for field in ["memberRoleId", "builderRoleId", "mentorRoleId"] {
+        for old in [&officer, &one] {
+            revision += 1;
+            let mut settings = json!({"officerRoleId": two});
+            settings[field] = json!(old);
+            rig.save(revision, settings);
+            assert!(!follower.check().await, "{field} {old}");
+            assert_eq!(refused_field(&follower), field);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_notice_fits_into_one_message() {
+    let rig = Rig::new(&[]).await;
+    let mut roles = server_roles();
+    let mut overwrites = vec![overwrite(GUILD, 0, VIEW), overwrite(BOT_ROLE, VIEW, 0)];
+    for id in 20_000_000_000_000_000..20_000_000_000_000_080 {
+        roles.as_array_mut().unwrap().push(role(id, 0));
+        overwrites.push(overwrite(id, VIEW, 0));
+    }
+    rig.discord.answer(("guilds/200/roles", 200, roles));
+    let seen = channel(CHANNEL_ID, &overwrites);
+    rig.discord.answer(("channels/300", 200, seen));
+    let mut follower = rig.follower().await;
+    rig.save(1, json!({"practiceMode": true}));
+    follower.check().await;
+    let (revision, refusal) = follower.refused.as_ref().unwrap();
+    let text = notice(*revision, refusal).text;
+    assert!(text.chars().count() < 1000, "{text}");
+    assert!(text.contains("role 20000000000000000,"), "{text}");
+    assert!(text.contains("70 other roles can see"), "{text}");
+}
+
+fn officer_notices(fakes: &Fakes) -> usize {
+    let effects = fakes.world.effects().into_iter();
+    let notices = effects.filter(|effect| matches!(effect, Effect::OfficerNotice(_)));
+    notices.count()
+}
+
+/// Nobody was told anything in practice mode.
+#[tokio::test]
+async fn a_refusal_in_practice_mode_is_told_afterwards() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    rig.save(4, json!({"memberRoleId": POWERFUL.to_string()}));
+    follower.check().await;
+    let practicing = Fakes::with_practice_mode(true);
+    assert!(!follower.tell(&practicing.context).await);
+    let live = Fakes::new();
+    for _ in 0..2 {
+        let mut follower = rig.follower().await;
+        follower.check().await;
+        follower.tell(&live.context).await;
+    }
+    assert_eq!(officer_notices(&live), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_is_over_when_the_dashboard_goes_back() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    rig.save(3, json!({}));
+    assert!(follower.check().await);
+    rig.save(4, json!({"memberRoleId": POWERFUL.to_string()}));
+    follower.check().await;
+    rig.save(3, json!({}));
+    assert!(!follower.check().await);
+    let fakes = Fakes::new();
+    assert!(!follower.tell(&fakes.context).await);
+    assert_eq!(officer_notices(&fakes), 0);
+}
+
+#[tokio::test]
+async fn settings_that_cannot_be_saved_are_not_used() {
+    let rig = Rig::new(&[]).await;
+    let mut follower = rig.follower().await;
+    let set = async |only_read: bool| {
+        let set = rig
+            .store
+            .call(move |db| db.pragma_update(None, "query_only", only_read));
+        set.await.unwrap();
+    };
+    set(true).await;
+    rig.save(1, json!({"officerChannelId": NEW_CHANNEL.to_string()}));
+    assert!(!follower.check().await);
+    assert_eq!(officer_channel(&follower), CHANNEL_ID);
+    set(false).await;
+    assert!(follower.check().await);
+    assert_eq!(officer_channel(&follower), NEW_CHANNEL);
+}
+
+#[tokio::test]
+async fn saved_text_that_cannot_be_read_leaves_practice_mode_on() {
+    for text in ["", "{", "null", "[]", "synthetic"] {
+        let rig = Rig::new(OFF).await;
+        let damage = "UPDATE settings_dashboard SET revision = 3, settings = ?1";
+        let damage = rig.store.call(move |db| db.execute(damage, [text]));
+        damage.await.unwrap();
+        assert!(practice(&rig.follower().await), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_or_a_list_that_is_too_large_is_not_used() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let ids = |count: u64| {
+        let ids = 20_000_000_000_000_000..20_000_000_000_000_000 + count;
+        ids.map(|id| id.to_string()).collect::<Vec<_>>()
+    };
+    rig.save(1, json!({"unknown": "x".repeat(100_000)}));
+    assert!(!follower.check().await);
+    assert_eq!(follower.refused, None);
+    rig.save(2, json!({"officerChannelViewerIds": ids(LIST_MAX)}));
+    assert!(follower.check().await);
+    for field in ["officerChannelViewerIds", "mentionChannelIds"] {
+        let mut settings = json!({});
+        settings[field] = json!(ids(LIST_MAX + 1));
+        rig.save(3, settings);
+        assert!(!follower.check().await);
+        assert_eq!(refused_field(&follower), field);
+    }
+}
+
+/// The Discord library asks again and again after this answer, and never says so.
+#[tokio::test]
+async fn too_many_requests_to_discord_do_not_hold_up_practice_mode() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    follower.check_limit = Duration::from_millis(300);
+    let limited = ("guilds/200/roles", 429, json!({}));
+    rig.discord.answer(limited);
+    rig.save(1, json!({"practiceMode": true}));
+    let checked = tokio::time::timeout(Duration::from_secs(20), follower.check());
+    assert!(checked.await.expect("it waits for Discord"));
+    assert!(practice(&follower));
+    assert_eq!((follower.revision, &follower.refused), (0, &None));
+}
+
+/// Every check in Discord ends here.
+#[test]
+fn only_a_clear_no_from_discord_refuses() {
+    assert_eq!(verdict(CHANNEL, Ok(())), Ok(()));
+    let no = verdict(CHANNEL, Err(SendError::Refused("synthetic")));
+    assert!(matches!(no, Err(Answer::Bad(_))));
+    for unclear in [
+        SendError::Temporary("synthetic"),
+        SendError::Limited,
+        BAD_TOKEN,
+        NOT_IN_SERVER,
+    ] {
+        let later = verdict(CHANNEL, Err(unclear));
+        assert!(matches!(later, Err(Answer::Unclear(_))), "{unclear}");
+    }
+}
+
+#[test]
+fn a_held_back_notice_is_tried_again_sooner() {
+    assert_eq!(pause(EVERY, false), EVERY);
+    assert_eq!(pause(EVERY, true), RETRY);
+    assert!(RETRY < EVERY);
+}
+
+/// The files can change too, and then no longer say what a role was for.
+#[tokio::test]
+async fn the_roles_that_the_bot_ran_with_are_remembered() {
+    let rig = rig_with_real_roles().await;
+    rig.follower().await.remember_roles().await.unwrap();
+    let [member, officer, one, two, ..] = SPARE.map(|id| id.to_string());
+    let rig = Rig {
+        files: files(rig._dir.path(), &[("ROLES_OFFICER_ID", &one)]),
+        ..rig
+    };
+    let mut follower = rig.follower().await;
+    rig.save(1, json!({"officerRoleId": member}));
+    assert!(!follower.check().await);
+    assert_eq!(refused_field(&follower), "officerRoleId");
+    rig.save(2, json!({"memberRoleId": officer}));
+    assert!(!follower.check().await);
+    assert_eq!(refused_field(&follower), "memberRoleId");
+    rig.save(3, json!({"memberRoleId": two}));
+    assert!(follower.check().await);
+}
+
+#[test]
+fn a_refusal_does_not_say_which_people_see_the_channel() {
+    let person = Viewer::Person(Id::new(SPARE[0]));
+    let role = Viewer::Role(Id::new(SPARE[1]));
+    for (viewers, expected) in [
+        (
+            vec![person],
+            "a person can see the officer channel".to_owned(),
+        ),
+        (
+            vec![Viewer::Everyone, person, role, person],
+            format!(
+                "everyone, role {}, 2 people can see the officer channel",
+                SPARE[1]
+            ),
+        ),
+    ] {
+        assert_eq!(can_see(&viewers), expected);
+    }
+}
