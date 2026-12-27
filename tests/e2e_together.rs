@@ -518,6 +518,78 @@ async fn deletion_leaves_only_that_the_bot_met_the_person() {
     assert!(app.discord.matching(&dm_line()).is_empty());
 }
 
+/// The person left 30 days ago: their membership is free again, and so are they.
+#[tokio::test]
+async fn someone_who_left_is_deleted_and_can_verify_again() {
+    let services = Services::start().await;
+    let mut app = TestApp::start(services.setup()).await;
+    app.event("GUILD_MEMBER_ADD", member_json(PERSON, &[]))
+        .await;
+    let code = services.code(&mut app, PERSON, 1).await;
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    told(&app, "Welcome to cseed").await;
+    app.event("INTERACTION_CREATE", button_json("roles:help:asked", true))
+        .await;
+    notice(&app, &["**Help request 1**"]).await;
+
+    let gone = json!({"code": 10_007, "message": "Unknown Member"});
+    app.discord.answer((PERSON_LINE, 404, gone));
+    let left = json!({"guild_id": "200", "user": user(PERSON, false)});
+    app.event("GUILD_MEMBER_REMOVE", left).await;
+    app.stop().await;
+    let before = app.tables_about(PERSON);
+    for table in ["members", "role_log", "roles_left", "roles_requests"] {
+        assert!(before.contains(&table.to_owned()), "{before:?}");
+    }
+
+    // The bot sees the list of members, and has been running for 31 days since they left.
+    let list = "GET /api/v10/guilds/200/members?";
+    app.discord
+        .answer((list, 200, json!([member_json(100, &[])])));
+    app.sql("DELETE FROM roles_state WHERE name = 'server-checked'");
+    app.restart_stopped().await;
+    app.saved("SELECT 1 FROM roles_state WHERE name = 'server-list-seen'")
+        .await;
+    app.stop().await;
+    app.sql(&format!(
+        "UPDATE roles_left SET left_at = left_at - {}",
+        31 * DAY
+    ));
+    app.restart_stopped().await;
+    until(|| app.logs().contains("someone who left 30 days ago")).await;
+    // The question to officers is closed, at this start or the next.
+    app.restart().await;
+    let edits = "PATCH /api/v10/channels/300/messages/500";
+    let edit = app.discord.wait_for(edits, 1).await;
+    assert!(edit.body.contains("data was deleted"), "{}", edit.body);
+    app.stop().await;
+    assert_eq!(app.tables_about(PERSON), ["verification_met"]);
+
+    // Another account verifies with the same membership, and the person with another one.
+    app.restart_stopped().await;
+    let welcomes = |app: &TestApp| {
+        let answers = app.discord.matching(ANSWER_LINE);
+        let is_welcome = |answer: &&Request| answer.body.contains("Welcome to cseed");
+        answers.iter().filter(is_welcome).count()
+    };
+    let code = services.code(&mut app, OTHER, 2).await;
+    app.event("INTERACTION_CREATE", by(OTHER, form("code", &code)))
+        .await;
+    until(|| welcomes(&app) == 2).await;
+    app.discord
+        .answer((PERSON_LINE, 200, member_json(PERSON, &[])));
+    app.event("GUILD_MEMBER_ADD", member_json(PERSON, &[]))
+        .await;
+    services.membership(json!("m-2"));
+    let code = services.code(&mut app, PERSON, 3).await;
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    until(|| welcomes(&app) == 3).await;
+    app.stop().await;
+    let after = app.tables_about(PERSON);
+    assert!(after.contains(&"members".to_owned()), "{after:?}");
+    assert!(!after.contains(&"roles_left".to_owned()), "{after:?}");
+}
+
 #[tokio::test]
 async fn practice_mode_with_both_features_changes_nothing_outside() {
     let services = Services::start().await;
