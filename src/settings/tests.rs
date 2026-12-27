@@ -888,6 +888,114 @@ async fn too_many_requests_to_discord_do_not_hold_up_practice_mode() {
     assert_eq!((follower.revision, &follower.refused), (0, &None));
 }
 
+const REPORT: &str = "POST /api/bot/settings/current";
+
+/// What the bot reported, from the first time to the last.
+fn reports(rig: &Rig) -> Vec<Value> {
+    let requests = rig.dashboard.matching(REPORT);
+    let bodies = requests.iter().map(|one| serde_json::from_str(&one.body).unwrap());
+    bodies.collect()
+}
+
+#[tokio::test]
+async fn the_dashboard_hears_which_settings_are_in_use() {
+    let rig = rig_with_real_roles().await;
+    rig.dashboard.answer((REPORT, 200, json!({"ok": true})));
+    let [member, officer, new, ..] = SPARE.map(|id| id.to_string());
+    let mut follower = rig.follower().await;
+    follower.report().await;
+    let setup = json!({
+        "memberRoleId": member,
+        "builderRoleId": BUILDER.to_string(),
+        "mentorRoleId": MENTOR.to_string(),
+        "officerRoleId": officer,
+        "officerChannelId": CHANNEL_ID.to_string(),
+        "officerChannelViewerIds": [],
+        "mentionChannelIds": [],
+        "practiceMode": true,
+    });
+    let first = json!({
+        "appliedRevision": null,
+        "refused": null,
+        "settings": setup,
+        "setupSettings": setup,
+    });
+    assert_eq!(reports(&rig), [first]);
+    // Nothing new, so nothing to say.
+    follower.report().await;
+    assert_eq!(reports(&rig).len(), 1);
+
+    let mentions = [OPEN_CHANNEL.to_string()];
+    rig.save(7, json!({"memberRoleId": new, "mentionChannelIds": mentions, "practiceMode": false}));
+    assert!(follower.check().await);
+    let mut follower = rig.follower().await;
+    follower.report().await;
+    let mut in_use = setup.clone();
+    in_use["memberRoleId"] = json!(new);
+    in_use["mentionChannelIds"] = json!(mentions);
+    in_use["practiceMode"] = json!(false);
+    let applied = json!({
+        "appliedRevision": 7,
+        "refused": null,
+        "settings": in_use,
+        "setupSettings": setup,
+    });
+    assert_eq!(reports(&rig)[1], applied);
+
+    // Practice mode goes on, and the rest of the same revision is refused.
+    rig.save(8, json!({"practiceMode": true, "memberRoleId": POWERFUL.to_string()}));
+    assert!(follower.check().await);
+    follower.report().await;
+    let mut refused = applied.clone();
+    refused["refused"] = json!({"revision": 8, "setting": "memberRoleId"});
+    refused["settings"]["practiceMode"] = json!(true);
+    assert_eq!(reports(&rig)[2], refused);
+    assert_eq!(reports(&rig).len(), 3);
+}
+
+/// The dashboard takes no ID twice, and no names, reasons or keys belong there.
+#[tokio::test]
+async fn a_report_holds_only_the_ids_of_the_eight_settings() {
+    let twice = format!("{0}, {1},{0}", SPARE[0], SPARE[1]);
+    let rig = Rig::new(&[("ROLES_OFFICER_CHANNEL_VIEWERS", &twice)]).await;
+    rig.dashboard.answer((REPORT, 200, json!({"ok": true})));
+    let mut follower = rig.follower().await;
+    rig.save(1, json!({"memberRoleId": POWERFUL.to_string()}));
+    follower.check().await;
+    follower.report().await;
+    let request = rig.dashboard.matching(REPORT).remove(0);
+    let report: Value = serde_json::from_str(&request.body).unwrap();
+    let viewers = json!([SPARE[0].to_string(), SPARE[1].to_string()]);
+    assert_eq!(report["setupSettings"]["officerChannelViewerIds"], viewers);
+    assert_eq!(report["refused"], json!({"revision": 1, "setting": "memberRoleId"}));
+    for never in ["Administrator", "synthetic", "Member role", TOKEN] {
+        assert!(!request.body.contains(never), "{never}: {}", request.body);
+    }
+    let keys = |value: &Value| value.as_object().unwrap().len();
+    assert_eq!((keys(&report), keys(&report["settings"])), (4, 8));
+    assert_eq!(keys(&report["setupSettings"]), 8);
+}
+
+/// An older dashboard does not know the report. The bot carries on and says so once.
+#[tokio::test]
+async fn a_report_that_fails_changes_nothing_and_comes_again() {
+    let rig = Rig::new(&[]).await;
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    let mut follower = rig.follower().await;
+    for status in [404, 503, 401, 200] {
+        rig.dashboard.answer((REPORT, status, json!({})));
+        follower.report().await;
+    }
+    assert_eq!(reports(&rig).len(), 4, "it tried each time");
+    assert_eq!(logs.text().matches("which settings are in use").count(), 1);
+    rig.save(1, json!({"officerChannelId": NEW_CHANNEL.to_string()}));
+    assert!(follower.check().await, "settings still arrive");
+    rig.dashboard.answer((REPORT, 200, json!({"ok": true})));
+    follower.report().await;
+    follower.report().await;
+    assert_eq!(reports(&rig).len(), 5);
+}
+
 /// Every check in Discord ends here.
 #[test]
 fn only_a_clear_no_from_discord_refuses() {

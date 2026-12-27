@@ -224,6 +224,34 @@ async fn a_save_while_the_bot_is_off_counts_from_its_first_moment() {
     app.stop().await;
 }
 
+/// After the start, after a restart with new settings, and after a refusal.
+#[tokio::test]
+async fn the_dashboard_hears_what_the_running_bot_uses() {
+    const REPORT: &str = "POST /api/bot/settings/current";
+    let dashboard = dashboard().await;
+    dashboard.answer((REPORT, 200, json!({"ok": true})));
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let report = async |count| {
+        let request = dashboard.wait_for(REPORT, count).await;
+        serde_json::from_str::<Value>(&request.body).unwrap()
+    };
+    let first = report(1).await;
+    assert_eq!(first["appliedRevision"], Value::Null);
+    assert_eq!(first["settings"], first["setupSettings"]);
+    let builder = NEW_BUILDER.to_string();
+    save(&dashboard, 1, json!({"builderRoleId": builder}));
+    app.restarts_itself().await;
+    let applied = report(2).await;
+    assert_eq!(applied["appliedRevision"], 1);
+    assert_eq!(applied["settings"]["builderRoleId"], json!(builder));
+    assert_eq!(applied["setupSettings"], first["setupSettings"]);
+    save(&dashboard, 2, json!({"builderRoleId": POWERFUL.to_string()}));
+    let refused = report(3).await;
+    assert_eq!(refused["refused"], json!({"revision": 2, "setting": "builderRoleId"}));
+    assert_eq!(refused["settings"], applied["settings"]);
+    app.stop().await;
+}
+
 /// Its files say that practice mode is off, but the dashboard's last word was another.
 #[tokio::test]
 async fn saved_settings_without_a_dashboard_keep_the_bot_in_practice_mode() {

@@ -33,7 +33,7 @@ use crate::{
     store::{Store, StoreError},
 };
 use rusqlite::{Connection, params};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash as _, Hasher as _},
@@ -53,6 +53,7 @@ pub const MIGRATIONS: &[&str] = &[include_str!("0001_settings.sql")];
 pub type Files = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 const PATH: &str = "/api/bot/settings";
+const REPORT_PATH: &str = "/api/bot/settings/current";
 
 /// How often to ask for a new revision.
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
@@ -378,6 +379,9 @@ pub struct Follower {
     /// The same for one that was only logged, because practice mode is on.
     rehearsed: String,
     check_limit: Duration,
+    /// The last report that the dashboard took.
+    reported: Option<Value>,
+    report_failed: bool,
     /// The last trouble that was logged, so that each is logged once.
     logged: Option<String>,
 }
@@ -424,6 +428,8 @@ impl Follower {
             told,
             rehearsed: String::new(),
             check_limit: CHECK_LIMIT,
+            reported: None,
+            report_failed: false,
             logged: None,
         })
     }
@@ -638,11 +644,47 @@ impl Follower {
         false
     }
 
+    /// Tells the dashboard which settings are in use, if it does not know yet. The bot works the same
+    /// without: an older dashboard does not know this request.
+    async fn report(&mut self) {
+        let Some(report) = self.in_use() else { return };
+        if self.reported.as_ref() == Some(&report) {
+            return;
+        }
+        let answer = self.dashboard.post(REPORT_PATH, &report).await;
+        if answer.is_ok_and(|answer| answer["ok"] == true) {
+            self.reported = Some(report);
+            self.report_failed = false;
+        } else if !std::mem::replace(&mut self.report_failed, true) {
+            tracing::warn!(
+                "the dashboard did not take the report on which settings are in use; the bot \
+                 tries again"
+            );
+        }
+    }
+
+    /// The report holds IDs only: no names, reasons, keys or the server's ID.
+    fn in_use(&self) -> Option<Value> {
+        let (config, _) = self.current().ok()?;
+        let (setup, _) = combine(&self.files, &Chosen::default(), &self.services).ok()?;
+        let chosen = self.chosen.clone().unwrap_or_default();
+        let refused = self.refused.as_ref().map(
+            |(revision, refusal)| json!({"revision": revision, "setting": refusal.field}),
+        );
+        Some(json!({
+            "appliedRevision": (self.revision > 0).then_some(self.revision),
+            "refused": refused,
+            "settings": as_fields(&chosen.over(&self.files), config.practice_mode),
+            "setupSettings": as_fields(&self.files, setup.practice_mode),
+        }))
+    }
+
     /// Asks again and again. Resolves once new settings are saved, for a restart.
     pub async fn follow(mut self, context: Context) {
         let every = self.services.settings_every;
         loop {
             let waiting = self.tell(&context).await;
+            self.report().await;
             tokio::time::sleep(pause(every, waiting)).await;
             if self.check().await {
                 tracing::info!("stopping, to start again with the new settings");
@@ -679,6 +721,32 @@ fn key(revision: i64, settings: &Map<String, Value>) -> String {
     let mut hash = DefaultHasher::new();
     Value::Object(settings.clone()).to_string().hash(&mut hash);
     format!("{revision}-{:016x}", hash.finish())
+}
+
+/// All settings that the dashboard can change, under its names. An ID that is not set is null.
+fn as_fields(get: &Files, practice_mode: bool) -> Value {
+    let fields = FIELDS.iter().map(|field| {
+        let text = get(field.replaces[0]).unwrap_or_default();
+        let mut ids: Vec<String> = Vec::new();
+        for id in text.split(',') {
+            // As the bot reads them, for example without a zero in front.
+            let Ok(id) = id.trim().parse::<u64>() else {
+                continue;
+            };
+            // The dashboard takes none twice.
+            let id = id.to_string();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let value = match field.kind {
+            Kind::Id => json!(ids.first()),
+            Kind::Ids => json!(ids),
+            Kind::Flag => json!(practice_mode),
+        };
+        (field.name.to_owned(), value)
+    });
+    Value::Object(fields.collect())
 }
 
 /// The files with the dashboard's fields in their place, through the same checks as the files.

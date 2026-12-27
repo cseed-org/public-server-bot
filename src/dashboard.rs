@@ -1,6 +1,6 @@
 //! Requests to the officer dashboard. The features that ask it share one address and one token.
 
-use reqwest::{Response, StatusCode};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 
@@ -37,9 +37,21 @@ pub enum NoAnswer {
 impl Dashboard {
     /// Reads JSON of at most `limit` bytes from this path, which starts with a slash.
     pub async fn get(&self, path: &str, limit: usize) -> Result<Value, NoAnswer> {
-        let response = self
-            .client
-            .get(format!("{}{path}", self.url))
+        self.ask(self.client.get(self.address(path)), limit).await
+    }
+
+    /// Sends JSON to this path, and reads a short answer in JSON.
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value, NoAnswer> {
+        let request = self.client.post(self.address(path)).json(body);
+        self.ask(request, 1024).await
+    }
+
+    fn address(&self, path: &str) -> String {
+        format!("{}{path}", self.url)
+    }
+
+    async fn ask(&self, request: RequestBuilder, limit: usize) -> Result<Value, NoAnswer> {
+        let response = request
             .bearer_auth(self.token.expose_secret())
             .header("CF-Access-Client-Id", self.access_id.expose_secret())
             .header(

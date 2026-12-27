@@ -45,7 +45,7 @@ The bot answers only in channels where officers turned this on, and in their thr
 ## Who else gets some of it
 
 - **The cseed website** already has the membership list. When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing. For **Use my cseed name**, it sends your membership ID and gets back your name, which it then sets as your nickname. The bot also regularly sends it the IDs of linked memberships, to learn which still exist. It never sends your Discord ID there.
-- **The officer dashboard** gives the bot the list of people in Launchpad, by Discord ID, so that they get their roles. The bot does not store that list.
+- **The officer dashboard** gives the bot the list of people in Launchpad, by Discord ID, so that they get their roles. The bot does not store that list. The bot tells the dashboard which settings it uses, so that owners can see them there. If officers allow you to see the officer channel by your Discord ID, that includes this ID, also if it is only in the bot's own setup.
 - **Resend** sends the emails. If your address belongs to a member, Resend gets the address, your Discord username and the code. It [keeps emails for 30 days](https://resend.com/docs/knowledge-base/account-quotas-and-limits), and we cannot delete a single one sooner. If the address belongs to nobody, Resend gets nothing.
 - **Discord** carries everything you do with the bot, and has [its own privacy policy](https://discord.com/privacy).
 
