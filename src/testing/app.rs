@@ -14,9 +14,10 @@ use crate::{
     features::{Context, Feature, Incoming},
     health,
     services::{FakeAddresses, Services},
+    settings::{self, Files},
 };
 use serde_json::{Value, json};
-use std::{fs, process::ExitCode, sync::Arc};
+use std::{fs, process::ExitCode, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     sync::{Notify, oneshot},
@@ -38,6 +39,8 @@ pub struct Setup {
     pub features: Vec<Arc<dyn Feature>>,
     /// The real address of a service that a feature gets from `Services::url`, and the fake's.
     pub urls: Vec<(&'static str, String)>,
+    /// How often the bot asks the dashboard for new settings, if not as often as the real one.
+    pub settings_every: Option<Duration>,
     /// Discord's answers. They come before the usual ones.
     pub discord: Vec<Route>,
 }
@@ -98,6 +101,11 @@ impl TestApp {
     }
 
     async fn run(&mut self) {
+        self.run_until(true).await;
+    }
+
+    /// `healthy` says whether to wait until it is.
+    async fn run_until(&mut self, healthy: bool) {
         let path = |name: &str| self.dir.path().join(name).to_str().unwrap().to_owned();
         let mut settings = vec![
             ("DISCORD_GUILD_ID", GUILD.to_string()),
@@ -110,13 +118,14 @@ impl TestApp {
             settings.push((name, path(name)));
         }
         settings.extend(self.setup.settings.iter().cloned());
-        let get = |name: &str| {
+        let files: Files = Arc::new(move |name: &str| {
             let setting = settings.iter().rev().find(|(key, _)| *key == name);
             setting.map(|(_, value)| value.clone())
-        };
+        });
         let urls = self.setup.urls.iter();
         let services = Services {
             clock: self.clock.clone(),
+            settings_every: self.setup.settings_every.unwrap_or(settings::EVERY),
             fakes: Some(FakeAddresses {
                 gateway_url: self.gateway.url.clone(),
                 discord_host: self.discord.host.clone(),
@@ -125,19 +134,19 @@ impl TestApp {
                     .collect(),
             }),
         };
-        let (config, mut registry) = Config::load_with(&get, services).unwrap();
-        registry
-            .features
-            .extend(self.setup.features.iter().cloned());
+        let (config, registry) = Config::load_with(&*files, services).unwrap();
+        let extra = self.setup.features.clone();
 
         let health = config.health_file.clone();
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(app::run(config, registry, async {
+        let task = tokio::spawn(app::run(config, registry, files, extra, async {
             let _ = stopped.await;
         }));
         let (mut connection, _) = within(self.gateway.accept_ready()).await;
         connection.dispatch(2, "GUILD_CREATE", guild()).await;
-        until(|| health::is_healthy(&health)).await;
+        if healthy {
+            until(|| health::is_healthy(&health)).await;
+        }
         self.running = Some(Running {
             task,
             stop,
@@ -170,6 +179,15 @@ impl TestApp {
         assert_eq!(within(running.connection.closed()).await, Some(1000));
         let code = within(running.task).await.unwrap();
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+    }
+
+    /// Waits until the bot stops by itself, cleanly, and starts it again as Docker does.
+    pub async fn restarts_itself(&mut self) {
+        let mut running = self.running.take().unwrap();
+        assert_eq!(within(running.connection.closed()).await, Some(1000));
+        let code = within(running.task).await.unwrap();
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+        self.restart_stopped().await;
     }
 
     /// Closes the connection with a code that Discord uses to refuse the bot for good. Checks that
@@ -209,6 +227,22 @@ impl TestApp {
         self.stop().await;
         self.clock.advance(seconds);
         self.run().await;
+    }
+
+    /// Restarts it without the settings and secrets whose names start like this. Unlike the other
+    /// starts, it only waits until the bot has read that the server is there, not for its health.
+    pub async fn restart_without(&mut self, prefix: &str) {
+        self.stop().await;
+        self.setup
+            .settings
+            .retain(|(name, _)| !name.starts_with(prefix));
+        self.setup
+            .secrets
+            .retain(|(name, _)| !name.starts_with(prefix));
+        self.clock.advance(60);
+        self.run_until(false).await;
+        let running = self.running.as_mut().unwrap();
+        within(running.connection.synced(running.sequence)).await;
     }
 
     /// Starts a stopped bot again a minute later, with the same database.

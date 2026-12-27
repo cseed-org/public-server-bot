@@ -114,6 +114,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         return;
     };
     registry.officer_channel = Some(channel);
+    registry.officer_role = Some(officer);
     registry.officer_audience = Audience { allowed, never };
     let settings = Settings {
         member,
@@ -129,6 +130,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         access_id,
         access_secret,
     };
+    registry.dashboard = Some(dashboard.clone());
     let roles = Roles::new(settings, dashboard);
     let signals = &roles.signals;
     registry.mail = registry.mail.take().map(|inner| {

@@ -55,6 +55,7 @@ impl Bot {
             silence_limit,
             health_interval,
             url: Some(url.to_owned()),
+            settings_fit: true,
         };
         let context = fakes.context.clone();
         let (stop, stopped) = oneshot::channel::<()>();

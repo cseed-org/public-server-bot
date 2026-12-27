@@ -8,12 +8,14 @@ use crate::{
     Boxed,
     clock::Clock,
     config::Reader,
+    dashboard::Dashboard,
     error::{Failure, SendError},
     officer_channel::Audience,
     outbound::{
         ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
     },
     services::Services,
+    settings,
     store::{Migrations, Store},
 };
 use std::{fmt, sync::Arc};
@@ -29,7 +31,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -37,6 +39,7 @@ pub const MIGRATIONS: Migrations<'static> = &[
     (verification::NAME, verification::MIGRATIONS),
     (roles::NAME, roles::MIGRATIONS),
     (mentions::NAME, mentions::MIGRATIONS),
+    (settings::NAME, settings::MIGRATIONS),
 ];
 
 /// Lets every feature read its own settings and register itself.
@@ -67,6 +70,10 @@ pub struct Registry {
     pub officer_channel: Option<Id<ChannelMarker>>,
     /// Who may see that channel. Notices are held back while anyone else can.
     pub officer_audience: Audience,
+    /// Who counts as an officer.
+    pub officer_role: Option<Id<RoleMarker>>,
+    /// The officer dashboard. If it is set up, owners can change settings there.
+    pub dashboard: Option<Dashboard>,
 }
 
 impl fmt::Debug for Registry {

@@ -90,6 +90,8 @@ pub struct Gateway {
     pub health_interval: Duration,
     /// A fake server's address in tests. `None` connects to Discord.
     pub url: Option<String>,
+    /// See `Config::settings_fit`.
+    pub settings_fit: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -382,6 +384,7 @@ pub async fn run(
             }
         }
         let now_healthy = connected
+            && gateway.settings_fit
             && session.guild_available
             && problem.is_none()
             && officer_channel.is_none_or(OfficerChannel::is_private);
