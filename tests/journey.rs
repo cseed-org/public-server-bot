@@ -170,3 +170,13 @@ async fn the_privacy_check_finds_leaks() {
     assert!(place("bot.sqlite3-wal"), "{found:?}");
     assert!(!place("bot.sqlite3"), "{found:?}");
 }
+
+/// Docker would restart a bot that ends, again and again, and each time uses up a sign-in.
+#[tokio::test]
+async fn a_refused_bot_stays_up_until_it_is_stopped() {
+    // A wrong token, and intents that the portal does not allow.
+    for code in [4004, 4014] {
+        let app = TestApp::start(setup()).await;
+        app.assert_stays_up_when_refused(code).await;
+    }
+}

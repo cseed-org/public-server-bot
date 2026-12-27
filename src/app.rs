@@ -8,7 +8,13 @@ use crate::{
     outbound::{self, NotSetUp, Outbound, Senders},
     store::Store,
 };
-use std::{process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    io::{self, Write as _},
+    panic,
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{Level, Subscriber, level_filters::LevelFilter};
 use tracing_subscriber::{
@@ -33,8 +39,19 @@ where
     )
 }
 
+/// Replaces the default panic message, whose text can hold anything, with only its place.
+pub(crate) fn hide_panic_text() {
+    panic::set_hook(Box::new(|panic| {
+        let place = panic.location().map(ToString::to_string);
+        let place = place.unwrap_or_default();
+        // Not `eprintln`, which would itself panic if this fails.
+        let _ = writeln!(io::stderr(), "the program crashed at {place}");
+    }));
+}
+
 #[allow(clippy::print_stderr)] // Logging starts only once the settings are known.
 pub async fn main(command: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
+    hide_panic_text();
     match command {
         None => {}
         Some("healthcheck") => {

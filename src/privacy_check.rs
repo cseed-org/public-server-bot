@@ -2,6 +2,7 @@
 //! and booleans, never text. CONTRIBUTING.md says how to run it.
 
 use crate::{
+    app,
     config::{ConfigError, Reader},
     discord::{self, rest},
     error::Failure,
@@ -12,10 +13,10 @@ use std::{fmt, process::ExitCode, time::Duration};
 use tokio::time;
 use twilight_gateway::{Event, EventTypeFlags, Intents, StreamExt as _, queue::InMemoryQueue};
 use twilight_model::{
-    channel::Message,
+    channel::{Message, message::MessageType},
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     },
     oauth::ApplicationFlags,
 };
@@ -67,37 +68,97 @@ impl Check {
     }
 }
 
-/// Messages from other people that do not mention the bot, and how many carried content.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tally {
-    pub messages: u32,
-    pub with_content: u32,
+/// What one message showed. Never its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    id: Id<MessageMarker>,
+    has_content: bool,
 }
 
-impl Tally {
+/// A message that mentions the bot and answers or forwards another person's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Nested {
+    /// The other person's message.
+    id: Id<MessageMarker>,
+    has_content: bool,
+}
+
+#[derive(Debug, Default)]
+struct Watched {
+    /// Messages from other people that do not mention the bot.
+    others: Vec<Seen>,
+    nested: Vec<Nested>,
+}
+
+impl Watched {
     /// Discord always sends a bot the content of its own messages and of those that mention it,
-    /// reply pings included, so they say nothing about the setting.
-    fn count(&mut self, message: &Message, bot: Id<UserMarker>) {
-        let mentioned = message.mentions.iter().any(|mention| mention.id == bot);
-        if mentioned || message.author.id == bot {
+    /// reply pings included, so they say nothing about the setting. Notices, such as that someone
+    /// joined, never hold text.
+    fn note(&mut self, message: &Message, bot: Id<UserMarker>) {
+        if message.author.id == bot
+            || !matches!(message.kind, MessageType::Regular | MessageType::Reply)
+        {
             return;
         }
-        self.messages += 1;
-        // Everything that the Message Content setting covers.
-        let has_content = !message.content.is_empty()
+        if message.mentions.iter().any(|mention| mention.id == bot) {
+            self.nested.extend(nested(message, bot));
+        } else {
+            self.others.push(Seen {
+                id: message.id,
+                has_content: has_content(message),
+            });
+        }
+    }
+}
+
+/// Everything that the Message Content setting covers, and stickers.
+fn has_content(message: &Message) -> bool {
+    !message.content.is_empty()
+        || !message.embeds.is_empty()
+        || !message.attachments.is_empty()
+        || !message.components.is_empty()
+        || !message.sticker_items.is_empty()
+        || message.poll.is_some()
+}
+
+fn nested(message: &Message, bot: Id<UserMarker>) -> Option<Nested> {
+    let id = message.reference.as_ref()?.message_id?;
+    let replied_to = message.referenced_message.as_deref();
+    if replied_to.is_some_and(|other| other.author.id == bot) {
+        return None;
+    }
+    let forwarded = message.message_snapshots.iter().any(|snapshot| {
+        let message = &snapshot.message;
+        !message.content.is_empty()
             || !message.embeds.is_empty()
             || !message.attachments.is_empty()
             || !message.components.is_empty()
-            || message.poll.is_some();
-        self.with_content += u32::from(has_content);
+            || !message.sticker_items.is_empty()
+    });
+    Some(Nested {
+        id,
+        has_content: forwarded || replied_to.is_some_and(has_content),
+    })
+}
+
+/// Messages that hold content for certain, because the history showed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub messages: u32,
+    /// How many of them also arrived with it.
+    pub received: u32,
+}
+
+impl Tally {
+    fn add(&mut self, received: bool) {
+        self.messages += 1;
+        self.received += u32::from(received);
     }
 
     const fn verdict(self) -> &'static str {
         match self {
-            Self { messages: 0, .. } => "unknown, no messages seen",
-            Self {
-                with_content: 0, ..
-            } => "no",
+            Self { messages: 0, .. } => "unknown",
+            Self { received: 0, .. } => "no",
             _ => "yes",
         }
     }
@@ -107,32 +168,67 @@ impl Tally {
 pub struct Report {
     /// The portal's Message Content setting. While it is off, the other lines prove nothing.
     pub setting_on: bool,
+    /// Messages without a mention, seen both live and in the history.
+    pub compared: u32,
     pub live: Tally,
-    pub history: Tally,
+    /// Messages that a message mentioning the bot answers or forwards.
+    pub nested: Tally,
 }
 
 impl Report {
-    /// Whether the check could answer both questions.
+    fn new(setting_on: bool, watched: &Watched, history: &[Message]) -> Self {
+        let mut report = Self {
+            setting_on,
+            compared: 0,
+            live: Tally::default(),
+            nested: Tally::default(),
+        };
+        let past = |id| history.iter().find(|message| message.id == id);
+        for seen in &watched.others {
+            if let Some(message) = past(seen.id) {
+                report.compared += 1;
+                if has_content(message) {
+                    report.live.add(seen.has_content);
+                }
+            }
+        }
+        for nested in &watched.nested {
+            if nested.has_content || past(nested.id).is_some_and(has_content) {
+                report.nested.add(nested.has_content);
+            }
+        }
+        report
+    }
+
+    /// Whether the check could say if live messages without a mention carry their content. That
+    /// needs a message that holds content for certain.
     #[must_use]
     pub const fn is_conclusive(&self) -> bool {
-        self.setting_on && self.live.messages > 0 && self.history.messages > 0
+        self.setting_on && self.live.messages > 0
     }
 }
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let history = match (self.compared, self.live.messages) {
+            (0, _) => "unknown",
+            (_, 0) => "no",
+            _ => "yes",
+        };
         writeln!(f, "message_content_setting_on: {}", self.setting_on)?;
         writeln!(f, "message_content_intent_requested: false")?;
-        for (name, tally) in [("live", self.live), ("history", self.history)] {
-            writeln!(f, "{name}_messages_without_mention: {}", tally.messages)?;
-            writeln!(f, "{name}_messages_with_content: {}", tally.with_content)?;
-            writeln!(f, "{name}_content_received: {}", tally.verdict())?;
-        }
+        writeln!(f, "messages_seen_live_and_in_history: {}", self.compared)?;
+        writeln!(f, "with_content_in_history: {}", self.live.messages)?;
+        writeln!(f, "with_content_live: {}", self.live.received)?;
+        writeln!(f, "history_content_received: {history}")?;
+        writeln!(f, "live_content_received: {}", self.live.verdict())?;
+        writeln!(f, "nested_messages_with_content: {}", self.nested.messages)?;
+        writeln!(f, "nested_content_received: {}", self.nested.verdict())?;
         write!(f, "conclusive: {}", self.is_conclusive())
     }
 }
 
-/// Counts live messages until `watched` resolves, then looks at the history.
+/// Watches live messages until `watched` resolves, then looks at the history.
 pub async fn run(check: &Check, watched: impl Future<Output = ()>) -> Result<Report, Failure> {
     outbound::install_tls();
     let http = rest::client(&check.token, check.http_host.as_deref());
@@ -150,7 +246,7 @@ pub async fn run(check: &Check, watched: impl Future<Output = ()>) -> Result<Rep
         )
     });
 
-    let (bot, live) = watch(check, watched).await?;
+    let seen = watch(check, watched).await?;
 
     let messages = http
         .channel_messages(check.channel)
@@ -160,21 +256,10 @@ pub async fn run(check: &Check, watched: impl Future<Output = ()>) -> Result<Rep
         .models()
         .await
         .map_err(|_| Failure("the channel's history could not be read"))?;
-    let mut history = Tally::default();
-    for message in &messages {
-        history.count(message, bot);
-    }
-    Ok(Report {
-        setting_on,
-        live,
-        history,
-    })
+    Ok(Report::new(setting_on, &seen, &messages))
 }
 
-async fn watch(
-    check: &Check,
-    watched: impl Future<Output = ()>,
-) -> Result<(Id<UserMarker>, Tally), Failure> {
+async fn watch(check: &Check, watched: impl Future<Output = ()>) -> Result<Watched, Failure> {
     let mut shard = discord::shard(
         &check.token,
         INTENTS,
@@ -182,7 +267,7 @@ async fn watch(
         check.gateway_url.as_deref(),
     );
     let mut bot = None;
-    let mut tally = Tally::default();
+    let mut seen = Watched::default();
     let watching = async {
         while let Some(item) = shard.next_event(EVENTS).await {
             match item {
@@ -192,7 +277,7 @@ async fn watch(
                         && message.channel_id == check.channel =>
                 {
                     if let Some(bot) = bot {
-                        tally.count(&message, bot);
+                        seen.note(&message, bot);
                     }
                 }
                 Ok(_) => {}
@@ -205,12 +290,15 @@ async fn watch(
         () = watched => {}
     }
     discord::close(&mut shard).await;
-    let bot = bot.ok_or(Failure("the connection to Discord was not ready in time"))?;
-    Ok((bot, tally))
+    if bot.is_none() {
+        return Err(Failure("the connection to Discord was not ready in time"));
+    }
+    Ok(seen)
 }
 
 #[allow(clippy::print_stdout, clippy::print_stderr)] // A command-line tool.
 pub async fn main(get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
+    app::hide_panic_text();
     let check = match Check::load(get) {
         Ok(check) => check,
         Err(error) => {
@@ -219,7 +307,8 @@ pub async fn main(get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
         }
     };
     eprintln!(
-        "Watching for {} seconds. Post text in the test channel without mentioning the bot.",
+        "Watching for {} seconds. In the test channel, post text without mentioning the bot, then \
+         reply to that text and type an @mention of the bot.",
         WATCH.as_secs()
     );
     match run(&check, time::sleep(WATCH)).await {

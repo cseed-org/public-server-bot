@@ -73,6 +73,68 @@ impl Queue for IdentifyQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Fakes;
+    use tokio::time::Instant;
+
+    /// How long the next sign-in has to wait, after `recent` sign-ins one second ago.
+    async fn waited(fakes: &Fakes, recent: u32) -> Duration {
+        let Fakes { context, .. } = fakes;
+        let at = context.clock.now() - 1;
+        let earlier = context.store.call(move |db| {
+            for _ in 0..recent {
+                db.execute("INSERT INTO identifies (at) VALUES (?1)", [at])?;
+            }
+            Ok(())
+        });
+        earlier.await.unwrap();
+        let queue = IdentifyQueue {
+            store: context.store.clone(),
+            clock: context.clock.clone(),
+        };
+        let start = Instant::now();
+        queue.enqueue(0).await.unwrap();
+        start.elapsed()
+    }
+
+    fn seconds(waited: Duration) -> u64 {
+        waited.as_secs()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_in_waits_for_those_before_a_restart() {
+        for (recent, expected) in [(0, 0), (1, 4), (6, 9), (8, 39), (20, 239)] {
+            let fakes = Fakes::new();
+            assert_eq!(seconds(waited(&fakes, recent).await), expected, "{recent}");
+            let count = fakes.context.store.call(|db| {
+                db.query_row("SELECT count(*) FROM identifies", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+            });
+            assert_eq!(count.await.unwrap(), recent + 1, "it must count itself");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_count_a_sign_in_waits_longest() {
+        let fakes = Fakes::new();
+        let broken = |db: &mut rusqlite::Connection| db.execute("DROP TABLE identifies", []);
+        fakes.context.store.call(broken).await.unwrap();
+        let queue = IdentifyQueue {
+            store: fakes.context.store.clone(),
+            clock: fakes.context.clock.clone(),
+        };
+        let start = Instant::now();
+        queue.enqueue(0).await.unwrap();
+        assert_eq!(seconds(start.elapsed()), LONGEST.unsigned_abs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_sign_ins_are_forgotten() {
+        let fakes = Fakes::new();
+        waited(&fakes, 20).await;
+        fakes.clock.advance(HOUR);
+        assert_eq!(seconds(waited(&fakes, 0).await), 0);
+    }
 
     #[test]
     fn a_bot_that_crashes_at_once_all_day_stays_far_below_the_limit() {

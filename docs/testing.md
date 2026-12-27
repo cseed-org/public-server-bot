@@ -18,6 +18,7 @@ Every test runs offline with synthetic values. None needs a secret, or contacts 
 ## Rules
 
 - No sleeps, and no dependence on speed. Move time with `FakeClock`. Wait for something to happen with `until` or `FakeHttp::wait_for`, which give up after 20 seconds.
+- Collect logs with `Logs::collect` or `TestApp`, never with `tracing::subscriber::set_default` alone: while tests run in parallel, that can miss lines, and a check for leaks would then pass wrongly.
 - Let the system choose ports.
 - For each bug, add a test that fails without the fix.
 - Make sure an important test can fail: break the code on purpose once and watch it.
@@ -38,6 +39,7 @@ assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
 
 - `fakes.world` stands for Discord, email and the membership service. `fail_with` makes them fail.
 - `fakes.clock.advance(seconds)` moves time.
+- `let (logs, _guard) = Logs::collect(Level::DEBUG)` collects the logs until the end of the test, and `privacy::leaks` searches them and the database.
 - `testing::payloads` builds buttons, forms, slash commands, messages and members.
 - To test an HTTP API client, use `FakeHttp` with `testing::http::client()`.
 
