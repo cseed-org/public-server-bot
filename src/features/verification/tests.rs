@@ -1244,6 +1244,7 @@ async fn officers_hear_of_a_deletion_later_if_the_channel_is_not_private() {
 
     *privacy.0.lock().unwrap() = Ok(());
     channel.check_when_due().await;
+    bot.fakes.clock.advance(60);
     let told = bot.round().await;
     let told = notices(&told);
     assert_eq!(told.len(), 1, "{told:?}");
@@ -1251,6 +1252,59 @@ async fn officers_hear_of_a_deletion_later_if_the_channel_is_not_private() {
     assert!(told[0].ends_with(&format!("deleted around <t:{at}:f>.")));
     assert_eq!(bot.number(kept).await, 0);
     assert_eq!(notices(&bot.round().await), [""; 0]);
+}
+
+/// Posts every notice. After that, the database cannot save any more.
+struct FillsUp {
+    store: Store,
+    posted: Mutex<usize>,
+}
+
+impl crate::outbound::OfficerNotices for FillsUp {
+    fn notify<'a>(
+        &'a self,
+        _: &'a Outgoing,
+        _: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
+        *self.posted.lock().unwrap() += 1;
+        Box::pin(async {
+            let full = |db: &mut rusqlite::Connection| db.execute_batch("PRAGMA query_only = 1");
+            self.store.call(full).await.unwrap();
+            Ok(Id::new(500))
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        _: Id<MessageMarker>,
+        _: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_notice_is_not_repeated_while_the_bot_cannot_save() {
+    for notice in [
+        "INSERT INTO verification_marks VALUES ('deleted_meanwhile:1800000000', 0)",
+        "INSERT INTO verification_notices VALUES (1, 400, 401, 1800000000, 0)",
+    ] {
+        let mut bot = Bot::new();
+        bot.round().await;
+        bot.run(notice).await;
+        let officers = Arc::new(FillsUp {
+            store: bot.fakes.context.store.clone(),
+            posted: Mutex::default(),
+        });
+        let mut senders = senders(&bot.fakes.world);
+        senders.officers = officers.clone();
+        bot.use_senders(senders);
+        for _ in 0..60 {
+            bot.round().await;
+            bot.fakes.clock.advance(60);
+        }
+        assert_eq!(*officers.posted.lock().unwrap(), 1, "{notice}");
+    }
 }
 
 /// Leaving the server ends what the bot owes, but nobody has to check anything.

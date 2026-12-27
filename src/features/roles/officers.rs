@@ -110,7 +110,7 @@ impl Roles {
                 // Discord waits only 3 seconds for this, and the turn can take longer. If it fails,
                 // the officer was told that the press failed, so nothing may be deleted.
                 reply(messages::replace_later()).await?;
-                let _turn = self.deletions.lock().await;
+                let mut answered = self.deletions.lock().await;
                 let forgotten = state::forget(&context.store, person).await;
                 let forgotten = match forgotten {
                     Ok(forgotten) => forgotten,
@@ -121,9 +121,17 @@ impl Roles {
                     }
                 };
                 self.waiting().retain(|(waiting, _), _| *waiting != person);
+                // This was pressed again before the first answer came. Keep that answer: nothing
+                // else says what it asks the officer to do.
+                let question = press.message.as_ref().map(|message| message.id);
+                let has_answer = question.is_some_and(|question| answered.contains(&question));
+                if has_answer && forgotten.unsure.is_empty() {
+                    return Ok(());
+                }
                 let text = messages::forgotten(person, &forgotten, self.settings.channel);
                 let answer = messages::text(text.as_str());
                 context.interactions.edit(press, &answer).await?;
+                answered.extend(question);
                 self.take_out_of_messages(press, text, context).await?;
             }
             Some(Action::Help(_)) => {}

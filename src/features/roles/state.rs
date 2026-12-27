@@ -745,6 +745,7 @@ const LOG_SHOWN: &str = "role-log-shown";
 /// How far the message goes that was last tried, and when it was first tried.
 const LOG_TRIED: &str = "role-log-tried";
 const LOG_TRIED_AT: &str = "role-log-tried-at";
+const LAST_TRY: &str = "last-try";
 /// Role changes in one message, which can hold 2000 characters.
 pub const LOG_LINES: i64 = 12;
 /// A role change that is still not finished after this long never will be.
@@ -758,7 +759,8 @@ pub struct RoleLog {
     pub first_try: i64,
 }
 
-/// The role changes to show next, and a note of how far they go, in one transaction.
+/// The role changes to show next, and a note of how far they go, in one transaction. A repeated try
+/// is noted too: see [`note_try`].
 pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, Failure> {
     let next = store
         .call(move |db| {
@@ -784,6 +786,8 @@ pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, F
             let again = entries.iter().filter(|entry| entry.id <= tried).count();
             if again > 0 {
                 entries.truncate(again);
+                transaction.execute(SET_NUMBER, params![LAST_TRY, now])?;
+                transaction.commit()?;
                 return Ok(Some(RoleLog {
                     entries,
                     first_try: tried_at,
@@ -801,6 +805,12 @@ pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, F
         })
         .await?;
     Ok(next)
+}
+
+/// Call this before a message that is posted again until the database notes that it was. If this
+/// cannot be saved, that could not be either, and the message would come again and again.
+pub async fn note_try(store: &Store, now: i64) -> Result<(), Failure> {
+    set_numbers(store, vec![(LAST_TRY, now)]).await
 }
 
 /// Discord has the message from [`next_role_log`]. Its place is read again here, because

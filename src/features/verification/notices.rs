@@ -109,6 +109,33 @@ fn put_off(db: &Connection, id: i64, until: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The same for a role that may have been given during a deletion. The next try is noted before this
+/// one, so that nothing is posted again and again while the database cannot save.
+fn claim_mark(db: &mut Connection, now: i64) -> rusqlite::Result<Option<String>> {
+    let tx = db.transaction()?;
+    let mark = tx
+        .query_row(
+            "SELECT name FROM verification_marks
+             WHERE name GLOB ?1 || '*' AND at <= ?2 ORDER BY at, name LIMIT 1",
+            params![DELETED_MEANWHILE, now],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(mark) = &mark {
+        put_off_mark(&tx, mark, now + RETRY)?;
+    }
+    tx.commit()?;
+    Ok(mark)
+}
+
+fn put_off_mark(db: &Connection, mark: &str, until: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE verification_marks SET at = ?2 WHERE name = ?1",
+        params![mark, until],
+    )?;
+    Ok(())
+}
+
 impl Verification {
     /// Sends what is due, or only what is about `who`.
     pub(super) async fn tell_officers(
@@ -172,21 +199,13 @@ impl Verification {
     pub(super) async fn tell_deleted_meanwhile(&self, context: &Context) -> Result<(), Failure> {
         for _ in 0..PER_ROUND {
             let now = context.clock.now();
-            let next = context.store.call(move |db| {
-                db.query_row(
-                    "SELECT name FROM verification_marks
-                     WHERE name GLOB ?1 || '*' AND at <= ?2 ORDER BY at, name LIMIT 1",
-                    params![DELETED_MEANWHILE, now],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-            });
-            let Some(mark) = next.await? else {
+            let claimed = context.store.call(move |db| claim_mark(db, now));
+            let Some(mark) = claimed.await? else {
                 break;
             };
             let at = mark.trim_start_matches(DELETED_MEANWHILE).parse();
             let sent = post_deleted_meanwhile(at.unwrap_or(now), context).await;
-            let wait = match sent {
+            match sent {
                 Ok(()) => {
                     context
                         .store
@@ -195,14 +214,15 @@ impl Verification {
                     continue;
                 }
                 Err(HELD_BACK) => return Ok(()),
-                Err(SendError::Refused(_)) => REFUSED_RETRY,
-                Err(_) => RETRY,
-            };
-            let put_off = "UPDATE verification_marks SET at = ?2 WHERE name = ?1";
-            context
-                .store
-                .call(move |db| db.execute(put_off, params![mark, now + wait]))
-                .await?;
+                Err(SendError::Refused(_)) => {
+                    let until = now + REFUSED_RETRY;
+                    context
+                        .store
+                        .call(move |db| put_off_mark(db, &mark, until))
+                        .await?;
+                }
+                Err(_) => {}
+            }
             return sent.map_err(Into::into);
         }
         Ok(())
