@@ -328,7 +328,7 @@ impl Outbound {
         })
     }
 
-    /// An officer notice that may have to be changed later. Returns its ID, or `None` in
+    /// An officer notice that must not come twice, or may have to be changed later. Returns its ID, or `None` in
     /// practice mode. If Discord's answer is lost, trying again within a few minutes with the same
     /// `marker` does not post it twice.
     pub async fn officer_question(

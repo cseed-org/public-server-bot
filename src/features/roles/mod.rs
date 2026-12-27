@@ -39,6 +39,9 @@ pub const MIGRATIONS: &[&str] = &[include_str!("0001_requests.sql")];
 
 /// How far `role_log` was shown to officers.
 const ROLE_LOG_SHOWN: &str = "role-log-shown";
+/// How far the message goes that was last tried, and when it was first tried.
+const ROLE_LOG_TRIED: &str = "role-log-tried";
+const ROLE_LOG_TRIED_AT: &str = "role-log-tried-at";
 
 const TICK: Duration = Duration::from_secs(60);
 const LAUNCHPAD_EVERY: i64 = 10 * 60;
@@ -460,11 +463,27 @@ impl Roles {
             .iter()
             .position(|entry| entry.status == "started" && now - entry.at < CHANGE_SECONDS);
         entries.truncate(running.unwrap_or(entries.len()));
+        // Discord may already have the message that was last tried. Try exactly that one again:
+        // with more in it, it would either come twice or, taken for the old one, lose the rest.
+        let tried = state::number(store, ROLE_LOG_TRIED).await?.unwrap_or(0);
+        let again = entries.iter().filter(|entry| entry.id <= tried).count();
+        if again > 0 {
+            entries.truncate(again);
+        }
         let Some(last) = entries.last() else {
             return Ok(());
         };
+        let first_try = match state::number(store, ROLE_LOG_TRIED_AT).await? {
+            Some(at) if again > 0 => at,
+            _ => {
+                let numbers = vec![(ROLE_LOG_TRIED, last.id), (ROLE_LOG_TRIED_AT, now)];
+                state::set_numbers(store, numbers).await?;
+                now
+            }
+        };
         let message = messages::role_changes(&entries);
-        let sent = context.outbound.officer_notice(&message).await;
+        let marker = LOG_NONCE | number(first_try, shown);
+        let sent = context.outbound.officer_question(&message, marker).await;
         self.signals.note(Service::Discord, &sent);
         if sent.is_ok() {
             state::set_numbers(store, vec![(ROLE_LOG_SHOWN, last.id)]).await?;
@@ -476,5 +495,13 @@ impl Roles {
 /// The same for every try at showing this request, and different for a request that gets the same
 /// number after the database was replaced.
 fn nonce(request: &Request) -> u64 {
-    (request.created_at.cast_unsigned() << 20) | (request.id.cast_unsigned() & 0xf_ffff)
+    number(request.created_at, request.id)
+}
+
+/// Keeps the nonces of role log messages apart from those of requests.
+const LOG_NONCE: u64 = 1 << 52;
+
+/// One number, below [`LOG_NONCE`], from a time and an ID.
+fn number(at: i64, id: i64) -> u64 {
+    (at.cast_unsigned() << 20) | (id.cast_unsigned() & 0xf_ffff)
 }

@@ -898,11 +898,12 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
         "UPDATE roles_requests SET officer_id = NULL WHERE officer_id = ?1",
         [person],
     )?;
-    // Ids of deleted rows at the end of role_log are used again: they must count as not shown.
+    // Ids of deleted rows at the end of role_log are used again: they must count as neither
+    // shown nor tried.
     transaction.execute(
         "UPDATE roles_state SET value = min(value, (SELECT coalesce(max(id), 0) FROM role_log))
-         WHERE name = ?1",
-        [super::ROLE_LOG_SHOWN],
+         WHERE name IN (?1, ?2)",
+        [super::ROLE_LOG_SHOWN, super::ROLE_LOG_TRIED],
     )?;
     Ok(forgotten)
 }

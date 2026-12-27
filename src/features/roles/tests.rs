@@ -2948,6 +2948,89 @@ async fn an_unsaved_decision_claims_only_what_is_true() {
     }
 }
 
+/// How often Discord posted a role log message that names each of these people.
+fn logged<const N: usize>(quirks: &Quirks, people: [u64; N]) -> [usize; N] {
+    let posted = quirks.posted.lock().unwrap();
+    people.map(|person| {
+        let line = format!("<@{person}> got");
+        posted.iter().filter(|text| text.contains(&line)).count()
+    })
+}
+
+async fn gives_role(rig: &Rig, person: u64) {
+    let change = RoleChange {
+        member: Id::new(person),
+        role: Id::new(MEMBER),
+        action: RoleAction::Add,
+        reason: "synthetic",
+    };
+    let sent = rig.fakes.context.outbound.change_role(change).await;
+    assert_eq!(sent, Ok(Sent::Yes));
+}
+
+#[tokio::test]
+async fn the_role_log_is_posted_once_and_misses_nothing() {
+    // The bot stops, or cannot save, right after Discord posted the message.
+    const NOT_NOTED: &str = "CREATE TRIGGER stopped BEFORE INSERT ON roles_state
+        WHEN NEW.name = 'role-log-shown' BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+    for answer_lost in [true, false] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::None);
+        // The first request and the first change in the same second are not taken for one.
+        rig.join(PERSON, &[]);
+        let ask = press_by(PERSON, &[], "help:asked");
+        rig.press(&ask).await.unwrap();
+        gives_role(&rig, 1).await;
+        if answer_lost {
+            quirks.set(Fault::AnswerLost);
+        } else {
+            rig.sql(|db| db.execute_batch(NOT_NOTED)).await;
+        }
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [1]), [1]);
+
+        let rig = rig.restart(200, builders([])).await;
+        quirks.set(Fault::None);
+        rig.sql(|db| db.execute_batch("DROP TRIGGER IF EXISTS stopped"))
+            .await;
+        // Not part of the message that Discord already has.
+        gives_role(&rig, 2).await;
+        rig.minutes(2).await;
+        gives_role(&rig, 3).await;
+        rig.tick().await;
+        assert_eq!(logged(&quirks, [1, 2, 3]), [1; 3], "{answer_lost}");
+        rig.minutes(5).await;
+        assert_eq!(logged(&quirks, [1, 2, 3]), [1; 3], "{answer_lost}");
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_between_two_tries_loses_no_role_change() {
+    let mut rig = Rig::new(builders([])).await;
+    let quirks = quirks(&mut rig, Fault::None);
+    for person in [1, 2] {
+        gives_role(&rig, person).await;
+    }
+    quirks.set(Fault::AnswerLost);
+    rig.tick().await;
+    quirks.set(Fault::None);
+    // The next change gets the number of the one that is deleted.
+    rig.press(&officer("forget:2")).await.unwrap();
+    gives_role(&rig, 3).await;
+    rig.minutes(2).await;
+    assert_eq!(logged(&quirks, [1, 2, 3]), [1; 3]);
+
+    // The same with everything that was tried.
+    gives_role(&rig, 4).await;
+    quirks.set(Fault::AnswerLost);
+    rig.minutes(1).await;
+    quirks.set(Fault::None);
+    rig.press(&officer("forget:4")).await.unwrap();
+    gives_role(&rig, 5).await;
+    rig.minutes(2).await;
+    assert_eq!(logged(&quirks, [4, 5]), [1; 2]);
+}
+
 // Registration.
 
 const GOOD: [(&str, &str); 5] = [
