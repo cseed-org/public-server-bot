@@ -5,9 +5,9 @@ use crate::{
     error::SendError,
     features::OFFICER_PERMISSIONS,
     outbound::{
-        ChannelHistory, ChannelMessages, DirectMessages, HISTORY_LIMIT, InteractionReplies,
-        OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges,
-        ServerMembers, check_private,
+        ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
+        InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction, RoleChange,
+        RoleChanges, ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -287,7 +287,7 @@ impl ChannelHistory for Rest {
         &self,
         channel: Id<ChannelMarker>,
         message: Id<MessageMarker>,
-    ) -> Boxed<'_, Result<Vec<SecretString>, SendError>> {
+    ) -> Boxed<'_, Result<Vec<Earlier>, SendError>> {
         Box::pin(async move {
             let messages = self
                 .client
@@ -307,7 +307,10 @@ impl ChannelHistory for Rest {
                         && message.webhook_id.is_none()
                         && matches!(message.kind, MessageType::Regular | MessageType::Reply)
                 })
-                .map(|message| message.content.into())
+                .map(|message| Earlier {
+                    at: message.timestamp.as_secs(),
+                    text: message.content.into(),
+                })
                 .collect())
         })
     }

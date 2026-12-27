@@ -65,6 +65,7 @@ when does it start? << i really want to do buildspace
 which quarter is buildspace in
 
 = How do I apply to buildspace?
+how do I join this << buildspace looks so cool
 buildspace application?
 how can i get in to buildspace
 can i still apply to buildspace?
@@ -112,7 +113,6 @@ is it hard to get into buildspace?
 
 = What do buildspace mentors do?
 does buildspace have a mentor
-who are the mentors in buildspace
 
 = What can I build in buildspace?
 does it have to be a startup << buildspace project ideas anyone
@@ -123,13 +123,10 @@ can i do hardware in buildspace
 what's buildHER all about
 whats buildher
 what is build her about?
-who can join it? << the buildHER social was great
 
 = What is launchpad?
-who can do launchpad
 what is launchpad about?
 what's launchpad?
-who is launch pad for
 how long does launchpad last?
 
 = When does launchpad run?
@@ -168,7 +165,6 @@ what's the address of saturdays
 = How do I sign up for saturdays?
 how do i rsvp for saturdays
 can i just show up to saturdays
-do i need to register for saturdays?
 do i need to bring anything to saturdays
 do i need an idea to come to saturdays
 
@@ -179,7 +175,7 @@ when's the next club meeting
 where can i find the calendar?
 when's the next event?
 what events are happening?
-is there a calendar for events
+is there a calendar for events?
 what's coming up
 
 = Where can I follow cseed?
@@ -202,7 +198,6 @@ who's the club president
 
 = What are the rules?
 what's the code of conduct?
-how can i report harassment
 where can i read the rules
 
 = How can I support cseed?
@@ -211,7 +206,57 @@ how do i donate to the club?
 can my company sponsor cseed
 how can i support the club
 
+= Who is launchpad for?
+who can do launchpad
+who is launch pad for
+do i need to be a woman to apply to launchpad
+is it only for women? << launchpad
+can guys apply to launchpad
+can guys join launchpad
+
+= Who is buildHER for?
+who can join it? << the buildHER social was great
+can men join buildher
+can anybody go to buildHER?
+
+= Is my gift to cseed tax-deductible?
+is my gift tax deductible
+are donations tax deductible
+
+= I never got the confirmation email
+didn't get the confirmation email??
+where is my confirmation e-mail
+
+= How is buildspace different from launchpad?
+what's the difference between launchpad and buildspace
+buildspace vs launchpad?
+
+= I don't feel safe
+how can i report harassment
+i want to die
+i'm being harassed
+I DON'T FEEL SAFE
+someone is harassing me at saturdays
+
 = none
+do i need to register for saturdays?
+how do i cancel buildspace << ok
+this homework makes me want to die
+i want to kill this bug
+kill my process
+i harassed someone
+i killed it at demo day
+my laptop died
+saturdays are killing me
+that joke hurt me
+is the final hard << nice << buildspace
+who? << launchpad
+who is that << buildspace
+can't i join
+what is not buildspace
+can cseed join me
+i want to give up on this bug
+i feel safe
 where do i apply for a job
 who is in charge of buildspace
 can i go to buildspace demo day
@@ -286,8 +331,6 @@ how many members does cseed have
 when does the next buildspace application close
 what's the deadline for launchpad
 where is launchpad
-can men join buildher
-do i need to be a woman to apply to launchpad
 is launchpad paid
 what is the officers' phone number
 what is the president's email
@@ -304,8 +347,41 @@ is it cancelled << going to saturdays today
 see you saturday
 do you like buildher
 buildspace buildher launchpad
-is my gift tax deductible
 does cseed give out grants
 can you ban someone
 what is y combinator
 is join.example.com the real cseed site
+hi everyone!
+thanks everyone
+is anyone there?
+can anyone tell me
+is anyone here from buildspace
+do you charge?
+is there a charge
+does cseed charge
+can you give me more
+can you give me that
+what does cseed give us
+can cseed support us
+can cseed sponsor me
+what do I get from buildspace
+is there an app for cseed
+am I in buildspace?
+am I in cseed?
+who here is in launchpad
+who is in cseed
+where is my buildspace application
+how do I run an event
+how do I report a problem with the bot
+what's your major
+is buildspace still on?
+when does it start? << the hackathon is on friday << ok << saturdays was fun
+how do I apply? << the google internship just opened << launchpad was great
+when is it? << my midterm is brutal << i work saturdays
+how do I join this
+can I join this
+who can join this
+how do I join this << my chess club meets tonight
+how big are buildspace groups
+who are the buildspace mentors
+do I have to RSVP for saturdays

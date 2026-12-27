@@ -2,19 +2,44 @@
 
 use std::collections::BTreeSet;
 
-/// Words that never change what a question asks. Anything that could, such as "not", "last" or
-/// "free", must stay out: a word that is not here has to be in the wording for it to match.
+/// Words that cannot change what a question asks: articles, greetings, and the forms of "be" and
+/// "do" that only build the sentence. Anything else must be in the wording, even "I", "my" or
+/// "in": "am I in cseed?" is not "what is cseed?".
 const FILLER: &[&str] = &[
-    "a", "about", "am", "an", "and", "are", "at", "be", "bot", "can", "could", "do", "does",
-    "even", "exactly", "for", "from", "guys", "hello", "here", "hey", "hi", "how", "i", "id", "im",
-    "in", "into", "is", "it", "its", "just", "know", "me", "more", "my", "of", "on", "our",
-    "please", "pls", "plz", "really", "so", "some", "tell", "thank", "thanks", "that", "the",
-    "there", "this", "to", "u", "ur", "us", "wanna", "want", "we", "what", "whats", "which",
-    "will", "with", "would", "yo", "you", "your",
+    "a", "an", "are", "be", "do", "does", "even", "exactly", "hello", "hey", "hi", "is", "please",
+    "pls", "plz", "really", "so", "thanks", "the", "thx", "yo",
 ];
 
-/// Words for something said earlier.
-const REFERENCES: &[&str] = &["it", "its", "that"];
+/// Ways to start or end a question that ask nothing themselves.
+const OPENERS: &[&str] = &[
+    "anybody know",
+    "anyone know",
+    "can anyone tell me",
+    "can someone tell me",
+    "can you tell me",
+    "could anyone tell me",
+    "could someone tell me",
+    "could you tell me",
+    "do you know",
+    "does anybody know",
+    "does anyone know",
+    "i have a question",
+    "i was wondering",
+    "just wondering",
+    "quick question",
+    "thank you",
+];
+
+/// Words for something said earlier, as in "how do I join this?".
+const REFERENCES: &[&str] = &[
+    "it", "its", "that", "them", "these", "they", "this", "those",
+];
+
+/// All that someone says when they add nothing to a conversation.
+const SMALL_TALK: &[&str] = &[
+    "cool", "haha", "lmao", "lol", "nice", "oh", "ok", "okay", "omg", "same", "true", "wow",
+    "yeah", "yep", "yes",
+];
 
 /// How to read words, from the knowledge file.
 #[derive(Debug, Default)]
@@ -52,13 +77,6 @@ impl Vocabulary {
         }
     }
 
-    /// Whether the text may be about something that was said earlier, as in "who can join it?".
-    pub(super) fn refers_back(&self, text: &str) -> bool {
-        self.split(text)
-            .iter()
-            .any(|word| REFERENCES.contains(&word.as_str()))
-    }
-
     /// The words that matter, in the form that wordings use.
     pub(super) fn words(&self, text: &str) -> BTreeSet<String> {
         let split = self.split(text);
@@ -66,7 +84,10 @@ impl Vocabulary {
         let mut rest = split.as_slice();
         while let Some((first, after)) = rest.split_first() {
             let same = self.same.iter().find(|(other, _)| rest.starts_with(other));
-            if let Some((other, word)) = same {
+            let opener = OPENERS.iter().find_map(|opener| skip(rest, opener));
+            if let Some(after) = opener {
+                rest = after;
+            } else if let Some((other, word)) = same {
                 words.insert(word.clone());
                 rest = rest.get(other.len()..).unwrap_or_default();
             } else {
@@ -78,6 +99,51 @@ impl Vocabulary {
         }
         words
     }
+
+    /// Everything outside an entry that decides which questions match these words. Approval
+    /// covers it too.
+    pub(super) fn rules<'a>(
+        &'a self,
+        words: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = String> + 'a {
+        let lists = [FILLER, OPENERS, REFERENCES].map(|list| list.join(","));
+        let same = self.same.iter().filter(|(_, word)| words.contains(word));
+        let mut same: Vec<_> = same
+            .map(|(other, word)| format!("{word}:{}", other.join(" ")))
+            .collect();
+        same.sort();
+        lists.into_iter().chain(same)
+    }
+}
+
+/// What comes after this phrase, if the words start with it.
+fn skip<'a>(words: &'a [String], phrase: &str) -> Option<&'a [String]> {
+    let mut rest = words;
+    for word in phrase.split(' ') {
+        let (first, after) = rest.split_first()?;
+        if first != word {
+            return None;
+        }
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Without the words for something said earlier, and whether there were any.
+pub(super) fn without_references(words: &BTreeSet<String>) -> (BTreeSet<String>, bool) {
+    let reference = |word: &&String| REFERENCES.contains(&word.as_str());
+    let kept: BTreeSet<_> = words
+        .iter()
+        .filter(|word| !reference(word))
+        .cloned()
+        .collect();
+    let referred = kept.len() < words.len();
+    (kept, referred)
+}
+
+/// Whether a message leaves the conversation where it was, like "ok" or a smiley.
+pub(super) fn is_small_talk(words: &BTreeSet<String>) -> bool {
+    words.iter().all(|word| SMALL_TALK.contains(&word.as_str()))
 }
 
 /// Leaves out mentions of people, such as `<@100>`. Mentions of roles and channels stay, as
@@ -120,7 +186,15 @@ mod tests {
 
     #[test]
     fn filler_and_mentions_of_people_are_left_out() {
-        assert_eq!(words("<@100> hey, how do I join?"), ["join"]);
+        assert_eq!(
+            words("<@100> hey, how do I join, please?"),
+            ["how", "i", "join"]
+        );
+        assert_eq!(
+            words("Does anyone know what it is? Thank you!"),
+            ["it", "what"]
+        );
+        assert_eq!(words("thank"), ["thank"]);
         assert_eq!(words("<@!100>join<@400>"), ["join"]);
         assert_eq!(words("<@100>"), Vec::<String>::new());
     }
@@ -129,8 +203,13 @@ mod tests {
     fn words_that_change_a_question_stay() {
         assert_eq!(
             words("why can't I not join"),
-            ["cant", "join", "not", "why"]
+            ["cant", "i", "join", "not", "why"]
         );
+        for text in [
+            "guys", "my", "am", "bot", "in", "from", "here", "me", "us", "you",
+        ] {
+            assert_eq!(words(text).len(), 1, "{text}");
+        }
         assert_eq!(
             words("join <@&7> <#8> https://x.example"),
             ["7", "8", "example", "http", "join", "x"]
@@ -141,7 +220,7 @@ mod tests {
 
     #[test]
     fn plurals_and_other_ways_to_say_a_word_are_joined() {
-        assert_eq!(words("sign up for the clubs"), ["cseed", "join"]);
+        assert_eq!(words("sign up for the clubs"), ["cseed", "for", "join"]);
         assert_eq!(words("up sign"), ["sign", "up"]);
         assert_eq!(
             words("When's class? bus thesis"),

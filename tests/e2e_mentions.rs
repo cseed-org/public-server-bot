@@ -1,7 +1,10 @@
 //! Journeys of an @mention through the whole bot.
 
 use public_server_bot::{
-    features::mentions::{Mentions, PER_HOUR, knowledge::Knowledge},
+    features::mentions::{
+        Mentions, PER_HOUR,
+        knowledge::{Knowledge, approve},
+    },
     testing::{
         BOT, CHANNEL, PERSON,
         app::{Setup, TestApp, channel_line},
@@ -48,7 +51,7 @@ fn setup(read_earlier: bool) -> Setup {
         features: vec![Arc::new(Mentions {
             channels: [Id::new(CHANNEL)].into(),
             read_earlier,
-            knowledge: Knowledge::parse(ANSWERS).unwrap(),
+            knowledge: Knowledge::parse(&approve(ANSWERS)).unwrap(),
         })],
         ..Setup::default()
     }
@@ -57,6 +60,8 @@ fn setup(read_earlier: bool) -> Setup {
 fn said(id: u64, text: &str, mentions: &[u64]) -> Value {
     let mut said = message(text, mentions);
     said["id"] = json!(id.to_string());
+    // A minute before the test's clock starts, in 2027.
+    said["timestamp"] = json!("2027-01-15T07:59:00.000000+00:00");
     said
 }
 
@@ -115,10 +120,14 @@ async fn a_mention_is_answered_and_other_messages_are_left_alone() {
 #[tokio::test]
 async fn an_unclear_mention_reads_at_most_ten_earlier_messages() {
     let mut app = TestApp::start(setup(true)).await;
-    // The answer is only in the eleventh, so a bot that used it would be wrong.
-    let mut earlier: Vec<_> = (0..15)
-        .map(|index| said(590 - index, PRIVATE, &[]))
-        .collect();
+    // The program is only in the eleventh, so a bot that used it would be wrong. The others are
+    // from bots, which do not count.
+    let from_bot = |index: u64| {
+        let mut said = said(590 - index, "alpha private-words", &[]);
+        said["author"] = user(401, true);
+        said
+    };
+    let mut earlier: Vec<_> = (0..15).map(from_bot).collect();
     earlier[10] = said(580, "beta", &[]);
     app.discord.answer(history(&earlier));
     app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
@@ -148,6 +157,21 @@ async fn an_unclear_mention_reads_at_most_ten_earlier_messages() {
         );
     }
     app.assert_private(&[PRIVATE, "when does"]);
+}
+
+/// The conversation is what was said just now.
+#[tokio::test]
+async fn an_old_message_is_not_the_conversation() {
+    let mut app = TestApp::start(setup(true)).await;
+    let mut old = said(590, "beta private-words", &[]);
+    old["timestamp"] = json!("2027-01-15T07:49:00.000000+00:00");
+    app.discord.answer(history(&[old]));
+    app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
+        .await;
+    app.stop().await;
+    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert_eq!(app.history_reads().len(), 1);
+    app.assert_private(&[PRIVATE]);
 }
 
 /// The check for private text proves something only if each outcome was really logged.

@@ -489,8 +489,13 @@ async fn at_most_ten_earlier_messages_are_read_and_bots_are_skipped() {
     messages[5]["message_snapshots"] = json!([{"message": message("nested", &[])}]);
     let server = FakeHttp::start(vec![("GET", 200, json!(messages))]).await;
     let earlier = rest(&server).before(Id::new(CHANNEL), Id::new(500)).await;
-    let texts: Vec<_> = earlier.unwrap();
-    let texts: Vec<_> = texts.iter().map(ExposeSecret::expose_secret).collect();
+    let earlier = earlier.unwrap();
+    // 2026-01-01, the time of every test message.
+    assert!(earlier.iter().all(|message| message.at == 1_767_225_600));
+    let texts: Vec<_> = earlier
+        .iter()
+        .map(|message| message.text.expose_secret())
+        .collect();
     let expected = [490, 486, 485, 484, 483, 482, 481].map(|id| format!("text {id}"));
     assert_eq!(texts, expected);
 

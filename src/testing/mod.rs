@@ -17,9 +17,9 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        ChannelHistory, ChannelMessages, DirectMessages, HISTORY_LIMIT, InteractionReplies, Mail,
-        MailSender, MemberLookup, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges,
-        Senders, ServerMembers, check_private,
+        ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
+        InteractionReplies, Mail, MailSender, MemberLookup, OfficerNotices, Outbound, Outgoing,
+        RoleChange, RoleChanges, Senders, ServerMembers, check_private,
     },
     store::Store,
 };
@@ -120,7 +120,7 @@ pub struct FakeWorld {
     /// The people in the server.
     pub members: Mutex<BTreeMap<Id<UserMarker>, Member>>,
     /// What people wrote before any message, newest first.
-    pub earlier: Mutex<Vec<String>>,
+    pub earlier: Mutex<Vec<(i64, String)>>,
     /// Every request for earlier messages: the channel, and the message they come before.
     pub history_requests: Mutex<Vec<(Id<ChannelMarker>, Id<MessageMarker>)>>,
 }
@@ -183,14 +183,18 @@ impl ChannelHistory for FakeWorld {
         &self,
         channel: Id<ChannelMarker>,
         message: Id<MessageMarker>,
-    ) -> Boxed<'_, Result<Vec<SecretString>, SendError>> {
+    ) -> Boxed<'_, Result<Vec<Earlier>, SendError>> {
         self.history_requests
             .lock()
             .unwrap()
             .push((channel, message));
         let earlier = self.earlier.lock().unwrap();
-        let texts = earlier.iter().take(HISTORY_LIMIT.into());
-        self.answer(texts.map(|text| text.as_str().into()).collect())
+        let earlier = earlier.iter().take(HISTORY_LIMIT.into());
+        let earlier = earlier.map(|(at, text)| Earlier {
+            at: *at,
+            text: text.as_str().into(),
+        });
+        self.answer(earlier.collect())
     }
 }
 

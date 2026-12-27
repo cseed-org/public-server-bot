@@ -1,7 +1,8 @@
 //! Answers direct @mentions with text that officers wrote, from `knowledge/cseed.md`.
 //!
 //! There is no AI and no outside service. Nothing that members write is stored, logged or
-//! repeated: it only decides which of the officers' answers is sent.
+//! repeated: it only decides which of the officers' answers is sent. `docs/mentions.md` explains
+//! the settings and how officers approve an answer.
 
 pub mod knowledge;
 mod limits;
@@ -29,6 +30,8 @@ pub const ANSWERS: &str = include_str!("../../../knowledge/cseed.md");
 const CHANNELS: &str = "MENTIONS_CHANNEL_IDS";
 const READ_EARLIER: &str = "MENTIONS_READ_EARLIER";
 
+/// Earlier messages count only if they are this new, in seconds.
+const RECENT: i64 = 10 * 60;
 const CLEANUP: Duration = Duration::from_secs(60 * 60);
 
 /// Without `MENTIONS_CHANNEL_IDS`, the bot answers nowhere and does not ask for messages.
@@ -64,7 +67,7 @@ fn register_with(answers: &str, reader: &mut Reader<'_>, registry: &mut Registry
         reader.problem(
             CHANNELS,
             "can be set only after officers approve \"No clear answer\" and \
-             \"Too many questions\" in knowledge/cseed.md",
+             \"Too many questions\", as they are now, in knowledge/cseed.md",
         );
         return;
     }
@@ -112,23 +115,27 @@ impl Mentions {
             let history = context.history.before(mention.channel, mention.message);
             match history.await {
                 Ok(earlier) => {
-                    found = self.knowledge.look_up_after(&mention.text, &earlier);
+                    let since = context.clock.now() - RECENT;
+                    let recent = earlier
+                        .into_iter()
+                        .take_while(|message| message.at >= since);
+                    let recent: Vec<_> = recent.map(|message| message.text).collect();
+                    found = self.knowledge.look_up_after(&mention.text, &recent);
                 }
                 Err(error) => tracing::warn!("earlier messages could not be read: {error}"),
             }
         }
-        let Lookup::Clear(found) = found else {
+        let Lookup::Clear(entry) = found else {
             tracing::info!("no answer is clear");
             return &self.knowledge.no_answer;
         };
-        let line = found.entry.line;
-        let confidence = found.confidence;
-        if !found.entry.approved {
-            tracing::info!(line, confidence, "the answer is still a draft");
+        let line = entry.line;
+        if !entry.approved {
+            tracing::info!(line, "the answer is still a draft");
             return &self.knowledge.no_answer;
         }
-        tracing::info!(line, confidence, "found an answer");
-        found.entry
+        tracing::info!(line, "found an answer");
+        entry
     }
 }
 
@@ -160,6 +167,12 @@ impl Feature for Mentions {
         let approved = entries.iter().filter(|entry| entry.approved).count();
         let drafts = entries.len() - approved;
         tracing::info!(approved, drafts, "answers for mentions are ready");
+        for (line, _) in self.knowledge.stale() {
+            tracing::warn!(
+                line,
+                "this approval is for another text; it counts as a draft"
+            );
+        }
         let (store, clock) = (context.store.clone(), context.clock.clone());
         vec![Box::pin(async move {
             loop {
@@ -176,7 +189,7 @@ impl Feature for Mentions {
 mod tests {
     use super::*;
 
-    const APPROVED: &str = "\
+    const ANSWERS_HERE: &str = "\
 ## No clear answer
 Status: approved
 Answer:
@@ -192,6 +205,10 @@ Status: approved
 Answer:
 Alpha.
 ";
+
+    fn approved() -> String {
+        knowledge::approve(ANSWERS_HERE)
+    }
 
     /// Returns the problems, and the intents of the registered feature.
     fn register(answers: &str, settings: &[(&str, &str)]) -> (String, Option<Intents>) {
@@ -209,28 +226,32 @@ Alpha.
     #[test]
     fn it_is_off_until_channels_are_set() {
         let none = "invalid settings:";
-        assert_eq!(register(APPROVED, &[]), (none.into(), None));
+        assert_eq!(register(&approved(), &[]), (none.into(), None));
         assert_eq!(
-            register(APPROVED, &[(CHANNELS, "300, 301"), (READ_EARLIER, "true")]),
+            register(
+                &approved(),
+                &[(CHANNELS, "300, 301"), (READ_EARLIER, "true")]
+            ),
             (none.into(), Some(Intents::GUILD_MESSAGES))
         );
     }
 
     #[test]
     fn bad_settings_and_a_bad_file_are_reported() {
+        let approved = approved();
         for (answers, settings, expected) in [
             (
-                APPROVED,
+                approved.as_str(),
                 vec![(CHANNELS, "300,x")],
                 "MENTIONS_CHANNEL_IDS must be",
             ),
             (
-                APPROVED,
+                approved.as_str(),
                 vec![(CHANNELS, "0")],
                 "MENTIONS_CHANNEL_IDS must be",
             ),
             (
-                APPROVED,
+                approved.as_str(),
                 vec![(READ_EARLIER, "yes")],
                 "MENTIONS_READ_EARLIER must",
             ),
@@ -240,17 +261,48 @@ Alpha.
             assert!(problems.contains(expected), "{problems}");
             assert_eq!(intents, None);
         }
-        let draft = APPROVED.replacen("approved", "draft", 1);
-        let (problems, intents) = register(&draft, &[(CHANNELS, "300")]);
-        assert!(problems.contains("officers approve"), "{problems}");
-        assert_eq!(intents, None);
-        assert_eq!(register(&draft, &[]).0, "invalid settings:");
     }
 
+    /// Nothing looks at the status of these two when they are sent, so this is what keeps an
+    /// unapproved one from being sent.
     #[test]
-    fn the_shipped_answers_are_valid() {
-        if let Err(mistake) = Knowledge::parse(ANSWERS) {
-            panic!("knowledge/cseed.md {mistake}");
+    fn both_fixed_replies_must_be_approved() {
+        let approved = approved();
+        for heading in ["No clear answer", "Too many questions"] {
+            let (before, after) = approved.split_once(heading).unwrap();
+            let (_, rest) = after.split_once("Answer:").unwrap();
+            let draft = format!("{before}{heading}\nStatus: draft\nAnswer:{rest}");
+            let changed = format!(
+                "{before}{heading}{}",
+                after.replacen("Answer:\n", "Answer:\nNo. ", 1)
+            );
+            for answers in [draft, changed] {
+                let (problems, intents) = register(&answers, &[(CHANNELS, "300")]);
+                assert!(
+                    problems.contains("officers approve"),
+                    "{heading}: {problems}"
+                );
+                assert_eq!(intents, None);
+                assert_eq!(register(&answers, &[]).0, "invalid settings:");
+            }
         }
+    }
+
+    /// If this fails after a change to the file, an officer must read the entry again.
+    #[test]
+    fn the_shipped_answers_are_valid_and_approvals_fit_their_text() {
+        let knowledge = match Knowledge::parse(ANSWERS) {
+            Ok(knowledge) => knowledge,
+            Err(mistake) => panic!("knowledge/cseed.md {mistake}"),
+        };
+        let stale = knowledge.stale();
+        let stale: String = stale
+            .map(|(line, status)| format!("line {line}: {status}\n"))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "knowledge/cseed.md approves something other than these entries say now. Read each \
+             one, then replace its status with this line:\n{stale}"
+        );
     }
 }

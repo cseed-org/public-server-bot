@@ -1,21 +1,24 @@
 //! The officers' answers: reads and checks the file, and picks the answer to a question.
 //!
-//! A question gets an answer only when every word that matters in it is also in one of the
-//! entry's wordings. The confidence is how much of that wording the question covers. Rare words
-//! count more: missing "idea" matters, missing a word that many entries share hardly does.
+//! A question gets an answer only when it has exactly the words of one of the entry's wordings,
+//! apart from small words, plurals and the "Same words". There is no partial match, so a question
+//! that nobody expected is refused instead of guessed.
 
-use super::words::Vocabulary;
+use super::words::{Vocabulary, is_small_talk, without_references};
 use secrecy::{ExposeSecret as _, SecretString};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
-/// The least confidence that gives an answer, from 0 to 1. At 0.75, "where is launchpad?" got the
-/// answer to "where do I apply for launchpad?".
-pub const THRESHOLD: f64 = 0.85;
 /// Discord allows 2000 characters.
 const LONGEST_ANSWER: usize = 1500;
+/// The most wordings that one line can stand for, so that people can still check it.
+const MOST_CHOICES: usize = 100;
+/// How many of the last messages can say what the conversation is about.
+const CLOSE_BY: usize = 2;
+/// "Do I need an idea?" becomes "Do I need an idea for buildspace?".
+const BEFORE_TOPIC: [&str; 5] = ["at", "for", "in", "of", "to"];
 
 const SAME_WORDS: &str = "Same words";
 const NO_ANSWER: &str = "No clear answer";
@@ -28,12 +31,16 @@ pub struct Entry {
     /// Where it is in the file. The logs name only this, because the question can be close to
     /// what someone wrote.
     pub line: usize,
-    /// Whether officers approved it. A draft is never posted.
+    /// Whether officers approved exactly this text and these wordings. Nothing else is posted.
     pub approved: bool,
+    /// The status that approves the entry as it is now.
+    pub approval: String,
+    /// The status says approved, but not for this text.
+    stale: bool,
+    status_line: usize,
     /// The program it is about. The question or the conversation must name it.
     pub topic: Option<String>,
     pub answer: String,
-    wordings: Vec<BTreeSet<String>>,
 }
 
 #[derive(Debug)]
@@ -44,20 +51,13 @@ pub struct Knowledge {
     /// Sent once to someone who asks too often.
     pub too_many: Entry,
     vocabulary: Vocabulary,
-    /// How many entries use each word.
-    uses: BTreeMap<String, u32>,
-}
-
-/// Why an entry was picked.
-#[derive(Clone, Copy, Debug)]
-pub struct Match<'a> {
-    pub entry: &'a Entry,
-    pub confidence: f64,
+    /// The words of every wording, and the position of its entry. No two entries share one.
+    wordings: BTreeMap<BTreeSet<String>, usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Lookup<'a> {
-    Clear(Match<'a>),
+    Clear(&'a Entry),
     /// It would be clear if the conversation named a program.
     NeedsTopic,
     Unclear,
@@ -78,11 +78,18 @@ impl fmt::Display for Mistake {
 
 impl std::error::Error for Mistake {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status<'a> {
+    Draft,
+    /// With the hash of what was approved.
+    Approved(&'a str),
+}
+
 /// A `## ` heading and what is under it, with line numbers.
 struct Section<'a> {
     line: usize,
     heading: &'a str,
-    status: Option<bool>,
+    status: Option<(usize, Status<'a>)>,
     topic: Option<&'a str>,
     /// The lines that start with `- `.
     items: Vec<(usize, &'a str)>,
@@ -115,12 +122,12 @@ fn sections(text: &str) -> Result<Vec<Section<'_>>, Mistake> {
             answer.push_str(content.trim_end());
             answer.push('\n');
         } else if let Some(status) = content.strip_prefix("Status:") {
-            let approved = match status.trim() {
-                "approved" => true,
-                "draft" => false,
+            let status = match status.trim().split_once(' ').unwrap_or((status.trim(), "")) {
+                ("draft", "") => Status::Draft,
+                ("approved", hash) => Status::Approved(hash),
                 _ => return Err(mistake(line, "the status must be draft or approved")),
             };
-            if section.status.replace(approved).is_some() {
+            if section.status.replace((line, status)).is_some() {
                 return Err(mistake(line, "there is already a status"));
             }
         } else if let Some(topic) = content.strip_prefix("Topic:") {
@@ -131,10 +138,10 @@ fn sections(text: &str) -> Result<Vec<Section<'_>>, Mistake> {
             section.items.push((line, item.trim()));
         } else if content.trim_end() == "Answer:" {
             section.answer = Some((line, String::new()));
-        } else if !content.trim().is_empty() {
+        } else if !content.trim().is_empty() && !content.starts_with("Note:") {
             return Err(mistake(
                 line,
-                "this is not a status, a topic, another wording or \"Answer:\"",
+                "this is not a status, a topic, a note, another wording or \"Answer:\"",
             ));
         }
     }
@@ -164,22 +171,87 @@ fn check_answer(line: usize, answer: &str) -> Result<String, Mistake> {
     Ok(answer.to_owned())
 }
 
-/// Checks what every section with an answer needs. The wordings are added later.
-fn entry(section: &Section<'_>) -> Result<Entry, Mistake> {
-    let approved = section
+/// Writes out each choice in brackets: "a [b | c]" is "a b" and "a c".
+fn choices(line: usize, wording: &str) -> Result<Vec<String>, Mistake> {
+    let format = mistake(
+        line,
+        "write choices as [one | other], without brackets inside",
+    );
+    let mut written = vec![String::new()];
+    let mut rest = wording;
+    while let Some((before, after)) = rest.split_once('[') {
+        let (inside, after) = after.split_once(']').ok_or(format)?;
+        let choices: Vec<_> = inside.split('|').map(str::trim).collect();
+        if choices.len() < 2 || choices.contains(&"") || inside.contains('[') {
+            return Err(format);
+        }
+        written = written
+            .iter()
+            .flat_map(|start| choices.iter().map(move |choice| (start, choice)))
+            .map(|(start, choice)| format!("{start}{before}{choice}"))
+            .collect();
+        if written.len() > MOST_CHOICES {
+            return Err(mistake(line, "this stands for more than 100 wordings"));
+        }
+        rest = after;
+    }
+    if rest.contains([']', '|']) {
+        return Err(format);
+    }
+    Ok(written.into_iter().map(|start| start + rest).collect())
+}
+
+/// A short name for exactly these texts. It finds changes, and is not a protection against
+/// someone who wants to hide one: they could also write the new name. (FNV-1a, 64 bits.)
+fn hash<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for text in texts {
+        // No text has this byte, so moving a word from one text to the next changes the hash.
+        for byte in text.bytes().chain([0xff]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// Checks what every section with an answer needs. Approval covers the wordings, given by their
+/// words, and the rules that decide what else matches them.
+fn entry(
+    section: &Section<'_>,
+    wordings: &BTreeSet<BTreeSet<String>>,
+    vocabulary: &Vocabulary,
+) -> Result<Entry, Mistake> {
+    let (status_line, status) = section
         .status
         .ok_or(mistake(section.line, "the status is missing"))?;
     let (line, answer) = section
         .answer
         .as_ref()
         .ok_or(mistake(section.line, "\"Answer:\" is missing"))?;
+    let answer = check_answer(*line, answer)?;
+    let topic = section.topic.map(str::to_lowercase);
+    let used: BTreeSet<_> = wordings.iter().flatten().cloned().collect();
+    let words = wordings.iter().map(|words| {
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        words.join(" ")
+    });
+    let rules: Vec<_> = if wordings.is_empty() {
+        Vec::new() // One of the fixed replies, which answers no question.
+    } else {
+        words.chain(vocabulary.rules(&used)).collect()
+    };
+    let parts = [section.heading, topic.as_deref().unwrap_or(""), &answer];
+    let hash = hash(parts.into_iter().chain(rules.iter().map(String::as_str)));
+    let approved = status == Status::Approved(&hash);
     Ok(Entry {
         question: section.heading.to_owned(),
         line: section.line,
         approved,
-        topic: section.topic.map(str::to_lowercase),
-        answer: check_answer(*line, answer)?,
-        wordings: Vec::new(),
+        approval: format!("Status: approved {hash}"),
+        stale: !approved && status != Status::Draft,
+        status_line,
+        topic,
+        answer,
     })
 }
 
@@ -199,7 +271,7 @@ fn fixed_reply(
             "this reply takes only a status and an answer",
         ));
     }
-    entry(&section)
+    entry(&section, &BTreeSet::new(), &Vocabulary::default())
 }
 
 fn vocabulary(sections: &mut Vec<Section<'_>>) -> Result<Vocabulary, Mistake> {
@@ -265,132 +337,135 @@ impl Knowledge {
         )?;
 
         let mut entries = Vec::new();
-        let mut owners: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
+        let mut wordings: BTreeMap<BTreeSet<String>, usize> = BTreeMap::new();
         for (index, section) in sections.iter().enumerate() {
-            let mut entry = entry(section)?;
-            let heading = (section.line, section.heading);
-            for (line, wording) in std::iter::once(heading).chain(section.items.iter().copied()) {
-                let words = vocabulary.words(wording);
+            let topic = section.topic.map(str::to_lowercase);
+            let mut own = BTreeSet::new();
+            let mut written = vec![(section.line, section.heading.to_owned())];
+            for (line, item) in &section.items {
+                written.extend(choices(*line, item)?.into_iter().map(|item| (*line, item)));
+            }
+            for (line, wording) in written {
+                let words = vocabulary.words(&wording);
                 if words.is_empty() {
                     return Err(mistake(line, "this wording has no words that matter"));
                 }
-                if entry
-                    .topic
-                    .as_ref()
-                    .is_some_and(|topic| !words.contains(topic))
-                {
+                if topic.as_ref().is_some_and(|topic| !words.contains(topic)) {
                     return Err(mistake(line, "this wording must name the topic"));
                 }
-                if *owners.entry(words.clone()).or_insert(index) != index {
+                if *wordings.entry(words.clone()).or_insert(index) != index {
                     return Err(mistake(
                         line,
                         "another question already has a wording with the same words",
                     ));
                 }
-                if !entry.wordings.contains(&words) {
-                    entry.wordings.push(words);
-                }
+                own.insert(words);
             }
-            entries.push(entry);
+            entries.push(entry(section, &own, &vocabulary)?);
         }
         if entries.is_empty() {
             return Err(mistake(1, "there are no questions"));
-        }
-
-        let mut uses = BTreeMap::new();
-        for entry in &entries {
-            let words: BTreeSet<_> = entry.wordings.iter().flatten().collect();
-            for word in words {
-                *uses.entry(word.clone()).or_default() += 1;
-            }
         }
         Ok(Self {
             entries,
             no_answer,
             too_many,
             vocabulary,
-            uses,
+            wordings,
         })
+    }
+
+    /// Entries whose status approves something other than what they say now. They count as
+    /// drafts. Gives the line of each status, and what it must say to approve the entry.
+    pub fn stale(&self) -> impl Iterator<Item = (usize, &str)> {
+        [&self.no_answer, &self.too_many]
+            .into_iter()
+            .chain(&self.entries)
+            .filter(|entry| entry.stale)
+            .map(|entry| (entry.status_line, entry.approval.as_str()))
     }
 
     /// Looks for the answer with the question alone.
     #[must_use]
     pub fn look_up(&self, question: &str) -> Lookup<'_> {
         let words = self.vocabulary.words(question);
-        let found = self.pick(&words).map_or(Lookup::Unclear, Lookup::Clear);
-        let helps = |topic: &String| self.pick(&with(&words, topic)).is_some();
-        // A greeting asks nothing, and a question that names a program needs no other.
-        let open = !words.is_empty() && self.topics_in(&words).next().is_none();
-        // "Who can join it?" looks clear, but "it" may be a program.
-        let settled = matches!(found, Lookup::Clear(_)) && !self.vocabulary.refers_back(question);
-        if open && !settled && self.vocabulary.topics.iter().any(helps) {
+        if let Some(entry) = self.pick(&words) {
+            return Lookup::Clear(entry);
+        }
+        // A question that names a program needs no other.
+        let named = self.topics_in(&words).next().is_some();
+        let helps = |topic: &String| self.pick_about(&words, topic).is_some();
+        if !named && self.vocabulary.topics.iter().any(helps) {
             Lookup::NeedsTopic
         } else {
-            found
+            Lookup::Unclear
         }
     }
 
     /// Looks again with the program that the conversation is about. Earlier messages, newest
-    /// first, give only that: the first one that names a program decides, if it names just one.
+    /// first, give only that. Only the last one counts, or the one before it if the last says
+    /// nothing, like "ok". It must name exactly one program.
     #[must_use]
     pub fn look_up_after(&self, question: &str, earlier: &[SecretString]) -> Lookup<'_> {
-        for message in earlier {
-            let said = self.vocabulary.words(message.expose_secret());
-            let mut topics = self.topics_in(&said);
-            let Some(topic) = topics.next() else { continue };
-            if topics.next().is_some() {
-                break;
-            }
-            let words = with(&self.vocabulary.words(question), topic);
-            return self.pick(&words).map_or(Lookup::Unclear, Lookup::Clear);
-        }
-        Lookup::Unclear
+        let said = earlier.iter().take(CLOSE_BY);
+        let mut said = said.map(|message| self.vocabulary.words(message.expose_secret()));
+        let Some(said) = said.find(|words| !is_small_talk(words)) else {
+            return Lookup::Unclear;
+        };
+        let mut topics = self.topics_in(&said);
+        let (Some(topic), None) = (topics.next(), topics.next()) else {
+            return Lookup::Unclear;
+        };
+        self.pick_about(&self.vocabulary.words(question), topic)
+            .map_or(Lookup::Unclear, Lookup::Clear)
     }
 
     fn topics_in<'a>(&'a self, words: &'a BTreeSet<String>) -> impl Iterator<Item = &'a String> {
         self.vocabulary.topics.intersection(words)
     }
 
-    /// The entry with every word of the question. If several reach the threshold, only one with
-    /// exactly the same words is clear, and no two entries have the same words.
-    fn pick(&self, words: &BTreeSet<String>) -> Option<Match<'_>> {
+    /// The entry that has a wording with exactly these words.
+    fn pick(&self, words: &BTreeSet<String>) -> Option<&Entry> {
+        self.entries.get(*self.wordings.get(words)?)
+    }
+
+    /// The entry for these words when they are about a program. Its name takes the place of a
+    /// word like "it". If there is none, the name is added, also after a word like "for", and
+    /// all that match must be the same entry.
+    fn pick_about(&self, words: &BTreeSet<String>, topic: &str) -> Option<&Entry> {
+        let (words, referred) = without_references(words);
+        // "@bot hi" and "@bot this" ask nothing.
         if words.is_empty() {
             return None;
         }
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|entry| entry.wordings.contains(words))
-        {
-            let confidence = 1.0;
-            return Some(Match { entry, confidence });
+        let about = with(&words, topic);
+        let mut found: BTreeSet<&usize> = BTreeSet::new();
+        found.extend(self.wordings.get(&about));
+        // "Who?" is not "who is buildspace for?".
+        if !referred && words.len() > 1 {
+            for word in BEFORE_TOPIC {
+                found.extend(self.wordings.get(&with(&about, word)));
+            }
         }
-        let mut close = self.entries.iter().filter_map(|entry| {
-            let named = entry
-                .topic
-                .as_ref()
-                .is_none_or(|topic| words.contains(topic));
-            let confidence = self.confidence(words, entry);
-            (named && confidence >= THRESHOLD).then_some(Match { entry, confidence })
-        });
-        let found = close.next()?;
-        close.next().is_none().then_some(found)
+        let index = found.pop_first()?;
+        self.entries.get(*index).filter(|_| found.is_empty())
     }
+}
 
-    fn confidence(&self, words: &BTreeSet<String>, entry: &Entry) -> f64 {
-        let weight = |words: &BTreeSet<String>| -> f64 {
-            words
-                .iter()
-                .map(|word| 1.0 / f64::from(self.uses.get(word).copied().unwrap_or(1)))
-                .sum()
-        };
-        entry
-            .wordings
-            .iter()
-            .filter(|wording| words.is_subset(wording))
-            .map(|wording| weight(words) / weight(wording))
-            .fold(0.0, f64::max)
+/// Approves every entry that says approved, as it is now, for tests with their own answers.
+///
+/// # Panics
+/// If the text has a mistake.
+#[cfg(any(test, feature = "testing"))]
+#[must_use]
+#[allow(clippy::unwrap_used)]
+pub fn approve(text: &str) -> String {
+    let knowledge = Knowledge::parse(text).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    for (line, status) in knowledge.stale() {
+        *lines.get_mut(line - 1).unwrap() = status;
     }
+    lines.join("\n") + "\n"
 }
 
 fn with(words: &BTreeSet<String>, word: &str) -> BTreeSet<String> {
@@ -432,16 +507,18 @@ Later.
     }
 
     const TWO: &str = "\
-## When does alpha open its doors?
+## When does alpha open the doors?
 Status: approved
 Topic: alpha
-- alpha opening doors time
+- alpha
+- alpha opening time
+Note: check the doors every year.
 Answer:
 Alpha line one.
 
 Line two.
 
-## When does beta open its doors?
+## When does beta open the doors?
 Status: draft
 Topic: beta
 Answer:
@@ -455,20 +532,21 @@ No.
 
     fn found(knowledge: &Knowledge, question: &str) -> Option<String> {
         match knowledge.look_up(question) {
-            Lookup::Clear(found) => Some(found.entry.answer.clone()),
+            Lookup::Clear(entry) => Some(entry.answer.clone()),
             _ => None,
         }
     }
 
     #[test]
     fn a_file_is_read() {
-        let knowledge = Knowledge::parse(&file(TWO)).unwrap();
+        let text = approve(&file(TWO));
+        let knowledge = Knowledge::parse(&text).unwrap();
         assert_eq!(knowledge.entries.len(), 3);
         assert_eq!(knowledge.entries[0].answer, "Alpha line one.\n\nLine two.");
         assert!(knowledge.entries[0].approved && !knowledge.entries[1].approved);
         assert_eq!(knowledge.no_answer.answer, "Ask an officer.");
         // The same with Windows line endings.
-        let windows = Knowledge::parse(&file(TWO).replace('\n', "\r\n")).unwrap();
+        let windows = Knowledge::parse(&text.replace('\n', "\r\n")).unwrap();
         assert_eq!(windows.entries, knowledge.entries);
     }
 
@@ -476,40 +554,61 @@ No.
     fn a_question_is_matched_by_its_words() {
         let knowledge = Knowledge::parse(&file(TWO)).unwrap();
         let alpha = Some("Alpha line one.\n\nLine two.".to_owned());
-        assert_eq!(found(&knowledge, "when does AL PHA open its door??"), alpha);
+        assert_eq!(found(&knowledge, "when does AL PHA open the door??"), alpha);
         assert_eq!(
             found(&knowledge, "do i need an idea to register"),
             Some("No.".into())
         );
         // One word that no wording has is enough to refuse.
         assert_eq!(
-            found(&knowledge, "when does alpha open its back doors"),
+            found(&knowledge, "when does alpha open the back doors"),
             None
         );
-        // The word that sets the entry apart is missing.
-        assert_eq!(found(&knowledge, "do I need to join"), None);
-        assert_eq!(found(&knowledge, "alpha"), None);
+        // So is a missing one, however common it is.
+        for text in [
+            "do I need to join",
+            "do I need an idea",
+            "idea",
+            "need",
+            "doors",
+        ] {
+            assert_eq!(found(&knowledge, text), None, "{text}");
+        }
         assert_eq!(found(&knowledge, "hello"), None);
     }
 
     #[test]
-    fn a_missing_common_word_lowers_the_confidence_only_a_little() {
-        let mut entries = String::new();
-        for heading in ["alpha one rare", "alpha two", "alpha three", "alpha four"] {
-            entries += &format!("## {heading}\nStatus: approved\nAnswer:\n{heading}\n\n");
-        }
+    fn choices_are_written_out() {
+        let entries = TWO.replacen("- alpha\n", "- [will | when] alpha [run | go]\n", 1);
         let knowledge = Knowledge::parse(&file(&entries)).unwrap();
-        let Lookup::Clear(found) = knowledge.look_up("one rare") else {
-            panic!("not clear");
-        };
-        assert_eq!(found.entry.answer, "alpha one rare");
-        assert!((found.confidence - 2.0 / 2.25).abs() < 1e-9);
-        assert!(matches!(knowledge.look_up("alpha rare"), Lookup::Unclear));
+        for text in [
+            "will alpha run",
+            "will alpha go",
+            "when alpha run",
+            "when alpha go",
+        ] {
+            assert!(found(&knowledge, text).is_some(), "{text}");
+        }
+        for text in [
+            "alpha",
+            "will alpha",
+            "will alpha run go",
+            "will when alpha run",
+        ] {
+            assert_eq!(found(&knowledge, text), None, "{text}");
+        }
     }
 
-    #[test]
-    fn a_word_like_it_asks_for_the_conversation() {
-        let entries = "\
+    fn after<'a>(knowledge: &'a Knowledge, question: &str, earlier: &[&str]) -> Option<&'a str> {
+        let earlier: Vec<_> = earlier.iter().map(|text| (*text).into()).collect();
+        match knowledge.look_up_after(question, &earlier) {
+            Lookup::Clear(entry) => Some(entry.answer.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Three entries that differ only in the words around the program.
+    const CLUB: &str = "\
 ## who can join
 Status: approved
 Answer:
@@ -520,46 +619,158 @@ Status: approved
 Topic: alpha
 Answer:
 Alpha.
+
+## what is new in alpha
+Status: approved
+Topic: alpha
+Answer:
+In.
+
+## what is new for alpha
+Status: approved
+Topic: alpha
+Answer:
+For.
+
+## who is alpha for
+Status: approved
+Topic: alpha
+- do I need an idea for alpha
+Answer:
+Everyone.
 ";
-        let knowledge = Knowledge::parse(&file(entries)).unwrap();
+
+    #[test]
+    fn a_word_like_this_asks_for_the_conversation() {
+        let knowledge = Knowledge::parse(&file(CLUB)).unwrap();
         assert_eq!(found(&knowledge, "who can join?"), Some("Club.".into()));
-        let question = "who can join it?";
-        assert!(matches!(knowledge.look_up(question), Lookup::NeedsTopic));
-        let Lookup::Clear(found) = knowledge.look_up_after(question, &["alpha!".into()]) else {
-            panic!("not clear");
-        };
-        assert_eq!(found.entry.answer, "Alpha.");
+        for reference in ["it", "this", "that", "these", "those", "them"] {
+            let question = format!("who can join {reference}?");
+            let lookup = knowledge.look_up(&question);
+            assert!(matches!(lookup, Lookup::NeedsTopic), "{question}");
+            assert_eq!(after(&knowledge, &question, &["alpha!"]), Some("Alpha."));
+        }
+    }
+
+    #[test]
+    fn a_program_is_added_only_where_it_keeps_the_question() {
+        let knowledge = Knowledge::parse(&file(CLUB)).unwrap();
+        let after = |question| after(&knowledge, question, &["alpha"]);
+        assert_eq!(after("do I need an idea?"), Some("Everyone."));
+        assert_eq!(after("who is it for?"), Some("Everyone."));
+        // Two entries fit, so neither is clear.
+        assert_eq!(after("what is new?"), None);
+        assert!(matches!(knowledge.look_up("what is new?"), Lookup::Unclear));
+        // Not "who is alpha for?".
+        for question in ["who?", "who is it?", "who is that?"] {
+            assert_eq!(after(question), None, "{question}");
+        }
     }
 
     #[test]
     fn earlier_messages_only_name_the_program() {
         let knowledge = Knowledge::parse(&file(TWO)).unwrap();
-        let question = "when does it open its doors?";
+        let question = "when does it open the doors?";
         assert!(matches!(knowledge.look_up(question), Lookup::NeedsTopic));
         // Nothing to find out: a greeting, an unknown word, or a program that is already named.
-        for other in ["hi", "when does lunch open its doors", "alpha hours"] {
+        // "alpha" alone is a wording, so a greeting must not become one.
+        for other in [
+            "hi",
+            "",
+            "this",
+            "when does lunch open the doors",
+            "alpha hours",
+        ] {
             assert!(
                 matches!(knowledge.look_up(other), Lookup::Unclear),
                 "{other}"
             );
         }
-        let after = |earlier: &[&str]| {
-            let earlier: Vec<_> = earlier.iter().map(|text| (*text).into()).collect();
-            match knowledge.look_up_after(question, &earlier) {
-                Lookup::Clear(found) => Some(found.entry.answer.as_str()),
-                _ => None,
-            }
-        };
-        assert_eq!(after(&["lol", "beta is fun", "alpha"]), Some("Beta."));
-        assert_eq!(after(&["alpha or beta?", "beta"]), None);
-        assert_eq!(after(&["nothing"]), None);
-        assert_eq!(after(&[]), None);
+        for (earlier, expected) in [
+            (&["beta is fun", "alpha"][..], Some("Beta.")),
+            (&["lol", "beta is fun", "alpha"], Some("Beta.")),
+            (&["ok", "🎉", "beta"], None),
+            // The conversation has moved on.
+            (&["lunch is at noon", "beta"], None),
+            (&["alpha or beta?", "beta"], None),
+            (&["nothing"], None),
+            (&[], None),
+        ] {
+            assert_eq!(
+                after(&knowledge, question, earlier),
+                expected,
+                "{earlier:?}"
+            );
+        }
+    }
+
+    /// Lines of the entries that are approved.
+    fn approved(text: &str) -> usize {
+        let knowledge = Knowledge::parse(text).unwrap();
+        knowledge
+            .entries
+            .iter()
+            .filter(|entry| entry.approved)
+            .count()
+    }
+
+    #[test]
+    fn an_approval_is_only_for_what_was_approved() {
+        let text = approve(&file(TWO));
+        assert_eq!(approved(&text), 2);
+        assert_eq!(Knowledge::parse(&text).unwrap().stale().count(), 0);
+        let same = "- alpha: al pha\n";
+        for (old, new, left) in [
+            ("Alpha line one.", "Alpha line 1.", 1),
+            ("- alpha opening time\n", "", 1),
+            ("- alpha\n", "- alpha\n- alpha news\n", 1),
+            ("Topic: alpha\n", "", 1),
+            (
+                "## When does alpha open the",
+                "## When is alpha open for the",
+                1,
+            ),
+            // A new way to say a word approves nothing that uses the word.
+            (same, "- alpha: al pha, the first\n", 1),
+            (same, "- alpha: al pha\n- idea: plan\n", 1),
+            // What nobody was asked to approve can change.
+            (same, "- alpha: al pha\n- beta: be ta\n", 2),
+            ("Note: check the doors every year.\n", "", 2),
+            ("Beta.", "Beta, later.", 2),
+        ] {
+            assert!(text.contains(old), "{old}");
+            let changed = text.replacen(old, new, 1);
+            assert_eq!(approved(&changed), left, "{old} -> {new}");
+            let stale = Knowledge::parse(&changed).unwrap();
+            assert_eq!(stale.stale().count(), 2 - left, "{old} -> {new}");
+        }
+        // The fixed replies too.
+        let changed = text.replacen("Ask an officer.", "Ask me.", 1);
+        assert!(!Knowledge::parse(&changed).unwrap().no_answer.approved);
+        assert!(!Knowledge::parse(&file(TWO)).unwrap().no_answer.approved);
+    }
+
+    #[test]
+    fn a_stale_approval_says_what_to_write() {
+        let text = file(TWO);
+        let knowledge = Knowledge::parse(&text).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        let stale: Vec<_> = knowledge.stale().collect();
+        assert_eq!(stale.len(), 4);
+        for (line, status) in stale {
+            assert_eq!(lines[line - 1], "Status: approved");
+            let hash = status.strip_prefix("Status: approved ").unwrap();
+            assert!(hash.len() == 16 && u64::from_str_radix(hash, 16).is_ok());
+        }
+        // This must never change by itself: it would withdraw every approval.
+        assert_eq!(hash(["a", "b"]), "d2b371819297f98a");
     }
 
     #[test]
     fn mistakes_are_reported_with_their_line() {
         let good = "## Alpha?\nStatus: draft\nAnswer:\nYes.\n";
         let long = format!("## Alpha?\nStatus: draft\nAnswer:\n{}\n", "x".repeat(1501));
+        let many = format!("## Alpha?\n- {}", "[a | b] ".repeat(7));
         let first = REPLIES.lines().count() + 2;
         for (entries, line, expected) in [
             ("", 1, "no questions"),
@@ -583,6 +794,12 @@ Alpha.
             ),
             ("## Alpha?\nStatus: draft\nAnswer:\n\n", first + 2, "empty"),
             (&long, first + 2, "longer"),
+            ("## Alpha?\n- a [b", first + 1, "write choices"),
+            ("## Alpha?\n- a b] c", first + 1, "write choices"),
+            ("## Alpha?\n- a [b] c", first + 1, "write choices"),
+            ("## Alpha?\n- a [b |] c", first + 1, "write choices"),
+            ("## Alpha?\n- a [b [c | d]", first + 1, "write choices"),
+            (&many, first + 1, "more than 100"),
             (
                 "## Alpha?\nStatus: draft\nAnswer:\n@here",
                 first + 2,
@@ -594,7 +811,11 @@ Alpha.
                 "links in full",
             ),
             ("## Alpha?\nhello\n", first + 1, "this is not"),
-            ("## Is it?\nStatus: draft\nAnswer:\nYes.", first, "no words"),
+            (
+                "## Is the?\nStatus: draft\nAnswer:\nYes.",
+                first,
+                "no words",
+            ),
             (
                 "## Alpha?\nTopic: beta\nStatus: draft\nAnswer:\nYes.",
                 first,

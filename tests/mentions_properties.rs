@@ -7,7 +7,7 @@ use proptest::{
 };
 use public_server_bot::features::mentions::{
     ANSWERS,
-    knowledge::{Knowledge, Lookup, THRESHOLD},
+    knowledge::{Knowledge, Lookup},
 };
 use std::sync::LazyLock;
 
@@ -15,15 +15,15 @@ const PROGRAMS: [&str; 4] = ["buildspace", "buildher", "launchpad", "saturdays"]
 
 static KNOWLEDGE: LazyLock<Knowledge> = LazyLock::new(|| Knowledge::parse(ANSWERS).unwrap());
 
-/// The question that is answered, and how confidently.
-fn found(lookup: Lookup<'_>) -> Option<(&str, f64)> {
+/// The question that is answered.
+fn found(lookup: Lookup<'_>) -> Option<&str> {
     match lookup {
-        Lookup::Clear(found) => Some((&found.entry.question, found.confidence)),
+        Lookup::Clear(entry) => Some(&entry.question),
         _ => None,
     }
 }
 
-fn ask(question: &str) -> Option<(&str, f64)> {
+fn ask(question: &str) -> Option<&str> {
     found(KNOWLEDGE.look_up(question))
 }
 
@@ -34,9 +34,12 @@ fn words() -> impl Strategy<Value = Vec<&'static str>> {
     prop::collection::vec(select(words), 0..5)
 }
 
-/// One of the wordings in the file.
+/// One of the wordings in the file, without those that hold a choice.
 fn wording() -> impl Strategy<Value = &'static str> {
-    let wordings = |line: &'static str| line.strip_prefix("- ").filter(|_| !line.contains(':'));
+    let wordings = |line: &'static str| {
+        let line = line.strip_prefix("- ")?;
+        (!line.contains('[')).then_some(line)
+    };
     let start = ANSWERS.find("## What is cseed?").unwrap();
     let all: Vec<_> = ANSWERS[start..].lines().filter_map(wordings).collect();
     select(all)
@@ -71,19 +74,12 @@ proptest! {
     })]
 
     #[test]
-    fn an_answer_is_always_confident(question in message()) {
-        if let Some((_, confidence)) = ask(&question) {
-            prop_assert!((THRESHOLD..=1.0).contains(&confidence));
-        }
-    }
-
-    #[test]
     fn every_wording_gets_its_answer_until_an_unknown_word_is_added(
         wording in wording(),
         unknown in "zz[a-z]{3,8}zz",
     ) {
         let entry = KNOWLEDGE.entries.iter().find(|entry| {
-            ask(wording).is_some_and(|(question, _)| question == entry.question)
+            ask(wording).is_some_and(|question| question == entry.question)
         });
         prop_assert!(entry.is_some());
         let changed = format!("{wording} {unknown}");
@@ -110,7 +106,11 @@ proptest! {
     ) {
         let earlier: Vec<_> = earlier.into_iter().map(Into::into).collect();
         let result = found(KNOWLEDGE.look_up_after(question, &earlier));
-        let named = PROGRAMS.map(|program| format!("{question} {program}"));
-        prop_assert!(result.is_none() || named.iter().any(|question| ask(question) == result));
+        let question = question.replace(" it", "");
+        let named = |program| {
+            ["", "at", "for", "in", "of", "to"].map(|before| format!("{question} {before} {program}"))
+        };
+        let mut named = PROGRAMS.iter().flat_map(named);
+        prop_assert!(result.is_none() || named.any(|question| ask(&question) == result));
     }
 }

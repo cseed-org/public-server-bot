@@ -116,16 +116,24 @@ pub trait OfficerNotices: Send + Sync {
     fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
 }
 
+/// Something a person wrote in a channel. Never log, store or repeat the text.
+#[derive(Clone, Debug)]
+pub struct Earlier {
+    /// When it was sent, in seconds since 1970.
+    pub at: i64,
+    pub text: SecretString,
+}
+
 /// Reads what people wrote in a channel. Call it only after a direct @mention, for the messages
 /// before that mention.
 pub trait ChannelHistory: Send + Sync {
-    /// The text of the last [`HISTORY_LIMIT`] messages before this one, newest first, without
-    /// those from bots. Never log, store or repeat it.
+    /// The last [`HISTORY_LIMIT`] messages before this one, newest first, without those from
+    /// bots.
     fn before(
         &self,
         channel: Id<ChannelMarker>,
         message: Id<MessageMarker>,
-    ) -> Boxed<'_, Result<Vec<SecretString>, SendError>>;
+    ) -> Boxed<'_, Result<Vec<Earlier>, SendError>>;
 }
 
 /// The website's membership service.
