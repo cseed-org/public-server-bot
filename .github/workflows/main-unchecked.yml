@@ -9,15 +9,15 @@ on:
 
 permissions: {}
 
-# Shares main-failure's issue, so it also waits for it.
-concurrency:
-  group: main-failure
-  cancel-in-progress: false
-
 jobs:
   report:
     name: look for skipped checks
     if: github.ref == 'refs/heads/main'
+    # One at a time, so that two reports do not open two issues. It is set on the job, because a
+    # skipped job must not take the only waiting place from a real failure.
+    concurrency:
+      group: main-failure
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
