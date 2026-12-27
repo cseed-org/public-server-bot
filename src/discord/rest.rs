@@ -182,7 +182,7 @@ impl Rest {
         &self,
         to: Id<ChannelMarker>,
         message: &Outgoing,
-        nonce: Option<u64>,
+        marker: Option<u64>,
     ) -> Result<Id<MessageMarker>, SendError> {
         // twilight has no `enforce_nonce`, and ignores all its other fields when given a body.
         let mut body = json!({
@@ -190,8 +190,8 @@ impl Rest {
             "components": message.components,
             "allowed_mentions": AllowedMentions::default(),
         });
-        if let Some(nonce) = nonce {
-            body["nonce"] = nonce.into();
+        if let Some(marker) = marker {
+            body["nonce"] = marker.into();
             body["enforce_nonce"] = true.into();
         }
         let sent = self
@@ -342,11 +342,11 @@ impl OfficerNotices for Rest {
     fn notify<'a>(
         &'a self,
         message: &'a Outgoing,
-        nonce: Option<u64>,
+        marker: Option<u64>,
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
             let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
-            self.post(channel, message, nonce).await
+            self.post(channel, message, marker).await
         })
     }
 

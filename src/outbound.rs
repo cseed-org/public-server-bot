@@ -104,12 +104,12 @@ pub trait RoleChanges: Send + Sync {
 }
 
 pub trait OfficerNotices: Send + Sync {
-    /// Returns the new message's ID. For a few minutes after a message with a `nonce`, another try
-    /// with the same one posts nothing and returns the first message's ID.
+    /// Returns the new message's ID. For a few minutes after a message with a `marker`, another
+    /// try with the same one posts nothing and returns the first message's ID.
     fn notify<'a>(
         &'a self,
         message: &'a Outgoing,
-        nonce: Option<u64>,
+        marker: Option<u64>,
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>>;
     /// Replaces an earlier notice.
     fn edit<'a>(
@@ -306,25 +306,25 @@ impl Outbound {
 
     /// An officer notice that may have to be changed later. Returns its ID, or `None` in
     /// practice mode. If Discord's answer is lost, trying again within a few minutes with the same
-    /// `nonce` does not post it twice.
+    /// `marker` does not post it twice.
     pub async fn officer_question(
         &self,
         message: &Outgoing,
-        nonce: u64,
+        marker: u64,
     ) -> Result<Option<Id<MessageMarker>>, SendError> {
-        self.post_notice(message, Some(nonce)).await
+        self.post_notice(message, Some(marker)).await
     }
 
     async fn post_notice(
         &self,
         message: &Outgoing,
-        nonce: Option<u64>,
+        marker: Option<u64>,
     ) -> Result<Option<Id<MessageMarker>>, SendError> {
         let id = OnceLock::new();
         let _ = self
             .send("an officer notice", || {
                 Box::pin(async {
-                    let _ = id.set(self.senders.officers.notify(message, nonce).await?);
+                    let _ = id.set(self.senders.officers.notify(message, marker).await?);
                     Ok(())
                 })
             })
