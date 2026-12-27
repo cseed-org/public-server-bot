@@ -165,18 +165,17 @@ impl Store {
     /// It only reads, to spare the SD card. But once saving has failed, it tries a small write
     /// each time until one works, so that the bot also recovers when nothing else writes.
     pub async fn problem(&self) -> Option<&'static str> {
-        let checked = if let Some(reason) = self.unsaved.get() {
-            let unsaved = self.unsaved.clone();
-            self.call(move |db| {
+        let noted = self.unsaved.clone();
+        let check = self.call(move |db| {
+            // Read here and not before: a job that ran while this one waited may have found damage.
+            if let Some(reason) = noted.get() {
                 try_to_save(db, reason == DAMAGED)?;
-                unsaved.clear();
-                Ok(())
-            })
-            .await
-        } else {
-            self.call(|db| db.query_row("SELECT max(at) FROM identifies", [], |_| Ok(())))
-                .await
-        };
+                noted.clear();
+                return Ok(());
+            }
+            db.query_row("SELECT max(at) FROM identifies", [], |_| Ok(()))
+        });
+        let checked = check.await;
         let unsaved = self.unsaved.get();
         unsaved.or_else(|| checked.err().map(|_| "it could not be read"))
     }
