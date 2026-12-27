@@ -18,8 +18,9 @@ use crate::{
 };
 use alerts::{Alerts, Service, Signals, Watched};
 use dashboard::Dashboard;
+use state::{List, Posted, Request};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -27,7 +28,7 @@ use twilight_model::{
     application::command::{Command, CommandOption, CommandOptionType},
     id::{
         Id,
-        marker::{ChannelMarker, MessageMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -41,7 +42,8 @@ const ROLE_LOG_SHOWN: &str = "role-log-shown";
 const TICK: Duration = Duration::from_secs(60);
 const LAUNCHPAD_EVERY: i64 = 10 * 60;
 const ROLE_CHECK_EVERY: i64 = 60 * 60;
-const REVIEW_EVERY: i64 = 24 * 60 * 60;
+const DAY: i64 = 24 * 60 * 60;
+const REVIEW_EVERY: i64 = DAY;
 const REVIEW_RETRY: i64 = 60 * 60;
 /// Questions to officers sent in one tick, so that a long list does not flood the channel.
 const POSTS: i64 = 5;
@@ -160,11 +162,12 @@ struct Roles {
     signals: Arc<Signals>,
     alerts: tokio::sync::Mutex<Alerts>,
     last_runs: Mutex<LastRuns>,
-    /// Lets one caller at a time show requests, so that none is shown twice.
-    posting: tokio::sync::Mutex<()>,
-    /// Roles the bot would have given in practice mode, to note each only once per start.
-    practised: Mutex<BTreeSet<(Id<UserMarker>, Id<RoleMarker>)>>,
+    waiting: Mutex<Waiting>,
 }
+
+/// Launchpad roles that the bot does not try to give again before this time: Discord refused, or
+/// practice mode is on and the bot has noted it once.
+type Waiting = BTreeMap<(Id<UserMarker>, Id<RoleMarker>), i64>;
 
 struct RolesFeature(Arc<Roles>);
 
@@ -237,15 +240,12 @@ impl Roles {
             signals: Arc::default(),
             alerts: tokio::sync::Mutex::default(),
             last_runs: Mutex::default(),
-            posting: tokio::sync::Mutex::default(),
-            practised: Mutex::default(),
+            waiting: Mutex::default(),
         }
     }
 
-    fn practised(&self) -> MutexGuard<'_, BTreeSet<(Id<UserMarker>, Id<RoleMarker>)>> {
-        self.practised
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether a job is due, noting that it runs now if so.
@@ -298,20 +298,20 @@ impl Roles {
         }
     }
 
-    /// The daily removal reviews. After a failed one, it tries again in an hour.
+    /// The daily removal reviews. If a list is missing or looks wrong, it tries again in an hour.
     async fn reviews(&self, context: &Context) -> Result<(), Failure> {
         let now = context.clock.now();
-        for name in [review::MEMBERS_CHECKED, review::LAUNCHPAD_CHECKED] {
+        for list in [List::Members, List::Launchpad] {
+            let name = list.checked();
             let checked = state::number(&context.store, name).await?;
             if checked.is_some_and(|checked| now - checked < REVIEW_EVERY) {
                 continue;
             }
-            let answered = if name == review::MEMBERS_CHECKED {
-                self.review_members(context).await?
-            } else {
-                self.review_launchpad(context).await?
+            let done = match list {
+                List::Members => self.review_members(context).await?,
+                List::Launchpad => self.review_launchpad(context).await?,
             };
-            let checked = if answered {
+            let checked = if done {
                 now
             } else {
                 now - REVIEW_EVERY + REVIEW_RETRY
@@ -323,30 +323,58 @@ impl Roles {
 
     /// Shows waiting requests to officers. In practice mode they keep waiting.
     async fn post_requests(&self, context: &Context) -> Result<(), Failure> {
-        let _one_at_a_time = self.posting.lock().await;
-        for request in state::unposted(&context.store, POSTS).await? {
+        let store = &context.store;
+        for _ in 0..POSTS {
+            let now = context.clock.now();
+            let Some(request) = state::next_unposted(store, now).await? else {
+                break;
+            };
             let message = messages::request(&request);
             let sent = context
                 .outbound
-                .officer_question(&message, request.id.cast_unsigned())
+                .officer_question(&message, nonce(&request))
                 .await;
             self.signals.note(Service::Discord, &sent);
-            let Ok(Some(message)) = sent else { break };
-            let now = context.clock.now();
-            state::mark_posted(&context.store, request.id, message, now).await?;
+            match sent {
+                Ok(Some(message)) => {
+                    let posted = Posted {
+                        message,
+                        channel: self.settings.channel,
+                        request: request.id,
+                    };
+                    state::mark_posted(store, posted, now).await?;
+                }
+                Ok(None) => {
+                    state::not_tried(store, request.id).await?;
+                    break;
+                }
+                Err(_) => break,
+            }
         }
         Ok(())
     }
 
-    /// Takes people whose data was deleted out of the questions about them. Returns the messages
-    /// that Discord does not let the bot change, which officers have to delete by hand.
-    async fn redact(&self, context: &Context) -> Result<Vec<Id<MessageMarker>>, Failure> {
+    /// Takes people whose data was deleted out of the questions about them. Returns messages that
+    /// Discord does not let the bot change, which officers have to delete by hand: at most as many
+    /// as fit in one message.
+    async fn redact(&self, context: &Context) -> Result<Vec<Posted>, Failure> {
         let mut by_hand = Vec::new();
-        for (message, request) in state::redactions(&context.store).await? {
-            let text = messages::redacted(request);
-            match context.outbound.edit_officer_notice(message, &text).await {
-                Ok(Sent::Yes) => state::redacted(&context.store, message).await?,
-                Err(SendError::Refused(_)) => by_hand.push(message),
+        for posted in state::redactions(&context.store).await? {
+            let text = messages::redacted(posted.request);
+            let edited = if posted.channel == self.settings.channel {
+                let outbound = &context.outbound;
+                outbound.edit_officer_notice(posted.message, &text).await
+            } else {
+                Err(SendError::Refused("the officer channel is another one now"))
+            };
+            match edited {
+                Ok(Sent::Yes) => state::redacted(&context.store, posted.message).await?,
+                Err(SendError::Refused(_)) => {
+                    by_hand.push(posted);
+                    if by_hand.len() == messages::LINKS {
+                        break;
+                    }
+                }
                 other => {
                     // Try again later.
                     self.signals.note(Service::Discord, &other);
@@ -363,11 +391,10 @@ impl Roles {
         if by_hand.is_empty() {
             return Ok(());
         }
-        let text = messages::delete_by_hand(context.guild, self.settings.channel, &by_hand);
-        let notice = messages::text(text);
+        let notice = messages::text(messages::delete_by_hand(context.guild, &by_hand));
         if context.outbound.officer_notice(&notice).await == Ok(Sent::Yes) {
-            for message in by_hand {
-                state::redacted(&context.store, message).await?;
+            for posted in by_hand {
+                state::redacted(&context.store, posted.message).await?;
             }
         }
         Ok(())
@@ -395,4 +422,10 @@ impl Roles {
         }
         Ok(())
     }
+}
+
+/// The same for every try at showing this request, and different for a request that gets the same
+/// number after the database was replaced.
+fn nonce(request: &Request) -> u64 {
+    (request.created_at.cast_unsigned() << 20) | (request.id.cast_unsigned() & 0xf_ffff)
 }

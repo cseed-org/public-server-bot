@@ -1,20 +1,23 @@
 //! The whole feature against fakes, one journey per test.
 
 use super::{
-    alerts::{Alerts, Service, Signals, Trouble, Watched},
+    alerts::{Alerts, Question, Service, Signals, Trouble, Watched},
     messages,
     officers::Action,
-    review::sharp_drop,
-    state::{self, Decision, Kind, LogEntry, Request},
+    review::{sharp_drop, too_many},
+    state::{self, Decision, Kind, LogEntry},
     *,
 };
 use crate::{
     clock::Clock as _,
     config::ConfigError,
-    outbound::{Mail, MailSender, MemberLookup, NotSetUp, Outgoing, RoleAction},
+    outbound::{
+        Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp, OfficerNotices,
+        Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders, ServerMembers,
+    },
     store::Store,
     testing::{
-        CHANNEL, Effect, Fakes, GUILD, PERSON,
+        CHANNEL, Effect, FakeWorld, Fakes, GUILD, PERSON,
         http::{self, FakeHttp},
         payloads::{button_json, command_json, member, member_json},
     },
@@ -28,7 +31,9 @@ use std::collections::HashMap;
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::{Component, MessageFlags},
-    http::interaction::InteractionResponseType,
+    guild::Member,
+    http::interaction::{InteractionResponse, InteractionResponseType},
+    id::marker::MessageMarker,
 };
 
 const MEMBER: u64 = 801;
@@ -37,7 +42,6 @@ const MENTOR: u64 = 803;
 const OFFICER_ROLE: u64 = 804;
 const OFFICER: u64 = 901;
 const SECOND_OFFICER: u64 = 902;
-const DAY: i64 = 24 * 60 * 60;
 
 struct Rig {
     fakes: Fakes,
@@ -343,12 +347,34 @@ async fn a_role_taken_away_by_hand_stays_away_until_they_rejoin() {
     assert_eq!(rig.changes().len(), 2);
 }
 
+/// How the dashboard itself says no.
+fn refusal() -> Value {
+    json!({"error": {"code": "unauthenticated", "message": "synthetic"}})
+}
+
+#[tokio::test]
+async fn the_credential_to_replace_is_named_only_when_it_is_known() {
+    for (status, answer, token, both) in [
+        (401, refusal(), "expired or was revoked", false),
+        (403, refusal(), "lacks the scope", false),
+        // Cloudflare Access can answer with the same codes.
+        (401, json!({}), "", true),
+        (403, json!({"error": "synthetic"}), "", true),
+    ] {
+        let (roles, _server) = roles(status, answer).await;
+        let error = roles.dashboard.launchpad().await.unwrap_err().to_string();
+        assert!(error.contains(token), "{error}");
+        assert_eq!(error.contains("Check both credentials"), both, "{error}");
+    }
+}
+
 #[tokio::test]
 async fn an_unusable_answer_from_the_dashboard_is_an_error() {
     let good = json!({"discordId": "1", "kind": "builder"});
     for (status, answer, lasting) in [
         (401, json!({}), true),
-        (403, json!({}), true),
+        (403, json!("text"), true),
+        (401, refusal(), true),
         (302, json!({}), true),
         (404, json!({}), false),
         (500, json!({}), false),
@@ -382,9 +408,7 @@ async fn a_role_that_the_bot_did_not_give_is_never_reviewed() {
     rig.join(3, &[MEMBER]);
     rig.tick().await;
     rig.join(2, &[BUILDER]);
-    let rig = rig
-        .restart(200, json!({"roles": [entry(9, "mentor")]}))
-        .await;
+    let rig = rig.restart(200, builders([9])).await;
     rig.next_day().await;
     // Only 2 got the role from the bot. Nothing was taken away.
     assert_eq!(rig.requests().await, ["review 2 open"]);
@@ -440,9 +464,11 @@ async fn a_much_shorter_list_needs_an_officers_word() {
     rig.next_day().await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad-total:4"]);
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
 
-    let accept = "accept:launchpad-total:4";
+    assert!(alert.text.contains("up for review: 6"), "{}", alert.text);
+
+    let accept = "accept:launchpad:1";
     rig.press(&press_by(PERSON, &[], accept)).await.unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -519,7 +545,7 @@ async fn a_broken_membership_list_reviews_nobody() {
     rig.lapse("m-1");
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members-total:19"]);
+    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
     // Many linked people are gone from a list of the usual length.
     for id in 1..=8 {
         rig.lapse(&format!("m-{id}"));
@@ -529,13 +555,11 @@ async fn a_broken_membership_list_reviews_nobody() {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members-linked:12"]);
+    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
 
     assert_eq!(rig.requests().await, [""; 0]);
     assert_eq!(rig.changes(), []);
-    rig.press(&officer("accept:members-linked:12"))
-        .await
-        .unwrap();
+    rig.press(&officer("accept:members:2")).await.unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await.len(), 8);
 }
@@ -638,7 +662,7 @@ async fn only_officers_can_use_the_officers_buttons_and_commands() {
     for action in [
         "yes:1",
         "no:1",
-        "accept:members-total:1",
+        "accept:members:1",
         &format!("forget:{PERSON}"),
         "unknown",
     ] {
@@ -716,7 +740,7 @@ async fn help_works_from_a_direct_message_and_can_be_denied() {
     assert!(rig.last_edit().text.contains("Officers have your request"));
     assert!(rig.last_response().2, "only the person sees it");
     let question = rig.notices().pop().unwrap();
-    assert!(question.text.contains("can no longer use the email"));
+    assert!(question.text.contains("says they can't use the email"));
     rig.press(&officer("no:1")).await.unwrap();
     assert!(rig.last_edit().text.contains("**Denied**"));
     assert_eq!(rig.changes(), []);
@@ -826,7 +850,8 @@ async fn an_officer_can_delete_a_person_from_every_table() {
     rig.press(&from(command, OFFICER, &[OFFICER_ROLE]))
         .await
         .unwrap();
-    assert!(rig.last_response().1.contains("cannot be undone"));
+    assert!(rig.last_response().2, "only the officer sees it");
+    assert!(rig.last_edit().text.contains("cannot be undone"));
     assert_eq!(rig.requests().await.len(), 1, "it asks first");
 
     rig.press(&officer(&format!("forget:{PERSON}")))
@@ -974,8 +999,11 @@ async fn officers_learn_which_messages_to_delete_by_hand() {
         .unwrap();
     assert_eq!(state::redactions(store).await.unwrap().len(), 1);
     rig.fakes.world.fail_with(None);
-    let text = messages::delete_by_hand(Id::new(GUILD), Id::new(CHANNEL), &by_hand);
-    assert!(text.contains(&format!("{link}{}", by_hand[0])), "{text}");
+    let text = messages::delete_by_hand(Id::new(GUILD), &by_hand);
+    assert!(
+        text.contains(&format!("{link}{}", by_hand[0].message)),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -1026,11 +1054,14 @@ async fn deletion_during_a_decision_or_a_posting_leaves_no_name_behind() {
     state::forget(store, Id::new(PERSON)).await.unwrap();
     assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
     assert_eq!(state::release(store, 1).await, Ok(false));
-    state::mark_posted(store, 1, Id::new(77), now)
-        .await
-        .unwrap();
+    let late = Posted {
+        message: Id::new(77),
+        channel: Id::new(CHANNEL),
+        request: 1,
+    };
+    state::mark_posted(store, late, now).await.unwrap();
     let left = state::redactions(store).await.unwrap();
-    assert!(left.contains(&(Id::new(77), 1)), "{left:?}");
+    assert!(left.contains(&late), "{left:?}");
 }
 
 #[tokio::test]
@@ -1080,7 +1111,7 @@ async fn a_service_that_comes_and_goes_does_not_flood_the_channel() {
     let trouble = Trouble {
         text: "synthetic",
         lasting: true,
-        accept: None,
+        question: None,
     };
     for _ in 0..30 {
         signals.trouble(Service::Email, trouble.clone());
@@ -1260,7 +1291,7 @@ fn custom_id_text() -> impl Strategy<Value = String> {
         "-",
         "0",
         "7",
-        "members-total",
+        "members",
         "9223372036854775808",
     ];
     let piece = prop_oneof![
@@ -1281,9 +1312,8 @@ proptest! {
     fn any_custom_id_is_read_safely(text in custom_id_text()) {
         match Action::parse(&text) {
             Some(Action::Help(reason)) => prop_assert_eq!(messages::help_reason(reason), reason),
-            Some(Action::Accept(_, size)) => prop_assert!(size > 0),
             Some(Action::Decide(_, decision)) => prop_assert_ne!(decision, Decision::Closed),
-            Some(Action::Forget(_)) | None => {}
+            Some(Action::Accept(..) | Action::Forget(_)) | None => {}
         }
     }
 
@@ -1296,6 +1326,7 @@ proptest! {
 
 #[test]
 fn the_edges_of_a_sharp_drop_and_of_custom_ids() {
+    assert!(!too_many(0, 0) && !too_many(1, 1) && too_many(2, 9) && !too_many(2, 10));
     assert!(!sharp_drop(0, 100) && !sharp_drop(100, 100) && !sharp_drop(100, 80));
     assert!(!sharp_drop(4, 0) && sharp_drop(5, 0) && sharp_drop(100, 79));
     let yes = Action::Decide(7, Decision::Yes);
@@ -1370,11 +1401,18 @@ async fn role_decisions_hold_for_random_servers() {
                     .collect()
             })
             .await;
-        let size = |list: &BTreeSet<_>| i64::try_from(list.len()).unwrap();
-        if second.is_empty() || (!first.is_empty() && sharp_drop(size(&first), size(&second))) {
+        let size = |length: usize| i64::try_from(length).unwrap();
+        let missing: BTreeSet<_> = given.difference(&listed).copied().collect();
+        let doubtful = [BUILDER, MENTOR].into_iter().any(|role| {
+            let of_role =
+                |set: &BTreeSet<(u64, u64)>| set.iter().filter(|one| one.1 == role).count();
+            let gone = of_role(&missing);
+            gone > 0 && (of_role(&listed) == 0 || too_many(size(gone), size(of_role(&given))))
+        });
+        if doubtful || sharp_drop(size(first.len()), size(second.len())) {
             assert_eq!(reviews, BTreeSet::new());
         } else {
-            assert_eq!(reviews, given.difference(&listed).copied().collect());
+            assert_eq!(reviews, missing);
         }
         assert!(
             rig.changes()
@@ -1400,17 +1438,32 @@ fn messages_fit_discords_limits() {
         };
         usize::try_from(LOG_LINES).unwrap()
     ];
-    let links = vec![Id::new(u64::MAX >> 1); 30];
-    let by_hand = messages::delete_by_hand(person.cast(), person.cast(), &links);
+    let link = Posted {
+        message: person.cast(),
+        channel: person.cast(),
+        request: 1,
+    };
+    let by_hand = messages::delete_by_hand(person.cast(), &[link; messages::LINKS]);
     let forgotten = state::Forgotten {
         rows: usize::MAX,
+        unsure: vec![i64::MAX; 30],
         marker: true,
     };
-    let forgotten = messages::forgotten(person, forgotten);
+    let forgotten = messages::forgotten(person, &forgotten);
+    let trouble = Trouble {
+        text: "synthetic",
+        lasting: true,
+        question: Some(Question {
+            accept: format!("accept:launchpad:{}", i64::MAX),
+            people: i64::MAX,
+        }),
+    };
     let mut all = vec![
         messages::role_changes(&entries),
-        messages::confirm_forget(person),
-        messages::text(format!("{forgotten}\n\n{by_hand}")),
+        messages::confirm_forget(person, Some(true)),
+        messages::confirm_forget(person, None),
+        messages::alert(Service::LaunchpadList, &trouble),
+        messages::text(format!("{forgotten}\n\n{by_hand}\n\n{}", "x".repeat(70))),
     ];
     for kind in [Kind::Help, Kind::Review] {
         let request = Request {
@@ -1419,6 +1472,7 @@ fn messages_fit_discords_limits() {
             person,
             role,
             reason: "second-account".into(),
+            created_at: 0,
         };
         all.push(messages::try_again(&request, &"x".repeat(200)));
     }
@@ -1428,6 +1482,793 @@ fn messages_fit_discords_limits() {
             assert!(id.len() <= 100, "{id}");
         }
     }
+}
+
+// Lists that may be wrong, and faults that last.
+
+/// Discord and the website with one thing wrong, chosen by each test.
+struct Quirks {
+    world: Arc<FakeWorld>,
+    clock: Arc<crate::testing::FakeClock>,
+    store: Store,
+    fault: Mutex<Fault>,
+    /// The nonces of the last minutes, and when each message was posted.
+    nonces: Mutex<BTreeMap<u64, (i64, Id<MessageMarker>)>>,
+    tries: Mutex<Vec<i64>>,
+    posted: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The role is above the bot's.
+    RoleRefused,
+    /// The role is fine, but Discord refuses to give it to these people.
+    PeopleRefused,
+    MembersRefused,
+    /// Discord posts the message, but the bot never hears so.
+    AnswerLost,
+    /// Posting takes a moment.
+    Slow,
+    EditRefused,
+    /// The website says that fewer people exist than it just named.
+    TotalTooSmall,
+    /// An officer deletes the person while another one's decision reaches this point.
+    DeletedAtResponse,
+    DeletedAtFetch,
+}
+
+const TOO_HIGH: SendError = SendError::Refused("the role is not below the bot's highest role");
+
+impl Quirks {
+    fn has(&self, fault: Fault) -> bool {
+        *self.fault.lock().unwrap() == fault
+    }
+
+    fn set(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = fault;
+    }
+
+    async fn delete_at(&self, fault: Fault) {
+        if self.has(fault) {
+            self.set(Fault::None);
+            state::forget(&self.store, Id::new(PERSON)).await.unwrap();
+        }
+    }
+}
+
+impl RoleChanges for Quirks {
+    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        if self.has(Fault::RoleRefused) || self.has(Fault::PeopleRefused) {
+            return Box::pin(async { Err(TOO_HIGH) });
+        }
+        self.world.change(change)
+    }
+
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        if self.has(Fault::RoleRefused) {
+            return Box::pin(async { Err(TOO_HIGH) });
+        }
+        self.world.check(role)
+    }
+}
+
+impl OfficerNotices for Quirks {
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+        nonce: Option<u64>,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
+        Box::pin(async move {
+            let now = self.clock.now();
+            if nonce.is_some() {
+                self.tries.lock().unwrap().push(now);
+            }
+            if self.has(Fault::Slow) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Discord remembers a nonce for a few minutes.
+            let known = nonce.and_then(|nonce| self.nonces.lock().unwrap().get(&nonce).copied());
+            let id = match known {
+                Some((at, id)) if now - at < 180 => id,
+                _ => {
+                    self.posted.lock().unwrap().push(message.text.clone());
+                    let id = self.world.notify(message, nonce).await?;
+                    if let Some(nonce) = nonce {
+                        self.nonces.lock().unwrap().insert(nonce, (now, id));
+                    }
+                    id
+                }
+            };
+            if self.has(Fault::AnswerLost) {
+                return Err(SendError::Temporary("Discord could not be reached"));
+            }
+            Ok(id)
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        if self.has(Fault::EditRefused) {
+            return Box::pin(async { Err(SendError::Refused("synthetic")) });
+        }
+        OfficerNotices::edit(&*self.world, notice, message)
+    }
+}
+
+impl ServerMembers for Quirks {
+    fn fetch(&self, person: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>> {
+        Box::pin(async move {
+            self.delete_at(Fault::DeletedAtFetch).await;
+            self.world.fetch(person).await
+        })
+    }
+
+    fn page(&self, after: Option<Id<UserMarker>>) -> Boxed<'_, Result<Vec<Member>, SendError>> {
+        if self.has(Fault::MembersRefused) {
+            return Box::pin(async { Err(SendError::Refused("Discord refused the request")) });
+        }
+        self.world.page(after)
+    }
+}
+
+impl InteractionReplies for Quirks {
+    fn respond<'a>(
+        &'a self,
+        to: &'a Interaction,
+        response: &'a InteractionResponse,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            self.delete_at(Fault::DeletedAtResponse).await;
+            self.world.respond(to, response).await
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        to: &'a Interaction,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        InteractionReplies::edit(&*self.world, to, message)
+    }
+}
+
+impl MemberLookup for Quirks {
+    fn find<'a>(
+        &'a self,
+        email: &'a secrecy::SecretString,
+    ) -> Boxed<'a, Result<Option<String>, SendError>> {
+        self.world.find(email)
+    }
+
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
+        Box::pin(async move {
+            let mut answer = self.world.existing(ids).await?;
+            if self.has(Fault::TotalTooSmall) {
+                answer.total = answer.ids.len() as u64 - 1;
+            }
+            Ok(answer)
+        })
+    }
+
+    fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        self.world.display_name(id)
+    }
+}
+
+/// Puts the quirks between the bot and the fakes.
+fn quirks(rig: &mut Rig, fault: Fault) -> Arc<Quirks> {
+    let context = &mut rig.fakes.context;
+    let world = rig.fakes.world.clone();
+    let quirks = Arc::new(Quirks {
+        world: world.clone(),
+        clock: rig.fakes.clock.clone(),
+        store: context.store.clone(),
+        fault: Mutex::new(fault),
+        nonces: Mutex::default(),
+        tries: Mutex::default(),
+        posted: Mutex::default(),
+    });
+    let senders = Senders {
+        direct_messages: world.clone(),
+        mail: world,
+        roles: quirks.clone(),
+        officers: quirks.clone(),
+    };
+    let (store, clock) = (context.store.clone(), context.clock.clone());
+    context.outbound = Outbound::new(senders, false, store, clock);
+    context.members = quirks.clone();
+    context.interactions = quirks.clone();
+    context.member_lookup = quirks.clone();
+    quirks
+}
+
+impl Rig {
+    /// Lets this much time pass, with the background job every minute.
+    async fn minutes(&self, minutes: usize) {
+        for _ in 0..minutes {
+            self.fakes.clock.advance(60);
+            self.tick().await;
+        }
+    }
+
+    fn list(&self, list: Value) {
+        self.server.answer(("launchpad-roles", 200, list));
+    }
+
+    async fn link_all(&self, people: std::ops::RangeInclusive<u64>) {
+        for id in people {
+            self.link(id, &format!("m-{id}"), true).await;
+            self.join(id, &[MEMBER]);
+        }
+    }
+
+    /// Everyone on the list gets the role from the bot, and has it from then on.
+    async fn give(&self, people: std::ops::RangeInclusive<u64>, role: u64) {
+        for id in people.clone() {
+            self.join(id, &[]);
+        }
+        self.minutes(10).await;
+        for id in people {
+            self.join(id, &[role]);
+        }
+    }
+
+    async fn rows_about(&self, person: u64) -> i64 {
+        self.sql(move |db| {
+            let mut rows = 0;
+            for table in state::tables_about_people(db)? {
+                let count = format!("SELECT count(*) FROM {table} WHERE discord_id = {person}");
+                rows += db.query_row(&count, [], |row| row.get::<_, i64>(0))?;
+            }
+            Ok(rows)
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_partial_list_after_growth_reviews_nobody() {
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=5).await;
+    for id in 1000..1200 {
+        rig.membership(&format!("m-{id}"));
+    }
+    rig.tick().await;
+    // Launch week. The next answer knows 10 of the 100, and its total is as usual.
+    rig.link_all(6..=100).await;
+    for id in 11..=100 {
+        rig.lapse(&format!("m-{id}"));
+    }
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    let alert = rig.notices().pop().unwrap();
+    assert!(alert.text.contains("up for review: 90"), "{}", alert.text);
+    // It keeps looking, but asks once a day.
+    rig.minutes(180).await;
+    assert_eq!(rig.notices_with("Problem: The membership list"), 1);
+    assert_eq!(rig.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_short_list_after_an_empty_start_reviews_nobody() {
+    let rig = Rig::new(builders([])).await;
+    rig.tick().await;
+    rig.list(builders(1..=30));
+    rig.give(1..=30, BUILDER).await;
+    assert_eq!(rig.changes().len(), 30);
+    rig.list(builders(1..=3));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    assert_eq!(rig.notices_with("Problem: The Launchpad list"), 1);
+}
+
+#[tokio::test]
+async fn one_kind_that_disappears_reviews_nobody() {
+    let list = |builders: u64| {
+        let mut all: Vec<_> = (1..=builders).map(|id| entry(id, "builder")).collect();
+        all.extend((100..150).map(|id| entry(id, "mentor")));
+        json!({ "roles": all })
+    };
+    // Also when it was only one person.
+    for people in [1, 10] {
+        let rig = Rig::new(list(people)).await;
+        rig.give(1..=people, BUILDER).await;
+        rig.list(list(0));
+        rig.next_day().await;
+        assert_eq!(rig.requests().await, [""; 0]);
+        rig.press(&officer("accept:launchpad:1")).await.unwrap();
+        rig.tick().await;
+        assert_eq!(rig.requests().await.len() as u64, people);
+    }
+}
+
+#[tokio::test]
+async fn a_small_group_is_protected_too() {
+    let rig = Rig::new(builders(1..=5)).await;
+    rig.give(1..=5, BUILDER).await;
+    rig.list(builders([1]));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    // One person at a time can still leave.
+    rig.list(builders(1..=4));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, ["review 5 open"]);
+    // A second one while the first is undecided would be two of five.
+    rig.list(builders(1..=3));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, ["review 5 open"]);
+    rig.press(&officer("no:1")).await.unwrap();
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, ["review 5 no", "review 4 open"]);
+}
+
+/// Whatever part of a list arrives, day after day, no more than a fifth of a group (or one person)
+/// waits for a decision, unless an officer confirmed the list.
+#[tokio::test]
+async fn no_part_of_a_list_puts_many_people_up_for_review() {
+    let mut numbers = Numbers(11);
+    let mut asked_about_someone = 0;
+    for _ in 0..30 {
+        let (builders, members) = (1 + numbers.below(25), 1 + numbers.below(25));
+        let part = |numbers: &mut Numbers, people: std::ops::RangeInclusive<u64>| -> Vec<u64> {
+            let kept = [50, 90, 98, 100][usize::try_from(numbers.below(4)).unwrap()];
+            people.filter(|_| numbers.below(100) < kept).collect()
+        };
+        let list = |ids: &[u64]| {
+            // There are always mentors, so the list as a whole is never empty.
+            let mut all: Vec<_> = ids.iter().map(|id| entry(*id, "builder")).collect();
+            all.extend((500..560).map(|id| entry(id, "mentor")));
+            json!({ "roles": all })
+        };
+        let first: Vec<u64> = (1..=builders).collect();
+        let rig = Rig::new(list(&first)).await;
+        for id in 1000..1000 + numbers.below(100) {
+            rig.membership(&format!("m-{id}"));
+        }
+        rig.link_all(101..=100 + members).await;
+        rig.give(1..=builders, BUILDER).await;
+        for _ in 0..4 {
+            rig.list(list(&part(&mut numbers, 1..=builders)));
+            let there = part(&mut numbers, 101..=100 + members);
+            for id in 101..=100 + members {
+                if there.contains(&id) {
+                    rig.membership(&format!("m-{id}"));
+                } else {
+                    rig.lapse(&format!("m-{id}"));
+                }
+            }
+            rig.next_day().await;
+            for (role, size) in [(BUILDER, builders), (MEMBER, members)] {
+                let reviews = state::reviews(&rig.fakes.context.store, Id::new(role)).await;
+                let waiting = reviews.unwrap().people.len() as u64;
+                let allowed = (size / 5).max(1);
+                assert!(waiting <= allowed, "{waiting} of {size}");
+                asked_about_someone += waiting;
+            }
+        }
+        assert!(
+            rig.changes()
+                .iter()
+                .all(|change| change.2 == RoleAction::Add)
+        );
+    }
+    assert!(asked_about_someone > 0, "the test must reach the reviews");
+}
+
+#[tokio::test]
+async fn one_answer_covers_everything_wrong_with_a_list() {
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=20).await;
+    for id in 100..200 {
+        rig.membership(&format!("m-{id}"));
+    }
+    rig.tick().await;
+    // Both the whole list and the part about linked people shrink.
+    for id in (100..200).chain(1..=8) {
+        rig.lapse(&format!("m-{id}"));
+    }
+    rig.next_day().await;
+    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 8);
+    // The officer said yes to that list only.
+    for id in 9..=14 {
+        rig.lapse(&format!("m-{id}"));
+    }
+    rig.next_day().await;
+    assert_eq!(rig.requests().await.len(), 8);
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+}
+
+#[tokio::test]
+async fn an_old_confirmation_does_nothing() {
+    let rig = Rig::new(builders(1..=40)).await;
+    rig.give(1..=40, BUILDER).await;
+    rig.list(builders(1..=4));
+    rig.next_day().await;
+    rig.list(builders(1..=40));
+    rig.next_day().await;
+    // The button of the first alert is still there, and the list is broken again.
+    rig.list(builders(1..=5));
+    for _ in 0..2 {
+        rig.press(&officer("accept:launchpad:1")).await.unwrap();
+        let (_, text, private) = rig.last_response();
+        assert!(private && text.contains("has changed since"), "{text}");
+        rig.minutes(1).await;
+        assert_eq!(rig.requests().await, [""; 0]);
+    }
+    // The press made the bot ask about the list as it is now.
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    // If the list got worse before the press, that is another question.
+    rig.list(builders(1..=2));
+    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:3"]);
+}
+
+#[tokio::test]
+async fn an_answer_right_after_a_restart_counts() {
+    let rig = Rig::new(builders(1..=40)).await;
+    rig.give(1..=40, BUILDER).await;
+    rig.list(builders(1..=4));
+    rig.next_day().await;
+    // The list gets worse, and the officer presses before the bot has looked at anything.
+    let rig = rig.restart(200, builders(1..=3)).await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.tick().await;
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+}
+
+#[tokio::test]
+async fn a_total_smaller_than_the_people_found_is_a_fault() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.link_all(1..=20).await;
+    rig.lapse("m-1");
+    quirks(&mut rig, Fault::TotalTooSmall);
+    rig.tick().await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    assert_eq!(rig.notices_with("Problem: The membership list"), 1);
+}
+
+#[tokio::test]
+async fn a_help_reason_is_only_what_the_person_says() {
+    for (reason, said) in [
+        ("asked", "asks an officer"),
+        ("lapsed", "says they can't use the email address"),
+        ("second-account", "says their membership is linked"),
+        ("too-many-codes", "says they entered"),
+    ] {
+        let rig = Rig::new(builders([])).await;
+        rig.join(PERSON, &[]);
+        let press = press_by(PERSON, &[], &format!("help:{reason}"));
+        rig.press(&press).await.unwrap();
+        let text = rig.notices().pop().unwrap().text;
+        assert!(text.contains(said), "{text}");
+        assert!(text.contains("has not confirmed any membership"), "{text}");
+        assert!(!text.contains("proved"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_role_that_cannot_be_given_does_not_flood_the_channel() {
+    // Without the right role order nobody is tried. If Discord refuses a person, once a day.
+    for (fault, tries) in [(Fault::RoleRefused, 0), (Fault::PeopleRefused, 30)] {
+        let mut rig = Rig::new(builders(1..=30)).await;
+        for id in 1..=30 {
+            rig.join(id, &[]);
+        }
+        let quirks = quirks(&mut rig, fault);
+        rig.minutes(120).await;
+        let rows = async || {
+            rig.sql(|db| db.query_row("SELECT count(*) FROM role_log", [], |row| row.get(0)))
+                .await
+        };
+        let count: i64 = rows().await;
+        assert_eq!(count, tries);
+        assert!(rig.notices_with("**Role log**") <= 3);
+        let alerts = rig.notices_with("Problem: The Launchpad builder role");
+        assert_eq!(alerts, usize::from(fault == Fault::RoleRefused));
+        // Once it is solved, everyone gets the role.
+        quirks.set(Fault::None);
+        rig.next_day().await;
+        assert_eq!(rig.changes().len(), 30);
+    }
+}
+
+#[tokio::test]
+async fn officers_hear_of_a_problem_that_practice_mode_only_noted() {
+    let rig = Rig::with(Fakes::with_practice_mode(true), 401, refusal()).await;
+    rig.minutes(30).await;
+    // Practice mode ends, with the same database.
+    let live = Fakes::new();
+    live.clock.advance(rig.fakes.clock.now() - live.clock.now());
+    let mut context = live.context.clone();
+    context.store = Store::open(&rig.fakes.dir.path().join("bot.sqlite3")).unwrap();
+    let (roles, _server) = roles(401, refusal()).await;
+    roles.tick(&context).await;
+    let told = format!("{:?}", live.world.effects());
+    assert_eq!(told.matches("expired or was revoked").count(), 1, "{told}");
+}
+
+#[tokio::test]
+async fn a_new_problem_does_not_hide_behind_an_old_one() {
+    let rig = Rig::with(Fakes::new(), 500, json!({})).await;
+    rig.minutes(30).await;
+    assert_eq!(rig.notices_with("reported an error"), 1);
+    rig.server.answer(("launchpad-roles", 401, refusal()));
+    rig.minutes(180).await;
+    assert_eq!(rig.notices_with("expired or was revoked"), 1);
+    // The first problem again is not news, because it may pass by itself.
+    rig.server.answer(("launchpad-roles", 500, json!({})));
+    rig.minutes(180).await;
+    assert_eq!(rig.notices().len(), 2);
+}
+
+#[tokio::test]
+async fn a_posted_message_does_not_solve_a_refused_member_list() {
+    let mut rig = Rig::new(builders([1])).await;
+    rig.join(1, &[]);
+    rig.join(PERSON, &[]);
+    let quirks = quirks(&mut rig, Fault::MembersRefused);
+    rig.tick().await;
+    assert_eq!(rig.notices_with("Problem: Reading the server's members"), 1);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    rig.minutes(30).await;
+    assert_eq!(rig.notices_with("Solved"), 0);
+    quirks.set(Fault::None);
+    rig.minutes(10).await;
+    assert_eq!(rig.notices_with("Solved: Reading the server's members"), 1);
+}
+
+#[tokio::test]
+async fn an_officer_learns_that_a_deleted_persons_role_would_come_back() {
+    let rig = Rig::new(json!({"roles": [entry(PERSON, "mentor")]})).await;
+    let mut command = command_json(officers::FORGET);
+    command["data"]["options"] =
+        json!([{"name": "person", "type": 6, "value": PERSON.to_string()}]);
+    let command = from(command, OFFICER, &[OFFICER_ROLE]);
+    let ask = async || {
+        rig.press(&command).await.unwrap();
+        let question = rig.last_edit();
+        assert_eq!(buttons(&question), [format!("roles:forget:{PERSON}")]);
+        assert!(question.text.contains("take it away in Discord"));
+        assert!(question.text.contains("can then use their membership"));
+        question.text
+    };
+    let text = ask().await;
+    assert!(text.contains("still on the Launchpad list"), "{text}");
+    assert!(text.contains("Remove them there first"), "{text}");
+    rig.server.answer(("launchpad-roles", 500, json!({})));
+    let text = ask().await;
+    assert!(text.contains("could not read the Launchpad list"), "{text}");
+    rig.list(builders([7]));
+    let text = ask().await;
+    assert!(!text.contains("Launchpad"), "{text}");
+}
+
+#[tokio::test]
+async fn a_lost_answer_does_not_repeat_the_question() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    let quirks = quirks(&mut rig, Fault::AnswerLost);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    let questions = || {
+        let posted = quirks.posted.lock().unwrap();
+        posted
+            .iter()
+            .filter(|text| text.contains("Help request"))
+            .count()
+    };
+    rig.minutes(9).await;
+    assert_eq!(questions(), 1, "Discord knows the nonce");
+    // It waits longer and longer.
+    rig.minutes(231).await;
+    let start = quirks.tries.lock().unwrap()[0];
+    let tries: Vec<_> = quirks
+        .tries
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|at| (at - start) / 60)
+        .collect();
+    assert_eq!(tries, [0, 1, 11, 71, 131, 191]);
+
+    // The bot cannot know where the other copies are, so officers have to look.
+    quirks.set(Fault::None);
+    rig.minutes(60).await;
+    rig.press(&officer(&format!("forget:{PERSON}")))
+        .await
+        .unwrap();
+    let text = rig.last_response().1;
+    assert!(text.contains("Search this channel"), "{text}");
+    assert!(text.ends_with(": 1"), "{text}");
+}
+
+#[tokio::test]
+async fn a_question_is_posted_once_however_many_try() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    let quirks = quirks(&mut rig, Fault::Slow);
+    let ask = press_by(PERSON, &[], "help:asked");
+    let (pressed, (), posted) = tokio::join!(
+        rig.press(&ask),
+        rig.tick(),
+        rig.roles.post_requests(&rig.fakes.context)
+    );
+    pressed.unwrap();
+    posted.unwrap();
+    rig.tick().await;
+    assert_eq!(quirks.tries.lock().unwrap().len(), 1);
+    // Posted at the first try, so there is nothing to search for.
+    let person = Id::new(PERSON);
+    let forgotten = state::forget(&rig.fakes.context.store, person).await;
+    assert_eq!(forgotten.unwrap().unsure, [0; 0]);
+}
+
+#[tokio::test]
+async fn every_message_to_delete_by_hand_is_named_in_its_own_channel() {
+    let mut rig = Rig::new(builders([])).await;
+    quirks(&mut rig, Fault::EditRefused);
+    rig.sql(|db| {
+        for id in 1001..=1015 {
+            // The last one is in a channel that is no longer the officers'.
+            let channel = if id == 1015 { 301 } else { 300 };
+            db.execute(
+                "INSERT INTO roles_redactions (message_id, channel_id, request_id)
+                 VALUES (?1, ?2, 1)",
+                [id, channel],
+            )?;
+        }
+        Ok(())
+    })
+    .await;
+    rig.minutes(2).await;
+    let text = format!("{:?}", rig.notices());
+    for id in 1001..=1014 {
+        assert!(text.contains(&format!("/{GUILD}/300/{id}")), "{id}: {text}");
+    }
+    assert!(text.contains(&format!("/{GUILD}/301/1015")), "{text}");
+    for notice in rig.notices() {
+        assert!(notice.text.matches("https://").count() <= messages::LINKS);
+    }
+    let left = state::redactions(&rig.fakes.context.store).await.unwrap();
+    assert_eq!(left, []);
+}
+
+#[tokio::test]
+async fn a_message_in_an_earlier_officer_channel_is_not_edited() {
+    let rig = Rig::new(builders([])).await;
+    rig.sql(|db| {
+        db.execute(
+            "INSERT INTO roles_redactions (message_id, channel_id, request_id)
+             VALUES (1001, 301, 1)",
+            [],
+        )
+    })
+    .await;
+    rig.tick().await;
+    // The bot can change messages only in the channel it has now.
+    let effects = rig.fakes.world.effects();
+    assert!(matches!(&effects[..], [Effect::OfficerNotice(notice)]
+        if notice.text.contains(&format!("/{GUILD}/301/1001"))));
+}
+
+#[tokio::test]
+async fn someone_who_is_back_on_the_list_keeps_the_role() {
+    // Launchpad.
+    let rig = reviewed_builder().await;
+    rig.server.answer(("launchpad-roles", 500, json!({})));
+    rig.press(&officer("yes:1")).await.unwrap();
+    let text = rig.last_edit().text;
+    assert!(text.contains("could not look them up"), "{text}");
+    assert_eq!(rig.requests().await, ["review 1 open"]);
+    rig.list(builders([]));
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(
+        rig.requests().await,
+        ["review 1 open"],
+        "an empty list is a fault"
+    );
+    rig.list(builders([1, 2]));
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert!(rig.last_edit().text.contains("on the list again"));
+    assert_eq!(rig.requests().await, ["review 1 closed"]);
+    assert_eq!(rig.changes().len(), 2, "nothing was removed");
+
+    // Membership.
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=10).await;
+    rig.lapse("m-3");
+    rig.tick().await;
+    assert_eq!(rig.requests().await, ["review 3 open"]);
+    let all = std::mem::take(&mut *rig.fakes.world.memberships.lock().unwrap());
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(
+        rig.requests().await,
+        ["review 3 open"],
+        "an empty list is a fault"
+    );
+    *rig.fakes.world.memberships.lock().unwrap() = all;
+    rig.membership("m-3");
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.requests().await, ["review 3 closed"]);
+    assert_eq!(rig.changes(), []);
+}
+
+#[tokio::test]
+async fn a_role_taken_by_an_officer_is_no_longer_the_bots() {
+    let rig = reviewed_builder().await;
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes()[2..], [(1, BUILDER, RoleAction::Remove)]);
+    // Someone gives it back by hand. That one is not for the bot to review.
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, ["review 1 yes"]);
+    // Back on the list without the role, they get it again.
+    rig.join(1, &[]);
+    rig.list(builders([1, 2]));
+    rig.minutes(10).await;
+    assert_eq!(rig.changes()[3..], [(1, BUILDER, RoleAction::Add)]);
+}
+
+#[tokio::test]
+async fn a_deletion_during_an_approval_leaves_nothing_behind() {
+    for (fault, changes) in [(Fault::DeletedAtResponse, 0), (Fault::DeletedAtFetch, 1)] {
+        let mut rig = waiting_help().await;
+        quirks(&mut rig, fault);
+        rig.press(&officer("yes:1")).await.unwrap();
+        assert_eq!(rig.changes().len(), changes, "{fault:?}");
+        assert_eq!(rig.rows_about(PERSON).await, 0, "{fault:?}");
+        let text = rig.last_edit().text;
+        assert!(text.contains("data was deleted"), "{text}");
+        assert!(!text.contains(&PERSON.to_string()), "{text}");
+        assert_eq!(text.contains("check it in Discord"), changes == 1);
+    }
+}
+
+#[tokio::test]
+async fn a_decision_that_someone_else_settled_deletes_nothing() {
+    let rig = waiting_help().await;
+    rig.link(PERSON, "m-1", true).await;
+    let store = &rig.fakes.context.store;
+    let now = rig.fakes.clock.now();
+    state::claim(store, 1, Id::new(OFFICER), now).await.unwrap();
+    state::finish(store, 1, Decision::No, now).await.unwrap();
+    assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
+    assert_eq!(state::exists(store, 1).await, Ok(true));
+    assert_eq!(rig.rows_about(PERSON).await, 2);
+}
+
+#[tokio::test]
+async fn a_deleted_id_is_gone_from_the_raw_files() {
+    const BIG: u64 = 1_234_567_890_123_456_789;
+    let rig = Rig::new(builders([])).await;
+    rig.join(BIG, &[]);
+    let ask = press_by(BIG, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    rig.link(BIG, "m-big", true).await;
+    // The write-ahead log included.
+    let files_with_it = || {
+        let files = std::fs::read_dir(rig.fakes.dir.path()).unwrap();
+        let with_it = files.filter(|file| {
+            let bytes = std::fs::read(file.as_ref().unwrap().path()).unwrap();
+            bytes.windows(8).any(|part| part == BIG.to_be_bytes())
+        });
+        with_it.count()
+    };
+    assert!(files_with_it() > 0);
+    rig.press(&officer(&format!("forget:{BIG}"))).await.unwrap();
+    assert_eq!(files_with_it(), 0);
 }
 
 // Registration.

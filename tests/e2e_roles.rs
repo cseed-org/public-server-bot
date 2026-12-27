@@ -121,7 +121,7 @@ async fn a_builder_gets_the_role_and_loses_it_only_when_an_officer_says_so() {
     // A day later they are not on the list, which still has someone else.
     app.discord.answer(person(&[BUILDER]));
     app.discord.answer(everyone(&[BUILDER]));
-    let other = json!({"roles": [{"discordId": "7", "kind": "mentor"}]});
+    let other = json!({"roles": [{"discordId": "7", "kind": "builder"}]});
     dashboard.answer(("launchpad-roles", 200, other));
     app.clock.advance(DAY);
     app.restart().await;
@@ -171,7 +171,11 @@ async fn a_help_request_survives_a_restart_and_is_answered_once() {
 #[tokio::test]
 async fn an_expired_dashboard_token_is_reported_and_changes_nothing() {
     let dashboard = dashboard(&["builder"]).await;
-    dashboard.answer(("launchpad-roles", 401, json!({"error": "synthetic"})));
+    dashboard.answer((
+        "launchpad-roles",
+        401,
+        json!({"error": {"code": "unauthenticated", "message": "synthetic"}}),
+    ));
     let mut app = TestApp::start(setup(&dashboard)).await;
     notice(&app, "expired or was revoked").await;
     app.restart().await;

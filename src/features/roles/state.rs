@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet};
 use twilight_model::id::{
     Id,
-    marker::{MessageMarker, RoleMarker, UserMarker},
+    marker::{ChannelMarker, MessageMarker, RoleMarker, UserMarker},
 };
 
 /// A press that was never finished, because the bot stopped, blocks its request for this long.
@@ -39,6 +39,7 @@ pub struct Request {
     pub person: Id<UserMarker>,
     pub role: Id<RoleMarker>,
     pub reason: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,7 @@ fn request(row: &Row<'_>) -> rusqlite::Result<Request> {
         person: id_at(row, "discord_id")?,
         role: id_at(row, "role_id")?,
         reason: row.get("reason")?,
+        created_at: row.get("created_at")?,
     })
 }
 
@@ -129,41 +131,215 @@ pub async fn ask_for_help(
     Ok(filed)
 }
 
-/// Asks officers whether to take a role away.
-pub async fn ask_for_review(
+/// The reviews of one role that matter for the next one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reviews {
+    /// People about whom a review is open, or was answered with Keep. They are not asked about
+    /// again.
+    pub people: BTreeSet<Id<UserMarker>>,
+    /// How many are open that no officer had confirmed the list for.
+    pub unconfirmed: i64,
+}
+
+pub async fn reviews(store: &Store, role: Id<RoleMarker>) -> Result<Reviews, Failure> {
+    let reviews = store
+        .call(move |db| {
+            let people = db
+                .prepare(
+                    "SELECT discord_id FROM roles_requests WHERE kind = 'review' AND role_id = ?1
+                     AND status IN ('open', 'claimed', 'no')",
+                )?
+                .query_map([stored(role)], |row| id_at(row, "discord_id"))?
+                .collect::<rusqlite::Result<_>>()?;
+            let unconfirmed = db.query_row(
+                "SELECT count(*) FROM roles_requests WHERE kind = 'review' AND role_id = ?1
+                 AND status IN ('open', 'claimed') AND confirmed = 0",
+                [stored(role)],
+                |row| row.get(0),
+            )?;
+            Ok(Reviews {
+                people,
+                unconfirmed,
+            })
+        })
+        .await?;
+    Ok(reviews)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum List {
+    Members,
+    Launchpad,
+}
+
+impl List {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Launchpad => "launchpad",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Members, Self::Launchpad]
+            .into_iter()
+            .find(|list| list.name() == name)
+    }
+
+    /// The name of the number that says when it was last checked.
+    pub const fn checked(self) -> &'static str {
+        match self {
+            Self::Members => "members-checked",
+            Self::Launchpad => "launchpad-checked",
+        }
+    }
+}
+
+/// What a list looks like: its length, and how many people it would put up for review for each of
+/// its roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub total: i64,
+    pub gone: [i64; 2],
+}
+
+impl Shape {
+    /// Whether an officer who confirmed `self` has also confirmed `later`.
+    pub fn covers(self, later: Self) -> bool {
+        later.total >= self.total && later.gone[0] <= self.gone[0] && later.gone[1] <= self.gone[1]
+    }
+}
+
+/// How long the list was when it last raised no question.
+pub async fn last_total(store: &Store, list: List) -> Result<Option<i64>, Failure> {
+    let total = store
+        .call(move |db| {
+            db.query_row(
+                "SELECT total FROM roles_lists WHERE name = ?1",
+                [list.name()],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await?;
+    Ok(total.flatten())
+}
+
+/// Asks officers whether a list that looks wrong is right. Returns the question's number, or
+/// `None` if an officer has already said yes to this list or a worse one.
+pub async fn question_list(
     store: &Store,
-    person: Id<UserMarker>,
-    role: Id<RoleMarker>,
-    reason: &'static str,
+    list: List,
+    shape: Shape,
+) -> Result<Option<i64>, Failure> {
+    let question = store
+        .call(move |db| {
+            let transaction = db.transaction()?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO roles_lists (name) VALUES (?1)",
+                [list.name()],
+            )?;
+            let (question, asked, confirmed): (i64, Option<Shape>, bool) = transaction.query_row(
+                "SELECT question, asked_total, asked_first, asked_second, confirmed
+                 FROM roles_lists WHERE name = ?1",
+                [list.name()],
+                |row| {
+                    let asked = match row.get(1)? {
+                        Some(total) => Some(Shape {
+                            total,
+                            gone: [row.get(2)?, row.get(3)?],
+                        }),
+                        None => None,
+                    };
+                    Ok((row.get(0)?, asked, row.get(4)?))
+                },
+            )?;
+            if confirmed && asked.is_some_and(|asked| asked.covers(shape)) {
+                return Ok(None);
+            }
+            if !confirmed && asked == Some(shape) {
+                return Ok(Some(question));
+            }
+            transaction.execute(
+                "UPDATE roles_lists SET question = question + 1, asked_total = ?2,
+                 asked_first = ?3, asked_second = ?4, confirmed = 0 WHERE name = ?1",
+                params![list.name(), shape.total, shape.gone[0], shape.gone[1]],
+            )?;
+            transaction.commit()?;
+            Ok(Some(question + 1))
+        })
+        .await?;
+    Ok(question)
+}
+
+/// Notes an officer's yes to the newest question about a list, and lets the bot check it again at
+/// once. Returns `false` if the question is an older one.
+pub async fn confirm_list(store: &Store, list: List, question: i64) -> Result<bool, Failure> {
+    let confirmed = store
+        .call(move |db| {
+            let transaction = db.transaction()?;
+            let confirmed = transaction.execute(
+                "UPDATE roles_lists SET confirmed = 1
+                 WHERE name = ?1 AND question = ?2 AND asked_total IS NOT NULL AND confirmed = 0",
+                params![list.name(), question],
+            )?;
+            transaction.execute("DELETE FROM roles_state WHERE name = ?1", [list.checked()])?;
+            transaction.commit()?;
+            Ok(confirmed == 1)
+        })
+        .await?;
+    Ok(confirmed)
+}
+
+/// Someone who has a role but is not on its list any more.
+#[derive(Clone, Copy, Debug)]
+pub struct Gone {
+    pub person: Id<UserMarker>,
+    pub role: Id<RoleMarker>,
+    pub reason: &'static str,
+}
+
+/// Takes a list as right: asks officers about each of these people, and closes any question about
+/// the list itself.
+pub async fn accept_list(
+    store: &Store,
+    list: List,
+    total: i64,
+    gone: Vec<Gone>,
+    confirmed: bool,
     now: i64,
 ) -> Result<(), Failure> {
     store
         .call(move |db| {
-            db.execute(
-                INSERT,
-                params!["review", stored(person), stored(role), reason, now],
-            )
+            let transaction = db.transaction()?;
+            for Gone {
+                person,
+                role,
+                reason,
+            } in gone
+            {
+                transaction.execute(
+                    INSERT,
+                    params!["review", stored(person), stored(role), reason, now],
+                )?;
+                if confirmed {
+                    transaction.execute(
+                        "UPDATE roles_requests SET confirmed = 1
+                         WHERE kind = 'review' AND role_id = ?1 AND status IN ('open', 'claimed')",
+                        [stored(role)],
+                    )?;
+                }
+            }
+            transaction.execute(
+                "INSERT INTO roles_lists (name, total) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET total = excluded.total, asked_total = NULL,
+                 asked_first = NULL, asked_second = NULL, confirmed = 0",
+                params![list.name(), total],
+            )?;
+            transaction.commit()
         })
         .await?;
     Ok(())
-}
-
-/// People about whom a review is open, or was answered with Keep. They are not asked about again.
-pub async fn reviewed(
-    store: &Store,
-    role: Id<RoleMarker>,
-) -> Result<BTreeSet<Id<UserMarker>>, Failure> {
-    let people = store
-        .call(move |db| {
-            db.prepare(
-                "SELECT discord_id FROM roles_requests WHERE kind = 'review' AND role_id = ?1
-                 AND status IN ('open', 'claimed', 'no')",
-            )?
-            .query_map([stored(role)], |row| id_at(row, "discord_id"))?
-            .collect()
-        })
-        .await?;
-    Ok(people)
 }
 
 /// Forgets reviews of people who are on the list again, Keep included: if they leave it once
@@ -246,38 +422,93 @@ pub async fn release(store: &Store, id: i64) -> Result<bool, Failure> {
     Ok(released == 1)
 }
 
-pub async fn unposted(store: &Store, limit: i64) -> Result<Vec<Request>, Failure> {
-    let requests = store
+/// Whether an officer's decision is still being carried out, and the person was not deleted.
+pub async fn is_claimed(store: &Store, id: i64) -> Result<bool, Failure> {
+    let claimed = store
         .call(move |db| {
-            db.prepare(
-                "SELECT * FROM roles_requests WHERE status = 'open' AND posted_at IS NULL
-                 ORDER BY id LIMIT ?1",
-            )?
-            .query_map([limit], request)?
-            .collect()
+            db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM roles_requests WHERE id = ?1 AND status = 'claimed')",
+                [id],
+                |row| row.get(0),
+            )
         })
         .await?;
-    Ok(requests)
+    Ok(claimed)
 }
 
-pub async fn mark_posted(
-    store: &Store,
-    id: i64,
-    message: Id<MessageMarker>,
-    now: i64,
-) -> Result<(), Failure> {
+/// Whether the request is still stored. If not, the person's data was deleted.
+pub async fn exists(store: &Store, id: i64) -> Result<bool, Failure> {
+    let exists = store
+        .call(move |db| {
+            db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM roles_requests WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+        })
+        .await?;
+    Ok(exists)
+}
+
+/// Takes the next request to show to officers, and notes the try. Two callers never get the same
+/// one. After a try that failed, it waits a minute, then ten, then an hour each time: the first of
+/// these is short enough for Discord to notice a repeat.
+pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Request>, Failure> {
+    let next = store
+        .call(move |db| {
+            db.query_row(
+                "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
+                    SELECT id FROM roles_requests
+                    WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
+                        tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
+                    ORDER BY id LIMIT 1
+                 ) RETURNING *",
+                [now],
+                request,
+            )
+            .optional()
+        })
+        .await?;
+    Ok(next)
+}
+
+/// Practice mode is on, so nothing was tried.
+pub async fn not_tried(store: &Store, id: i64) -> Result<(), Failure> {
+    store
+        .call(move |db| {
+            db.execute(
+                "UPDATE roles_requests SET tries = 0, tried_at = NULL WHERE id = ?1",
+                [id],
+            )
+        })
+        .await?;
+    Ok(())
+}
+
+/// A message to officers about a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Posted {
+    pub message: Id<MessageMarker>,
+    pub channel: Id<ChannelMarker>,
+    pub request: i64,
+}
+
+pub async fn mark_posted(store: &Store, posted: Posted, now: i64) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;
+            let (message, channel) = (stored(posted.message), stored(posted.channel));
             let marked = transaction.execute(
-                "UPDATE roles_requests SET posted_at = ?2, message_id = ?3 WHERE id = ?1",
-                params![id, now, stored(message)],
+                "UPDATE roles_requests SET posted_at = ?2, message_id = ?3, channel_id = ?4
+                 WHERE id = ?1",
+                params![posted.request, now, message, channel],
             )?;
             if marked == 0 {
                 // The person's data was deleted while the message was on its way.
                 transaction.execute(
-                    "INSERT INTO roles_redactions (message_id, request_id) VALUES (?1, ?2)",
-                    params![stored(message), id],
+                    "INSERT INTO roles_redactions (message_id, channel_id, request_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![message, channel, posted.request],
                 )?;
             }
             transaction.commit()
@@ -286,12 +517,18 @@ pub async fn mark_posted(
     Ok(())
 }
 
-/// Messages that still name a person whose data was deleted, with their request's ID.
-pub async fn redactions(store: &Store) -> Result<Vec<(Id<MessageMarker>, i64)>, Failure> {
+/// Messages that still name a person whose data was deleted.
+pub async fn redactions(store: &Store) -> Result<Vec<Posted>, Failure> {
     let messages = store
         .call(|db| {
-            db.prepare("SELECT message_id, request_id FROM roles_redactions ORDER BY message_id")?
-                .query_map([], |row| Ok((id_at(row, "message_id")?, row.get(1)?)))?
+            db.prepare("SELECT * FROM roles_redactions ORDER BY message_id")?
+                .query_map([], |row| {
+                    Ok(Posted {
+                        message: id_at(row, "message_id")?,
+                        channel: id_at(row, "channel_id")?,
+                        request: row.get("request_id")?,
+                    })
+                })?
                 .collect()
         })
         .await?;
@@ -350,6 +587,21 @@ pub async fn linked(store: &Store) -> Result<Vec<(Id<UserMarker>, String)>, Fail
         })
         .await?;
     Ok(links)
+}
+
+/// The membership that this person proved they own.
+pub async fn membership(store: &Store, person: Id<UserMarker>) -> Result<Option<String>, Failure> {
+    let id = store
+        .call(move |db| {
+            db.query_row(
+                "SELECT membership_id FROM members WHERE discord_id = ?1",
+                [stored(person)],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await?;
+    Ok(id)
 }
 
 /// When the bot gave each person this role, unless it took it away again later.
@@ -470,9 +722,12 @@ pub async fn counts(store: &Store, since: i64) -> Result<Counts, Failure> {
 /// Ends the name of a table that only marks who the bot has met.
 pub const MET: &str = "_met";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Forgotten {
     pub rows: usize,
+    /// Requests that Discord may have shown more often than it confirmed. The bot does not know
+    /// where those messages are.
+    pub unsure: Vec<i64>,
     /// Whether a bare marker says that the bot has met this person. Without it they would look
     /// new, and be invited to verify again.
     pub marker: bool,
@@ -500,8 +755,8 @@ pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, 
 
 fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result<Forgotten> {
     transaction.execute(
-        "INSERT OR IGNORE INTO roles_redactions (message_id, request_id)
-         SELECT message_id, id FROM roles_requests
+        "INSERT OR IGNORE INTO roles_redactions (message_id, channel_id, request_id)
+         SELECT message_id, channel_id, id FROM roles_requests
          WHERE discord_id = ?1 AND message_id IS NOT NULL",
         [person],
     )?;
@@ -511,8 +766,14 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
         [LAST_DELETED],
     )?;
     let mut forgotten = Forgotten {
-        rows: 0,
-        marker: false,
+        unsure: transaction
+            .prepare(
+                "SELECT id FROM roles_requests WHERE discord_id = ?1
+                 AND tries > (message_id IS NOT NULL) ORDER BY id",
+            )?
+            .query_map([person], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+        ..Forgotten::default()
     };
     for table in tables_about_people(transaction)? {
         let only_marks = table.ends_with(MET);

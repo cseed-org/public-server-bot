@@ -3,6 +3,7 @@
 use crate::error::SendError;
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use twilight_model::id::{Id, marker::UserMarker};
 
@@ -47,17 +48,21 @@ impl Dashboard {
             .map_err(|_| SendError::Temporary("the dashboard could not be reached"))?;
         match response.status() {
             StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED => {
-                return Err(SendError::Refused(
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                // Cloudflare Access answers with these too. Only the dashboard's own errors look
+                // like {"error": {"code": "…"}}.
+                let body: Value = response.json().await.unwrap_or_default();
+                return Err(SendError::Refused(if !body["error"]["code"].is_string() {
+                    "the dashboard or Cloudflare Access refused the bot, so Launchpad roles are \
+                     not updated. Check both credentials: the dashboard's token for the bot, and \
+                     the Cloudflare Access service token"
+                } else if status == StatusCode::UNAUTHORIZED {
                     "the dashboard's token for the bot expired or was revoked, so Launchpad \
-                     roles are not updated until an officer creates a new token",
-                ));
-            }
-            StatusCode::FORBIDDEN => {
-                return Err(SendError::Refused(
+                     roles are not updated until an officer creates a new token"
+                } else {
                     "the dashboard's token for the bot lacks the scope bot:launchpad-roles, or \
-                     the officer who created it may no longer give it",
-                ));
+                     the officer who created it may no longer give it"
+                }));
             }
             // Cloudflare Access sends a request it does not accept to its sign-in page.
             status if status.is_redirection() => {

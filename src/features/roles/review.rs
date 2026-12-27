@@ -1,10 +1,11 @@
 //! Gives Launchpad roles, and finds roles that may have to go. It never takes one away itself.
 
 use super::{
-    Roles,
-    alerts::{Service, Trouble},
-    dashboard::{Kind, LaunchpadList},
-    messages, state,
+    DAY, Roles,
+    alerts::{Question, Service, Trouble},
+    dashboard::Kind,
+    messages,
+    state::{self, Gone, List, Request, Shape},
 };
 use crate::{
     error::{Failure, SendError},
@@ -23,15 +24,11 @@ use twilight_model::{
 /// The website accepts this many memberships in one question.
 const LOOKUP: usize = 100;
 
-pub const MEMBERS_TOTAL: &str = "members-total";
-pub const MEMBERS_LINKED: &str = "members-linked";
-pub const LAUNCHPAD_TOTAL: &str = "launchpad-total";
-pub const MEMBERS_CHECKED: &str = "members-checked";
-pub const LAUNCHPAD_CHECKED: &str = "launchpad-checked";
-
 const EMPTY: &str = "It is empty, which looks like a fault. No role was put up for review";
-const SHRUNK: &str = "It is suddenly much shorter, which may be a fault. No role was put up for \
-                      review. If the new list is right, press the button and the bot checks again";
+const SHRUNK: &str = "Many people are suddenly missing from it, which may be a fault. No role was \
+                      put up for review. If the new list is right, press the button";
+const UNSURE: Failure =
+    Failure("the bot could not look them up on the list again. Try again in a few minutes");
 
 /// What a role change came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +46,12 @@ pub enum Outcome {
 pub const fn sharp_drop(before: i64, now: i64) -> bool {
     let lost = before.saturating_sub(now);
     lost >= 5 && lost.saturating_mul(5) > before
+}
+
+/// Whether a list puts so many of the people with a role up for review that a fault is more likely:
+/// over a fifth of them. One person is never too many, or a small group could not change at all.
+pub const fn too_many(gone: i64, all: i64) -> bool {
+    gone > 1 && gone.saturating_mul(5) > all
 }
 
 /// Changes one role after looking at the person again. Doing it twice does no harm.
@@ -88,17 +91,21 @@ impl Roles {
         }
     }
 
+    fn kind(&self, role: Id<RoleMarker>) -> Option<Kind> {
+        [Kind::Builder, Kind::Mentor]
+            .into_iter()
+            .find(|kind| self.launchpad_role(*kind) == role)
+    }
+
     /// Gives the dashboard's builders and mentors their roles.
     pub(super) async fn give_launchpad_roles(&self, context: &Context) -> Result<(), Failure> {
         let list = self.dashboard.launchpad().await;
         self.signals.note(Service::Dashboard, &list);
         let Ok(list) = list else { return Ok(()) };
-        if list.is_empty() {
+        let people = list.iter().map(|(person, _)| *person).collect();
+        let Some(members) = self.members_among(context, people).await else {
             return Ok(());
-        }
-        let members = everyone_on(context, &list).await;
-        self.signals.note(Service::Discord, &members);
-        let Ok(members) = members else { return Ok(()) };
+        };
         let given = BTreeMap::from([
             (
                 Kind::Builder,
@@ -109,13 +116,32 @@ impl Roles {
                 state::given(&context.store, self.settings.mentor, false).await?,
             ),
         ]);
+        let mut able = BTreeMap::new();
         for (person, kind) in list {
             let role = self.launchpad_role(kind);
             let given_at = given[&kind].get(&person).copied();
             let needed = members
                 .get(&person)
                 .is_some_and(|member| needs_role(member, role, given_at));
-            if !needed || self.practised().contains(&(person, role)) {
+            let now = context.clock.now();
+            let waits = self.waiting().get(&(person, role)).copied();
+            if !needed || waits.is_some_and(|until| now < until) {
+                continue;
+            }
+            // Ask once whether the role can be given at all, instead of failing for everyone.
+            let is_able = if let Some(known) = able.get(&kind) {
+                *known
+            } else {
+                let check = context.outbound.check_role(role).await;
+                let service = match kind {
+                    Kind::Builder => Service::BuilderRole,
+                    Kind::Mentor => Service::MentorRole,
+                };
+                self.signals.note(service, &check);
+                able.insert(kind, check.is_ok());
+                check.is_ok()
+            };
+            if !is_able {
                 continue;
             }
             let change = RoleChange {
@@ -127,11 +153,13 @@ impl Roles {
                     Kind::Mentor => "Launchpad mentor in the officer dashboard",
                 },
             };
-            let result = change_role(context, change).await;
-            self.signals.note(Service::Discord, &result);
-            match result {
+            match change_role(context, change).await {
                 Ok(Outcome::Practice) => {
-                    self.practised().insert((person, role));
+                    self.waiting().insert((person, role), i64::MAX);
+                }
+                // The role is fine, so it is about this person. The role log shows it.
+                Err(SendError::Refused(_)) => {
+                    self.waiting().insert((person, role), now + DAY);
                 }
                 // The next run tries the rest again.
                 Err(SendError::Temporary(_)) => break,
@@ -141,10 +169,10 @@ impl Roles {
         Ok(())
     }
 
-    /// Looks for linked memberships that no longer exist. Returns whether it got an answer.
+    /// Looks for linked memberships that no longer exist. Returns whether the check is done for
+    /// today.
     pub(super) async fn review_members(&self, context: &Context) -> Result<bool, Failure> {
-        let store = &context.store;
-        let linked = state::linked(store).await?;
+        let linked = state::linked(&context.store).await?;
         if linked.is_empty() {
             return Ok(true);
         }
@@ -158,125 +186,187 @@ impl Roles {
             existing.extend(answer.ids);
             total = total.min(answer.total.try_into().unwrap_or(i64::MAX));
         }
-        let (present, gone): (Vec<_>, Vec<_>) =
-            linked.iter().partition(|(_, id)| existing.contains(id));
-        let people = |links: Vec<&(Id<UserMarker>, String)>| -> Vec<_> {
-            links.into_iter().map(|(person, _)| *person).collect()
+        let role = Listed {
+            role: self.settings.member,
+            reason: messages::NOT_A_MEMBER,
+            on_list: linked
+                .iter()
+                .filter(|(_, id)| existing.contains(id))
+                .map(|(person, _)| *person)
+                .collect(),
+            known: linked.iter().map(|(person, _)| *person).collect(),
         };
-        let (present, gone) = (people(present), people(gone));
-        let still_linked = count(present.len());
-        let linked = count(linked.len());
-
-        let total_before = state::number(store, MEMBERS_TOTAL).await?.unwrap_or(total);
-        let linked_before = state::number(store, MEMBERS_LINKED)
-            .await?
-            .unwrap_or(linked);
-        let trouble = if present.is_empty() || total < still_linked {
-            Some((EMPTY, None))
-        } else if sharp_drop(total_before, total) {
-            Some((SHRUNK, Some(accept(MEMBERS_TOTAL, total))))
-        } else if sharp_drop(linked_before, still_linked) {
-            Some((SHRUNK, Some(accept(MEMBERS_LINKED, still_linked))))
-        } else {
-            None
-        };
-        if self.list_trouble(Service::MembershipList, trouble) {
-            return Ok(true);
-        }
-        let member = self.settings.member;
-        state::close_reviews(store, member, present).await?;
-        if !self
-            .put_up_for_review(context, member, gone, messages::NOT_A_MEMBER)
-            .await?
-        {
-            return Ok(false);
-        }
-        let sizes = vec![(MEMBERS_TOTAL, total), (MEMBERS_LINKED, still_linked)];
-        state::set_numbers(store, sizes).await?;
-        Ok(true)
+        // It cannot hold fewer people than were just found on it.
+        let broken = total == 0 || total < count(role.on_list.len());
+        self.review_list(context, List::Members, total, broken, vec![role])
+            .await
     }
 
     /// Looks for Launchpad roles that the bot gave to people who are not on the dashboard's list
-    /// any more. Returns whether it got an answer.
+    /// any more. Returns whether the check is done for today.
     pub(super) async fn review_launchpad(&self, context: &Context) -> Result<bool, Failure> {
-        let store = &context.store;
         let list = self.dashboard.launchpad().await;
         self.signals.note(Service::Dashboard, &list);
         let Ok(list) = list else { return Ok(false) };
-        let mut given = Vec::new();
+        let mut roles = Vec::new();
         for kind in [Kind::Builder, Kind::Mentor] {
             let role = self.launchpad_role(kind);
-            given.push((kind, role, state::given(store, role, true).await?));
+            let given = state::given(&context.store, role, true).await?;
+            roles.push(Listed {
+                role,
+                reason: messages::NOT_IN_LAUNCHPAD,
+                on_list: list
+                    .iter()
+                    .filter(|(_, listed)| *listed == kind)
+                    .map(|(person, _)| *person)
+                    .collect(),
+                known: given.into_keys().collect(),
+            });
         }
-        let total = count(list.len());
-        let before = state::number(store, LAUNCHPAD_TOTAL).await?;
-        let nothing_given = given.iter().all(|(_, _, people)| people.is_empty());
-        let trouble = if list.is_empty() {
-            // Before the first cohort, an empty list is simply right.
-            (!nothing_given).then_some((EMPTY, None))
-        } else if sharp_drop(before.unwrap_or(total), total) {
-            Some((SHRUNK, Some(accept(LAUNCHPAD_TOTAL, total))))
-        } else {
-            None
+        // Before the first cohort, an empty list is simply right.
+        let broken = list.is_empty() && roles.iter().any(|role| !role.known.is_empty());
+        self.review_list(context, List::Launchpad, count(list.len()), broken, roles)
+            .await
+    }
+
+    /// Puts people up for review who have a role but are not on its list. If the list may be
+    /// wrong, it puts up nobody: officers have to say first that it is right.
+    async fn review_list(
+        &self,
+        context: &Context,
+        list: List,
+        total: i64,
+        broken: bool,
+        roles: Vec<Listed>,
+    ) -> Result<bool, Failure> {
+        let store = &context.store;
+        let service = service(list);
+        if broken {
+            self.list_trouble(service, EMPTY, None);
+            return Ok(false);
+        }
+        let known = roles.iter().flat_map(|role| role.known.iter().copied());
+        let Some(members) = self.members_among(context, known.collect()).await else {
+            return Ok(false);
         };
-        if self.list_trouble(Service::LaunchpadList, trouble) {
-            return Ok(true);
-        }
-        for (kind, role, people) in given {
-            let (present, gone): (Vec<_>, Vec<_>) = people
-                .into_keys()
-                .partition(|person| list.contains(&(*person, kind)));
-            state::close_reviews(store, role, present).await?;
-            if !self
-                .put_up_for_review(context, role, gone, messages::NOT_IN_LAUNCHPAD)
-                .await?
-            {
-                return Ok(false);
+        let before = state::last_total(store, list).await?.unwrap_or(total);
+        let mut doubtful = sharp_drop(before, total);
+        let mut shape = Shape {
+            total,
+            gone: [0; 2],
+        };
+        let mut gone = Vec::new();
+        for (listed, missing) in roles.into_iter().zip(&mut shape.gone) {
+            let role = listed.role;
+            let back = listed.known.intersection(&listed.on_list).copied();
+            state::close_reviews(store, role, back.collect()).await?;
+            let has_role = |person: &&Id<UserMarker>| {
+                let member = members.get(person);
+                member.is_some_and(|member| member.roles.contains(&role))
+            };
+            let holders: Vec<_> = listed.known.iter().filter(has_role).collect();
+            let reviews = state::reviews(store, role).await?;
+            let new = holders.iter().copied().filter(|person| {
+                !listed.on_list.contains(person) && !reviews.people.contains(person)
+            });
+            let new: Vec<_> = new
+                .map(|person| Gone {
+                    person: *person,
+                    role,
+                    reason: listed.reason,
+                })
+                .collect();
+            if new.is_empty() {
+                continue;
             }
+            // Those already up for review count too, so that a list that shrinks a little every
+            // day does not get past this.
+            *missing = count(new.len()) + reviews.unconfirmed;
+            doubtful |= listed.on_list.is_empty() || too_many(*missing, count(holders.len()));
+            gone.extend(new);
         }
-        state::set_numbers(store, vec![(LAUNCHPAD_TOTAL, total)]).await?;
+        if doubtful && let Some(question) = state::question_list(store, list, shape).await? {
+            let question = Question {
+                accept: format!("accept:{}:{question}", list.name()),
+                people: count(gone.len()),
+            };
+            self.list_trouble(service, SHRUNK, Some(question));
+            return Ok(false);
+        }
+        self.signals.works(service);
+        let now = context.clock.now();
+        state::accept_list(store, list, total, gone, doubtful, now).await?;
         Ok(true)
     }
 
-    fn list_trouble(&self, list: Service, trouble: Option<(&'static str, Option<String>)>) -> bool {
-        let Some((text, accept)) = trouble else {
-            self.signals.works(list);
-            return false;
-        };
+    fn list_trouble(&self, list: Service, text: &'static str, question: Option<Question>) {
         let trouble = Trouble {
             text,
             lasting: true,
-            accept,
+            question,
         };
         self.signals.trouble(list, trouble);
-        true
     }
 
-    /// Asks officers about those who are in the server and still have the role. Returns `false`
-    /// if Discord did not answer.
-    async fn put_up_for_review(
+    /// Whether the person is on the list again that a review says they left.
+    pub(super) async fn is_back(
         &self,
+        request: &Request,
         context: &Context,
-        role: Id<RoleMarker>,
-        gone: Vec<Id<UserMarker>>,
-        reason: &'static str,
     ) -> Result<bool, Failure> {
-        let reviewed = state::reviewed(&context.store, role).await?;
-        for person in gone {
-            if reviewed.contains(&person) {
-                continue;
-            }
-            let member = context.members.fetch(person).await;
-            self.signals.note(Service::Discord, &member);
-            let Ok(member) = member else {
+        if request.role == self.settings.member {
+            let membership = state::membership(&context.store, request.person).await?;
+            let Some(membership) = membership else {
                 return Ok(false);
             };
-            if member.is_some_and(|member| member.roles.contains(&role)) {
-                let now = context.clock.now();
-                state::ask_for_review(&context.store, person, role, reason, now).await?;
-            }
+            let answer = context
+                .member_lookup
+                .existing(std::slice::from_ref(&membership))
+                .await
+                .map_err(|_| UNSURE)?;
+            return match (answer.ids.contains(&membership), answer.total) {
+                (false, 0) => Err(UNSURE),
+                (back, _) => Ok(back),
+            };
         }
-        Ok(true)
+        let kind = self
+            .kind(request.role)
+            .ok_or(Failure("the bot's settings no longer include this role"))?;
+        let list = self.dashboard.launchpad().await.map_err(|_| UNSURE)?;
+        if list.is_empty() {
+            return Err(UNSURE);
+        }
+        Ok(list.contains(&(request.person, kind)))
+    }
+
+    /// Those of `people` who are in the server, or `None` if Discord did not say.
+    async fn members_among(
+        &self,
+        context: &Context,
+        people: BTreeSet<Id<UserMarker>>,
+    ) -> Option<BTreeMap<Id<UserMarker>, Member>> {
+        if people.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        let members = find_members(context, &people).await;
+        self.signals.note(Service::People, &members);
+        members.ok()
+    }
+}
+
+/// What a list says about one role.
+struct Listed {
+    role: Id<RoleMarker>,
+    reason: &'static str,
+    on_list: BTreeSet<Id<UserMarker>>,
+    /// Everyone who was linked, or whom the bot gave the role.
+    known: BTreeSet<Id<UserMarker>>,
+}
+
+pub const fn service(list: List) -> Service {
+    match list {
+        List::Members => Service::MembershipList,
+        List::Launchpad => Service::LaunchpadList,
     }
 }
 
@@ -284,16 +374,10 @@ fn count(length: usize) -> i64 {
     length.try_into().unwrap_or(i64::MAX)
 }
 
-fn accept(size: &str, value: i64) -> String {
-    format!("accept:{size}:{value}")
-}
-
-/// Everyone on the list who is in the server.
-async fn everyone_on(
+async fn find_members(
     context: &Context,
-    list: &LaunchpadList,
+    wanted: &BTreeSet<Id<UserMarker>>,
 ) -> Result<BTreeMap<Id<UserMarker>, Member>, SendError> {
-    let wanted: BTreeSet<_> = list.iter().map(|(person, _)| *person).collect();
     let mut found = BTreeMap::new();
     let mut after = None;
     loop {

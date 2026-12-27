@@ -5,7 +5,7 @@ use crate::{
     Boxed,
     error::{Failure, SendError},
     features::Context,
-    outbound::{Existing, Mail, MailSender, MemberLookup},
+    outbound::{Existing, Mail, MailSender, MemberLookup, Sent},
     store::Store,
 };
 use rusqlite::params;
@@ -26,6 +26,7 @@ const PATIENCE: i64 = 5 * 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
     Discord,
+    People,
     Email,
     Database,
     Membership,
@@ -38,8 +39,9 @@ pub enum Service {
 }
 
 impl Service {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Discord,
+        Self::People,
         Self::Email,
         Self::Database,
         Self::Membership,
@@ -55,6 +57,7 @@ impl Service {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Discord => "Discord",
+            Self::People => "Reading the server's members",
             Self::Email => "Email",
             Self::Database => "The bot's database",
             Self::Membership => "The website's membership lookup",
@@ -74,8 +77,16 @@ pub struct Trouble {
     pub text: &'static str,
     /// It will not pass by itself.
     pub lasting: bool,
-    /// The action of a button with which officers confirm that a much shorter list is right.
-    pub accept: Option<String>,
+    pub question: Option<Question>,
+}
+
+/// A list that looks wrong, for officers to confirm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// The action of the button that says it is right.
+    pub accept: String,
+    /// How many people would then be put up for review.
+    pub people: i64,
 }
 
 /// What was last seen of each service. Anything may note a result; [`Alerts::report`] tells
@@ -109,7 +120,7 @@ impl Signals {
                 Trouble {
                     text: Failure::from(*error).0,
                     lasting: matches!(error, SendError::Refused(_) | SendError::Limited),
-                    accept: None,
+                    question: None,
                 },
             ),
         }
@@ -162,22 +173,31 @@ impl MemberLookup for Watched<dyn MemberLookup> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct History {
     failing_since: Option<i64>,
+    /// When officers were last told, and of which problem.
     alerted_at: Option<i64>,
+    problem: Option<String>,
 }
 
 impl History {
     /// Whether officers know about the failure that is going on now.
-    fn reported(self) -> bool {
+    fn reported(&self) -> bool {
         self.failing_since
             .is_some_and(|since| self.alerted_at >= Some(since))
     }
 
-    fn is_due(self, since: i64, lasting: bool, now: i64) -> bool {
-        let wait = if self.reported() { REPEAT } else { QUIET };
-        (lasting || now - since >= PATIENCE) && self.alerted_at.is_none_or(|at| now - at >= wait)
+    fn is_due(&self, trouble: &Trouble, since: i64, now: i64) -> bool {
+        // Another lasting problem needs something else done, so it does not wait a day.
+        let known = !trouble.lasting || self.problem.as_deref() == Some(trouble.text);
+        let wait = if self.reported() && known {
+            REPEAT
+        } else {
+            QUIET
+        };
+        (trouble.lasting || now - since >= PATIENCE)
+            && self.alerted_at.is_none_or(|at| now - at >= wait)
     }
 }
 
@@ -197,14 +217,14 @@ impl Alerts {
         let now = context.clock.now();
         for (service, trouble) in signals.take() {
             let known = self.known.get_or_insert_default();
-            let before = known.get(&service).copied().unwrap_or_default();
-            let mut after = before;
+            let before = known.get(&service).cloned().unwrap_or_default();
+            let mut after = before.clone();
             let message = match &trouble {
                 Some(trouble) => {
                     let since = *after.failing_since.get_or_insert(now);
                     tracing::warn!(service = service.name(), "{}", trouble.text);
                     before
-                        .is_due(since, trouble.lasting, now)
+                        .is_due(trouble, since, now)
                         .then(|| messages::alert(service, trouble))
                 }
                 None => {
@@ -213,24 +233,42 @@ impl Alerts {
                 }
             };
             if let Some(message) = message {
-                if let Err(error) = context.outbound.officer_notice(&message).await {
-                    tracing::error!("officers could not be told about a failure: {error}");
-                    // Keep that they do not know, or that they were not told of the recovery.
-                    if trouble.is_none() {
-                        signals.works(service);
-                        continue;
+                match (context.outbound.officer_notice(&message).await, &trouble) {
+                    (Ok(Sent::Yes), Some(trouble)) => {
+                        after.alerted_at = Some(now);
+                        after.problem = Some(trouble.text.to_owned());
                     }
-                } else if trouble.is_some() {
-                    after.alerted_at = Some(now);
+                    // In practice mode, officers were not told anything.
+                    (Ok(_), _) => {}
+                    (Err(error), _) => {
+                        tracing::error!("officers could not be told about a failure: {error}");
+                        // Keep that they do not know, or that they were not told of the recovery.
+                        if trouble.is_none() {
+                            signals.works(service);
+                            continue;
+                        }
+                    }
                 }
             }
             if after != before {
-                known.insert(service, after);
+                known.insert(service, after.clone());
                 if let Err(error) = save(&context.store, service, after).await {
                     tracing::error!("an alert could not be recorded: {error}");
                 }
             }
         }
+    }
+
+    /// Lets the next alert about this service go out at once: an officer answered the last one.
+    pub async fn answered(&mut self, service: Service, store: &Store) -> Result<(), Failure> {
+        if self.known.is_none() {
+            self.known = Some(load(store).await?);
+        }
+        let Some(history) = self.known.get_or_insert_default().get_mut(&service) else {
+            return Ok(());
+        };
+        history.alerted_at = None;
+        save(store, service, history.clone()).await
     }
 
     /// The services that are failing now.
@@ -246,11 +284,12 @@ impl Alerts {
 async fn load(store: &Store) -> Result<BTreeMap<Service, History>, Failure> {
     let rows: Vec<(String, History)> = store
         .call(|db| {
-            db.prepare("SELECT service, failing_since, alerted_at FROM roles_alerts")?
+            db.prepare("SELECT service, failing_since, alerted_at, problem FROM roles_alerts")?
                 .query_map([], |row| {
                     let history = History {
                         failing_since: row.get(1)?,
                         alerted_at: row.get(2)?,
+                        problem: row.get(3)?,
                     };
                     Ok((row.get(0)?, history))
                 })?
@@ -270,9 +309,14 @@ async fn save(store: &Store, service: Service, history: History) -> Result<(), F
     store
         .call(move |db| {
             db.execute(
-                "INSERT OR REPLACE INTO roles_alerts (service, failing_since, alerted_at)
-                 VALUES (?1, ?2, ?3)",
-                params![service.name(), history.failing_since, history.alerted_at],
+                "INSERT OR REPLACE INTO roles_alerts (service, failing_since, alerted_at, problem)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    service.name(),
+                    history.failing_since,
+                    history.alerted_at,
+                    history.problem
+                ],
             )
         })
         .await?;

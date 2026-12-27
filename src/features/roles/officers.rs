@@ -1,9 +1,11 @@
 //! What people press and type: asking for help, and everything officers decide.
 
 use super::{
-    Roles, messages,
-    review::{self, Outcome, change_role},
-    state::{self, Decision, Filed, Kind, Request},
+    DAY, Roles,
+    alerts::Service,
+    messages,
+    review::{Outcome, change_role, service},
+    state::{self, Decision, Filed, Kind, List, Request},
 };
 use crate::{
     error::Failure,
@@ -21,15 +23,13 @@ use twilight_model::{
 pub const SUMMARY: &str = "roles-summary";
 pub const FORGET: &str = "roles-forget";
 
-const DAY: i64 = 24 * 60 * 60;
-
 /// A button's action, read from its `custom_id`. Treat it as something a stranger wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Help(&'static str),
     Decide(i64, Decision),
-    /// The setting that a shorter list belongs to, and its length.
-    Accept(&'static str, i64),
+    /// The number of the question about this list.
+    Accept(List, i64),
     Forget(Id<UserMarker>),
 }
 
@@ -41,15 +41,8 @@ impl Action {
             "yes" => Self::Decide(value.parse().ok()?, Decision::Yes),
             "no" => Self::Decide(value.parse().ok()?, Decision::No),
             "accept" => {
-                let (list, size) = value.split_once(':')?;
-                let list = [
-                    review::MEMBERS_TOTAL,
-                    review::MEMBERS_LINKED,
-                    review::LAUNCHPAD_TOTAL,
-                ]
-                .into_iter()
-                .find(|known| *known == list)?;
-                Self::Accept(list, size.parse().ok().filter(|size| *size > 0)?)
+                let (list, question) = value.split_once(':')?;
+                Self::Accept(List::parse(list)?, question.parse().ok()?)
             }
             "forget" => Self::Forget(value.parse().ok()?),
             _ => return None,
@@ -82,20 +75,26 @@ impl Roles {
             Some(Action::Decide(id, decision)) => {
                 self.decide(press, who, id, decision, context).await?;
             }
-            Some(Action::Accept(list, size)) => {
-                let checked = if list == review::LAUNCHPAD_TOTAL {
-                    review::LAUNCHPAD_CHECKED
+            Some(Action::Accept(list, question)) => {
+                let confirmed = state::confirm_list(&context.store, list, question).await?;
+                reply(if confirmed {
+                    messages::replace(&format!(
+                        "<@{who}> confirmed the shorter list. The bot checks it again."
+                    ))
                 } else {
-                    review::MEMBERS_CHECKED
-                };
-                // A check that never ran is due at once.
-                state::set_numbers(&context.store, vec![(list, size), (checked, 0)]).await?;
-                let text = format!("<@{who}> confirmed the shorter list. The bot checks it again.");
-                reply(messages::replace(&text)).await?;
+                    messages::private_text(
+                        "The list has changed since this message. The bot checks it again now, \
+                         and asks again if it still looks wrong.",
+                    )
+                })
+                .await?;
+                let mut alerts = self.alerts.lock().await;
+                alerts.answered(service(list), &context.store).await?;
             }
             Some(Action::Forget(person)) => {
                 let forgotten = state::forget(&context.store, person).await?;
-                let text = messages::forgotten(person, forgotten);
+                self.waiting().retain(|(waiting, _), _| *waiting != person);
+                let text = messages::forgotten(person, &forgotten);
                 reply(messages::replace(&text)).await?;
                 self.take_out_of_messages(press, text, context).await?;
             }
@@ -121,11 +120,7 @@ impl Roles {
         }
         if !by_hand.is_empty() {
             text.push_str("\n\n");
-            text.push_str(&messages::delete_by_hand(
-                context.guild,
-                self.settings.channel,
-                &by_hand,
-            ));
+            text.push_str(&messages::delete_by_hand(context.guild, &by_hand));
         }
         if left > by_hand.len() {
             text.push_str("\n\nSome messages here still name them. The bot keeps trying.");
@@ -134,8 +129,8 @@ impl Roles {
             .interactions
             .edit(press, &messages::text(text))
             .await?;
-        for message in by_hand {
-            state::redacted(store, message).await?;
+        for posted in by_hand {
+            state::redacted(store, posted.message).await?;
         }
         Ok(())
     }
@@ -152,11 +147,13 @@ impl Roles {
         let Some(InteractionData::ApplicationCommand(command)) = &press.data else {
             return Err(Failure("a button of the roles feature is not known"));
         };
-        let message = match command.name.as_str() {
+        match command.name.as_str() {
             SUMMARY => {
                 let since = context.clock.now() - DAY;
                 let counts = state::counts(&context.store, since).await?;
-                messages::summary(&counts, &self.alerts.lock().await.failing())
+                let summary = messages::summary(&counts, &self.alerts.lock().await.failing());
+                let response = messages::private(summary);
+                context.interactions.respond(press, &response).await?;
             }
             FORGET => {
                 let person = command
@@ -166,12 +163,20 @@ impl Roles {
                         CommandOptionValue::User(person) => Some(person),
                         _ => None,
                     });
-                messages::confirm_forget(person.ok_or(Failure("a command came without a person"))?)
+                let person = person.ok_or(Failure("a command came without a person"))?;
+                // The dashboard can take longer than Discord waits for a first response.
+                let later = messages::private_later();
+                context.interactions.respond(press, &later).await?;
+                let list = self.dashboard.launchpad().await;
+                self.signals.note(Service::Dashboard, &list);
+                let on_list = list
+                    .ok()
+                    .map(|list| list.iter().any(|(one, _)| *one == person));
+                let question = messages::confirm_forget(person, on_list);
+                context.interactions.edit(press, &question).await?;
             }
             _ => return Err(Failure("a command of the roles feature is not known")),
-        };
-        let response = messages::private(message);
-        context.interactions.respond(press, &response).await?;
+        }
         Ok(())
     }
 
@@ -253,6 +258,7 @@ impl Roles {
                 },
             )),
         };
+        let changed = matches!(result, Ok((Decision::Yes, _)));
         let message = match result {
             Ok((decision, outcome)) => {
                 let text = format!("**{outcome}** by <@{officer}>.");
@@ -264,9 +270,26 @@ impl Roles {
                 released.then(|| messages::try_again(&request, &format!("Not done: {problem}.")))
             }
         };
-        // The person's data was deleted meanwhile, so the message must not name them again.
-        let message = message.unwrap_or_else(|| messages::redacted(id));
+        if let Some(message) = message {
+            context.interactions.edit(press, &message).await?;
+            return Ok(());
+        }
+        if state::exists(store, id).await? {
+            // Another officer took it over and settled it.
+            return Ok(());
+        }
+        // The person's data was deleted meanwhile. Delete what this decision stored since, and do
+        // not name them again.
+        state::forget(store, request.person).await?;
+        let message = if changed {
+            messages::redacted_late(id)
+        } else {
+            messages::redacted(id)
+        };
         context.interactions.edit(press, &message).await?;
+        if let Some(shown) = &press.message {
+            state::redacted(store, shown.id).await?;
+        }
         Ok(())
     }
 
@@ -286,6 +309,13 @@ impl Roles {
             action,
             reason,
         };
+        // The list is read once a day, so they may have renewed since.
+        if request.kind == Kind::Review && self.is_back(request, context).await? {
+            return Ok((Decision::Closed, "They are on the list again. Closed"));
+        }
+        if !state::is_claimed(&context.store, request.id).await? {
+            return Ok((Decision::Closed, "Closed"));
+        }
         match change_role(context, change).await? {
             Outcome::Changed => Ok((Decision::Yes, done)),
             Outcome::Already => Ok((Decision::Yes, "Nothing left to change. Closed")),

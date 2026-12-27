@@ -4,7 +4,7 @@
 use super::{
     NAME,
     alerts::{Service, Trouble},
-    state::{Counts, Forgotten, Kind, LogEntry, Request},
+    state::{Counts, Forgotten, Kind, LogEntry, Posted, Request},
 };
 use crate::{features::custom_id, outbound::Outgoing};
 use std::fmt::Write as _;
@@ -16,7 +16,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{GuildMarker, UserMarker},
     },
 };
 
@@ -24,18 +24,19 @@ pub const OFFICERS_ONLY: &str = "Only officers can do this.";
 pub const FAILED: &str = "Something went wrong. Please try again in a few minutes.";
 
 /// Why someone needs an officer: the code in the button's `custom_id`, and what officers read.
-/// Any other code counts as the first one.
+/// Any other code counts as the first one. Anyone can press any button, so each is only what the
+/// person says.
 const HELP_REASONS: [(&str, &str); 4] = [
-    ("asked", "asked an officer for help with verification"),
+    ("asked", "asks an officer for help with verification"),
     (
         "lapsed",
-        "can no longer use the email address they signed up with",
+        "says they can't use the email address they signed up with",
     ),
     (
         "second-account",
-        "proved a membership that is linked to another Discord account",
+        "says their membership is linked to another Discord account",
     ),
-    ("too-many-codes", "entered too many wrong codes"),
+    ("too-many-codes", "says they entered too many wrong codes"),
 ];
 
 /// The known code that `code` stands for, so that nothing else is ever stored.
@@ -83,7 +84,7 @@ fn question(request: &Request) -> String {
                 .find(|(code, _)| *code == request.reason);
             let reason = known.unwrap_or(&HELP_REASONS[0]).1;
             format!(
-                "**Help request {}**\n<@{person}> {reason}.\nCheck who they are. **Approve** gives them <@&{role}>.",
+                "**Help request {}**\n<@{person}> {reason}.\nThe bot has not confirmed any membership for this person. Check who they are first. **Approve** gives them <@&{role}>.",
                 request.id
             )
         }
@@ -129,17 +130,24 @@ pub fn try_again(request: &Request, problem: &str) -> Outgoing {
 }
 
 pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {
-    let components = trouble.accept.as_ref().map_or_else(Vec::new, |action| {
-        row(vec![button(
+    let mut message = text(format!(
+        "**Problem: {}**\n{}.",
+        service.name(),
+        trouble.text
+    ));
+    if let Some(question) = &trouble.question {
+        let _ = write!(
+            message.text,
+            "\nPeople it would put up for review: {}.",
+            question.people
+        );
+        message.components = row(vec![button(
             "The new list is right",
             ButtonStyle::Danger,
-            action,
-        )])
-    });
-    Outgoing {
-        text: format!("**Problem: {}**\n{}.", service.name(), trouble.text),
-        components,
+            &question.accept,
+        )]);
     }
+    message
 }
 
 pub fn recovered(service: Service) -> Outgoing {
@@ -196,13 +204,27 @@ pub fn summary(counts: &Counts, failing: &[Service]) -> Outgoing {
     text(message)
 }
 
-pub fn confirm_forget(person: Id<UserMarker>) -> Outgoing {
+/// `on_launchpad` is `None` if the bot could not find out.
+pub fn confirm_forget(person: Id<UserMarker>, on_launchpad: Option<bool>) -> Outgoing {
+    let mut text = format!(
+        "Delete what the bot stores about <@{person}>? This cannot be undone.\n\
+         Their open requests are closed. Their limits, such as failed codes, start again.\n\
+         Their roles do not change. If they have the Member role, take it away in Discord as part \
+         of this: another Discord account can then use their membership."
+    );
+    text.push_str(match on_launchpad {
+        Some(false) => "",
+        Some(true) => {
+            "\n**They are still on the Launchpad list.** Remove them there first. Otherwise the \
+             bot gives their role back within minutes, and stores that."
+        }
+        None => {
+            "\nThe bot could not read the Launchpad list. If they are on it, remove them there \
+             first. Otherwise the bot gives their role back, and stores that."
+        }
+    });
     Outgoing {
-        text: format!(
-            "Delete what the bot stores about <@{person}>? This cannot be undone.\n\
-             Their open requests are closed. Their limits, such as failed codes, start again.\n\
-             Their roles do not change: take those away in Discord if you need to."
-        ),
+        text,
         components: row(vec![button(
             "Delete",
             ButtonStyle::Danger,
@@ -212,10 +234,11 @@ pub fn confirm_forget(person: Id<UserMarker>) -> Outgoing {
 }
 
 /// What was deleted, and what was not.
-pub fn forgotten(person: Id<UserMarker>, forgotten: Forgotten) -> String {
+pub fn forgotten(person: Id<UserMarker>, forgotten: &Forgotten) -> String {
     let mut message = format!(
         "Deleted {} stored records about <@{person}>. Their open requests are closed, and their \
-         limits, such as failed codes, start again. Their roles did not change.\n\
+         limits, such as failed codes, start again. Their roles did not change. If they have the \
+         Member role, take it away in Discord now: another account can use their membership.\n\
          Not deleted: entries in this server's role log messages, and backups.",
         forgotten.rows
     );
@@ -224,22 +247,31 @@ pub fn forgotten(person: Id<UserMarker>, forgotten: Forgotten) -> String {
             "\nThe bot keeps only their Discord ID, to know that it must not invite them again.",
         );
     }
+    if !forgotten.unsure.is_empty() {
+        message.push_str(
+            "\nDiscord did not confirm every message about them. Search this channel for these \
+             requests, and delete by hand what still names them:",
+        );
+        for request in forgotten.unsure.iter().take(LINKS) {
+            let _ = write!(message, " {request}");
+        }
+    }
     message
 }
 
+/// More links would not fit in one message.
+pub const LINKS: usize = 8;
+
 /// Asks officers to delete messages that the bot could not change, with a link to each.
-pub fn delete_by_hand(
-    guild: Id<GuildMarker>,
-    channel: Id<ChannelMarker>,
-    messages: &[Id<MessageMarker>],
-) -> String {
-    // More links would not fit in one message. A person can ask for help only a few times.
-    const LINKS: usize = 10;
+pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
     let mut text = String::from(
         "The bot could not take a deleted person out of these messages. Please delete them by \
          hand if they are still there:",
     );
-    for message in messages.iter().take(LINKS) {
+    for Posted {
+        message, channel, ..
+    } in messages
+    {
         let _ = write!(
             text,
             "\nhttps://discord.com/channels/{guild}/{channel}/{message}"
@@ -253,6 +285,15 @@ pub fn redacted(request: i64) -> Outgoing {
     text(format!(
         "**Request {request}** is closed: the person's data was deleted."
     ))
+}
+
+/// The same, when an officer's decision was being carried out at that moment.
+pub fn redacted_late(request: i64) -> Outgoing {
+    let mut message = redacted(request);
+    message
+        .text
+        .push_str(" Their role was changed at the same moment, so check it in Discord.");
+    message
 }
 
 /// An answer that only the person who pressed can see.
