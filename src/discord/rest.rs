@@ -116,7 +116,7 @@ impl Rest {
             .content(&message.text)
             .components(&message.components)
             .await
-            .map_err(|error| send_error(&error))?;
+            .map_err(|error| send_error(&error))?
             .model()
             .await
             .map_err(|_| UNREADABLE)?;
