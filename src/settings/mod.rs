@@ -28,7 +28,7 @@ use crate::{
     error::SendError,
     features::{Context, Registry},
     officer_channel::{ChannelPrivacy, NotPrivate, Viewer},
-    outbound::{ChannelMessages as _, Outgoing, RoleChanges, Sent},
+    outbound::{ChannelMessages as _, Outbound, Outgoing, RoleChanges, Sent},
     services::Services,
     store::{Store, StoreError},
 };
@@ -379,6 +379,8 @@ pub struct Follower {
     practice: bool,
     /// That could not be saved yet.
     unsaved: bool,
+    /// Set while the bot runs.
+    outbound: Option<Outbound>,
     refused: Option<(i64, Refusal)>,
     /// Stands for the refused revision and its content.
     refused_key: String,
@@ -432,6 +434,7 @@ impl Follower {
             chosen,
             practice,
             unsaved: false,
+            outbound: None,
             refused: None,
             refused_key: String::new(),
             told,
@@ -509,6 +512,11 @@ impl Follower {
             self.log_once(explain(NoAnswer::Unreadable));
             return false;
         };
+        let stop = settings.get("practiceMode") == Some(&Value::Bool(true));
+        if stop && let Some(outbound) = &self.outbound {
+            // The checks and saving can take a while, or fail.
+            outbound.practice_from_now_on();
+        }
         match self.judge(revision, settings).await {
             Answer::Unchanged => {
                 self.refused = None;
@@ -539,7 +547,7 @@ impl Follower {
                 }
             },
         }
-        settings.get("practiceMode") == Some(&Value::Bool(true)) && self.practice_at_once().await
+        stop && self.practice_at_once().await
     }
 
     /// Turns practice mode on although the revision that says so is not accepted. True if the bot
@@ -714,6 +722,7 @@ impl Follower {
     /// Asks again and again. Resolves once new settings are saved, for a restart.
     pub async fn follow(mut self, context: Context) {
         let every = self.services.settings_every;
+        self.outbound = Some(context.outbound.clone());
         loop {
             let waiting = self.tell(&context).await;
             self.report().await;
@@ -721,9 +730,6 @@ impl Follower {
             if self.check().await {
                 tracing::info!("stopping, to start again with the new settings");
                 return;
-            }
-            if self.unsaved {
-                context.outbound.practice_from_now_on();
             }
         }
     }

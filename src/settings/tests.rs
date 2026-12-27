@@ -1175,3 +1175,18 @@ async fn practice_mode_that_cannot_be_saved_at_the_start_counts_all_the_same() {
     assert!(!follower.check().await);
     assert!(practice(&follower));
 }
+
+#[tokio::test]
+async fn nothing_goes_out_while_a_revision_with_practice_mode_is_checked() {
+    let mut rig = Rig::new(OFF).await;
+    rig.services.settings_every = Duration::from_millis(20);
+    // The Discord library waits for an answer that never comes.
+    rig.discord.answer(("guilds/200/roles", 429, json!({})));
+    rig.save(1, json!({"practiceMode": true}));
+    let fakes = Fakes::new();
+    let follower = rig.follower().await;
+    let following = tokio::spawn(follower.follow(fakes.context.clone()));
+    crate::testing::until(|| fakes.context.outbound.is_practicing()).await;
+    assert!(!following.is_finished());
+    following.abort();
+}
