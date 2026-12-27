@@ -1,16 +1,11 @@
 //! Verification with the real bot, from a new member to their role, against local servers.
 
-use public_server_bot::{
-    Boxed,
-    error::Failure,
-    features::{Context, Feature, Incoming},
-    testing::{
-        BOT, PERSON,
-        app::{Setup, TestApp, channel_line, dm_line},
-        http::{FakeHttp, Request},
-        payloads::{button_json, command_json, form_json, member_json, role, user},
-        until, within,
-    },
+use public_server_bot::testing::{
+    BOT, PERSON,
+    app::{Setup, TellsWhenStopping, TestApp, channel_line, dm_line},
+    http::{FakeHttp, Request},
+    payloads::{button_json, command_json, form_json, member_json, role, user},
+    until, within,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -261,6 +256,9 @@ async fn each_failing_service_leaves_the_bot_running() {
         .answer(("/member-id", 401, json!({"error": EMAIL})));
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
     assert!(answer(&app, 2).await.starts_with("Sorry"));
+    ended(&app, 1).await;
+    // That one counts too, so the next has to wait a minute.
+    app.clock.advance(61);
 
     services
         .website
@@ -363,33 +361,6 @@ async fn a_hanging_lookup_does_not_stop_the_buttons() {
     .await;
     let press = app.discord.wait_for("/callback", 17).await;
     assert_eq!(body(&press)["type"], 9);
-}
-
-/// Its job lasts until the bot stops all jobs, and tells when that happens.
-struct TellsWhenStopping(Arc<Notify>);
-
-impl Feature for TellsWhenStopping {
-    fn name(&self) -> &'static str {
-        "stopping"
-    }
-
-    fn handle<'a>(&'a self, _: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn tasks(&self, _: &Context) -> Vec<Boxed<'static, ()>> {
-        struct Tell(Arc<Notify>);
-        impl Drop for Tell {
-            fn drop(&mut self) {
-                self.0.notify_one();
-            }
-        }
-        let tell = Tell(self.0.clone());
-        vec![Box::pin(async move {
-            let _tell = tell;
-            std::future::pending().await
-        })]
-    }
 }
 
 /// The person was told that a code is on its way, so a restart must not lose it.
