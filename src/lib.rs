@@ -10,6 +10,7 @@ pub mod features;
 pub mod health;
 pub mod outbound;
 pub mod privacy_check;
+pub mod services;
 pub mod store;
 #[cfg(feature = "testing")]
 pub mod testing;

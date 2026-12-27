@@ -18,7 +18,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::oneshot, task::JoinHandle, time};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinHandle,
+};
 use tracing::Level;
 use twilight_model::gateway::Intents;
 
@@ -106,10 +109,12 @@ impl Feature for Mentions {
     }
 }
 
-/// Notes what it is given. Its button "crash" panics, "fail" fails and "slow" takes a while.
+/// Notes what it is given. Its button "crash" panics, "fail" fails and "slow" waits.
 struct Recorder {
     name: &'static str,
     seen: Seen,
+    /// Lets the button "slow" finish.
+    release: Arc<Notify>,
 }
 
 impl Feature for Recorder {
@@ -126,7 +131,7 @@ impl Feature for Recorder {
                     match action {
                         "crash" => panic!("synthetic"),
                         "fail" => return Err(Failure("synthetic failure")),
-                        "slow" => time::sleep(Duration::from_millis(300)).await,
+                        "slow" => self.release.notified().await,
                         _ => {}
                     }
                     action.to_owned()
@@ -147,15 +152,17 @@ impl Feature for Recorder {
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
-fn recorders() -> (Vec<Arc<dyn Feature>>, Seen) {
+fn recorders() -> (Vec<Arc<dyn Feature>>, Seen, Arc<Notify>) {
+    let release = Arc::new(Notify::new());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let feature = |name| -> Arc<dyn Feature> {
         Arc::new(Recorder {
             name,
             seen: seen.clone(),
+            release: release.clone(),
         })
     };
-    (vec![feature("one"), feature("two")], seen)
+    (vec![feature("one"), feature("two")], seen, release)
 }
 
 #[tokio::test]
@@ -163,7 +170,7 @@ async fn events_reach_the_right_features() {
     let logs = Logs::default();
     let _guard = tracing::subscriber::set_default(logging(Level::INFO, logs.clone()));
     let server = FakeGateway::start().await;
-    let (features, seen) = recorders();
+    let (features, seen, release) = recorders();
     let mut bot = Bot::start(&server.url, features);
     let (mut connection, _) = within(server.accept_ready()).await;
 
@@ -209,6 +216,7 @@ async fn events_reach_the_right_features() {
     // Stopping lets it finish.
     bot.stop();
     within(connection.closed()).await;
+    release.notify_one();
     bot.finished().await.unwrap();
     let mut seen = seen.lock().unwrap().clone();
     seen.sort();
@@ -249,10 +257,11 @@ async fn silence_and_ended_jobs_stop_the_bot() {
         }
     }
     let server = FakeGateway::start().await;
-    let bot = Bot::with_silence_limit(&server.url, vec![], Duration::from_millis(200));
-    let _connection = within(server.accept_ready()).await;
+    // The server never says hello.
+    let bot = Bot::with_silence_limit(&server.url, vec![], Duration::from_millis(50));
     assert_eq!(bot.finished().await, Err(GatewayError::Silent));
 
+    let server = FakeGateway::start().await;
     let bot = Bot::start(&server.url, vec![Arc::new(ShortJob)]);
     assert_eq!(bot.finished().await, Err(GatewayError::TaskEnded));
 }
@@ -341,10 +350,12 @@ async fn a_refused_token_ends_the_run() {
 
 #[tokio::test]
 async fn stops_while_disconnected() {
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logging(Level::INFO, logs.clone()));
     // Nothing listens on this address once the listener is dropped.
     let url = FakeGateway::start().await.url;
     let mut bot = Bot::start(&url, vec![]);
-    time::sleep(Duration::from_millis(100)).await;
+    until(|| logs.text().contains("reconnecting failed")).await;
     bot.stop();
     assert_eq!(bot.finished().await, Ok(()));
 }

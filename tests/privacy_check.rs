@@ -1,14 +1,18 @@
 use public_server_bot::{
+    app::logging,
     privacy_check::{self, Check, Report, Tally},
     testing::{
-        BOT, CHANNEL, GUILD, TOKEN,
+        BOT, CHANNEL, GUILD, Logs, TOKEN,
         gateway::FakeGateway,
         http::FakeHttp,
         payloads::{application, message, user},
+        until,
     },
 };
 use serde_json::json;
-use std::{collections::HashMap, io::Write as _, time::Duration};
+use std::future::pending;
+use std::{collections::HashMap, io::Write as _};
+use tracing::Level;
 use twilight_model::id::Id;
 
 const PRIVATE: &str = "private-words";
@@ -18,7 +22,6 @@ fn check(server: &FakeGateway, http: &FakeHttp) -> Check {
         token: TOKEN.into(),
         guild: Id::new(GUILD),
         channel: Id::new(CHANNEL),
-        watch: Duration::from_secs(2),
         gateway_url: Some(server.url.clone()),
         http_host: Some(http.host.clone()),
     }
@@ -26,6 +29,8 @@ fn check(server: &FakeGateway, http: &FakeHttp) -> Check {
 
 #[tokio::test]
 async fn reports_counts_and_never_text() {
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logging(Level::DEBUG, logs.clone()));
     let mention = format!("<@{BOT}> {PRIVATE}");
     let server = FakeGateway::start().await;
     let http = FakeHttp::start(vec![
@@ -54,13 +59,14 @@ async fn reports_counts_and_never_text() {
         for (sequence, event) in (2..).zip(events) {
             connection.dispatch(sequence, "MESSAGE_CREATE", event).await;
         }
-        // Unreadable, so it is skipped.
+        // Sent last, and unreadable, so it is skipped with a warning.
         connection
             .dispatch(6, "MESSAGE_CREATE", json!({"content": PRIVATE}))
             .await;
         connection.closed().await
     };
-    let (report, closed) = tokio::join!(privacy_check::run(&check), discord);
+    let watched = until(|| logs.text().contains("could not be read"));
+    let (report, closed) = tokio::join!(privacy_check::run(&check, watched), discord);
     let report = report.unwrap();
     assert_eq!(closed, Some(1000));
     assert_eq!(
@@ -82,6 +88,7 @@ async fn reports_counts_and_never_text() {
     assert!(text.contains("live_content_received: no"), "{text}");
     assert!(text.contains("history_content_received: yes"), "{text}");
     assert!(!text.contains(PRIVATE), "{text}");
+    assert!(!logs.text().contains(PRIVATE), "{}", logs.text());
 }
 
 #[test]
@@ -109,7 +116,7 @@ fn a_check_that_saw_nothing_is_inconclusive() {
 #[tokio::test]
 async fn failures_are_reported() {
     let server = FakeGateway::start().await;
-    let error = privacy_check::run(&check(&server, &FakeHttp::start(vec![]).await))
+    let error = privacy_check::run(&check(&server, &FakeHttp::start(vec![]).await), pending())
         .await
         .unwrap_err();
     assert!(
@@ -125,7 +132,7 @@ async fn failures_are_reported() {
         connection.close(4004).await;
         connection
     };
-    let (result, _connection) = tokio::join!(privacy_check::run(&check), refuse);
+    let (result, _connection) = tokio::join!(privacy_check::run(&check, pending()), refuse);
     assert!(result.unwrap_err().to_string().contains("refused"));
 }
 

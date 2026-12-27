@@ -1,5 +1,6 @@
 //! A fake HTTP server. Give its `host` to `Rest`, or its `url` to a client from [`client`].
 
+use super::until;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -20,7 +21,11 @@ pub struct FakeHttp {
     pub host: String,
     pub url: String,
     requests: Arc<Mutex<Vec<Request>>>,
+    routes: Arc<Mutex<Vec<Route>>>,
 }
+
+/// Text in the request line, the status and the body.
+pub type Route = (&'static str, u16, Value);
 
 /// Like `outbound::client`, but accepts a fake server's plain HTTP.
 #[must_use]
@@ -30,16 +35,20 @@ pub fn client() -> reqwest::Client {
 
 impl FakeHttp {
     /// Answers with the first route whose text the request line contains, or else with a 404.
-    pub async fn start(routes: Vec<(&'static str, u16, Value)>) -> Self {
+    pub async fn start(routes: Vec<Route>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
+        let routes = Arc::new(Mutex::new(routes));
+        let current = routes.clone();
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read(&mut stream).await;
-                let (status, body) = routes
+                let (status, body) = current
+                    .lock()
+                    .unwrap()
                     .iter()
                     .find(|(route, ..)| request.line.contains(route))
                     .map_or((404, json!({"code": 0, "message": "synthetic"})), |route| {
@@ -63,7 +72,27 @@ impl FakeHttp {
             url: format!("http://{host}"),
             host,
             requests,
+            routes,
         }
+    }
+
+    /// Changes the answer from now on, for example to make the service fail.
+    pub fn answer(&self, route: Route) {
+        self.routes.lock().unwrap().insert(0, route);
+    }
+
+    /// The requests so far whose line contains `text`.
+    #[must_use]
+    pub fn matching(&self, text: &str) -> Vec<Request> {
+        let mut requests = self.requests();
+        requests.retain(|request| request.line.contains(text));
+        requests
+    }
+
+    /// Waits for the request number `count` whose line contains `text`, and returns it.
+    pub async fn wait_for(&self, text: &str, count: usize) -> Request {
+        until(|| self.matching(text).len() >= count).await;
+        self.matching(text).remove(count - 1)
     }
 
     #[must_use]

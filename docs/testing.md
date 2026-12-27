@@ -1,0 +1,78 @@
+# Testing
+
+Every test runs offline with synthetic values. None needs a secret, or contacts Discord, email, the website or the dashboard. GitHub runs them on every pull request and every push to `main`.
+
+| Layer | Where | What it proves | Run it |
+| --- | --- | --- | --- |
+| Unit | `#[cfg(test)]` beside the code | Rules and limits inside one module | `cargo test --lib` |
+| Integration | `tests/` | One part against fakes, including each service failing | `cargo test --test outbound` |
+| End to end | `tests/journey.rs` | The real bot, from settings to shutdown, against local servers | `cargo test --test journey` |
+| Property | `tests/properties.rs` | A rule holds for random input. The seed is fixed. | `cargo test --test properties` |
+| Privacy | In every journey | No message, email, code or token in the logs or the database | `cargo test --test journey` |
+| Migration | `src/store.rs` | Features' migrations apply in any order, and a failed one changes nothing | `cargo test --lib store` |
+| Container | `scripts/smoke-test-image.sh` | The image starts, reports its health and stops cleanly, on x64 and ARM64 | See [CONTRIBUTING.md](../CONTRIBUTING.md#checks) |
+| Test strength | `.github/workflows/mutants.yml` | Tests fail when the code is broken on purpose | Weekly, or **Run workflow** on GitHub |
+
+`cargo test --locked` runs everything except the last two.
+
+## Rules
+
+- No sleeps, and no dependence on speed. Move time with `FakeClock`. Wait for something to happen with `until` or `FakeHttp::wait_for`, which give up after 20 seconds.
+- Let the system choose ports.
+- For each bug, add a test that fails without the fix.
+- Make sure an important test can fail: break the code on purpose once and watch it.
+- Never ignore or retry a test.
+- Line coverage is at least 85%, not counting the fakes in `src/testing/`.
+
+## Test one feature
+
+`Fakes` gives a complete `Context` whose senders only record:
+
+```rust
+let fakes = Fakes::new(); // or Fakes::with_practice_mode(true)
+fakes.world.join(member(PERSON, &[]));
+let press = Incoming::Interaction(Arc::new(button("verification:start", true)));
+feature.handle(press, &fakes.context).await?;
+assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
+```
+
+- `fakes.world` stands for Discord, email and the membership service. `fail_with` makes them fail.
+- `fakes.clock.advance(seconds)` moves time.
+- `testing::payloads` builds buttons, forms, slash commands, messages and members.
+- To test an HTTP API client, use `FakeHttp` with `testing::http::client()`.
+
+## Test a journey
+
+`TestApp` runs the real bot. Copy `tests/journey.rs`, which follows a small feature through a button press, a DM, a restart and a failing service.
+
+```rust
+let resend = FakeHttp::start(vec![("POST /emails", 200, json!({"id": "1"}))]).await;
+let mut app = TestApp::start(Setup {
+    settings: vec![("VERIFICATION_ROLE_ID", "800".into())],
+    secrets: vec![("VERIFICATION_RESEND_KEY_FILE", "synthetic-key")],
+    urls: vec![("https://api.resend.com", resend.url.clone())],
+    ..Setup::default()
+})
+.await;
+app.event("INTERACTION_CREATE", button_json("verification:start", true)).await;
+app.discord.wait_for("/callback", 1).await;
+app.restart().await;
+app.stop().await;
+app.assert_private(&["person@example.com", "123456"]);
+assert!(app.history_reads().is_empty());
+```
+
+- `app.discord` and each service are `FakeHttp` servers. `answer` changes a reply halfway, and `matching` lists requests.
+- `restart` keeps the database and moves the clock by a minute.
+- `stop` waits until the bot has read every event and its handlers have finished, so check for things that must **not** happen after it.
+- `assert_private` searches the logs, at the most detailed level, and the raw database files. It adds the token and every secret in `Setup` by itself. Give it each message, email and code that the journey used.
+
+## Checked only by hand
+
+These need the Discord test server:
+
+- What live events contain, with `privacy_check`: see [CONTRIBUTING.md](../CONTRIBUTING.md#privacy-check).
+- That Discord accepts the bot's intents, permissions, slash commands, buttons and forms.
+- How messages and forms look on a phone and a computer.
+- A real TLS connection from the image.
+- Memory use over a day.

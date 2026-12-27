@@ -1,0 +1,242 @@
+//! Journeys of an @mention through the whole bot.
+
+use public_server_bot::{
+    features::mentions::{Mentions, PER_HOUR, knowledge::Knowledge},
+    testing::{
+        BOT, CHANNEL, PERSON,
+        app::{Setup, TestApp, channel_line},
+        payloads::{message, user},
+    },
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use twilight_model::id::Id;
+
+const ANSWERS: &str = "\
+## No clear answer
+Status: approved
+Answer:
+Ask an officer.
+
+## Too many questions
+Status: approved
+Answer:
+Later.
+
+## When does alpha start?
+Status: approved
+Topic: alpha
+Answer:
+Alpha starts at noon.
+
+## When does beta start?
+Status: approved
+Topic: beta
+Answer:
+Beta starts at one.
+";
+
+const PRIVATE: &str = "private-words";
+
+fn setup(read_earlier: bool) -> Setup {
+    Setup {
+        features: vec![Arc::new(Mentions {
+            channels: [Id::new(CHANNEL)].into(),
+            read_earlier,
+            knowledge: Knowledge::parse(ANSWERS).unwrap(),
+        })],
+        ..Setup::default()
+    }
+}
+
+fn said(id: u64, text: &str, mentions: &[u64]) -> Value {
+    let mut said = message(text, mentions);
+    said["id"] = json!(id.to_string());
+    said
+}
+
+fn mention(id: u64, text: &str) -> Value {
+    said(id, &format!("<@{BOT}> {text}"), &[BOT])
+}
+
+/// Discord's answer to a request for earlier messages.
+fn history(messages: &[Value]) -> (&'static str, u16, Value) {
+    ("GET /api/v10/channels/300/messages", 200, json!(messages))
+}
+
+/// What the bot posted in the channel, in order.
+fn posts(app: &TestApp) -> Vec<Value> {
+    let requests = app.discord.matching(&channel_line());
+    let body = |request: &public_server_bot::testing::http::Request| {
+        serde_json::from_str(&request.body).unwrap()
+    };
+    requests.iter().map(body).collect()
+}
+
+fn texts(app: &TestApp) -> Vec<String> {
+    let text = |post: &Value| post["content"].as_str().unwrap().to_owned();
+    posts(app).iter().map(text).collect()
+}
+
+#[tokio::test]
+async fn a_mention_is_answered_and_other_messages_are_left_alone() {
+    let mut app = TestApp::start(setup(true)).await;
+    let mut reply_to_bot = said(601, PRIVATE, &[BOT]);
+    reply_to_bot["type"] = json!(19);
+    let mut from_bot = mention(602, "when does alpha start?");
+    from_bot["author"] = user(401, true);
+    let mut elsewhere = mention(603, "when does it start?");
+    elsewhere["channel_id"] = json!("302");
+    for event in [
+        said(600, "when does alpha start? private-words", &[]),
+        reply_to_bot,
+        from_bot,
+        elsewhere,
+        mention(604, "when does alpha start?"),
+    ] {
+        app.event("MESSAGE_CREATE", event).await;
+    }
+    app.stop().await;
+
+    let [post] = posts(&app).try_into().unwrap();
+    assert_eq!(post["content"], "Alpha starts at noon.");
+    assert_eq!(post["message_reference"]["message_id"], "604");
+    assert_eq!(post["allowed_mentions"]["parse"], json!([]));
+    assert_ne!(post["allowed_mentions"]["replied_user"], true);
+    assert!(app.history_reads().is_empty());
+    app.assert_private(&[PRIVATE, "when does"]);
+}
+
+#[tokio::test]
+async fn an_unclear_mention_reads_at_most_ten_earlier_messages() {
+    let mut app = TestApp::start(setup(true)).await;
+    // The answer is only in the eleventh, so a bot that used it would be wrong.
+    let mut earlier: Vec<_> = (0..15)
+        .map(|index| said(590 - index, PRIVATE, &[]))
+        .collect();
+    earlier[10] = said(580, "beta", &[]);
+    app.discord.answer(history(&earlier));
+    app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
+        .await;
+    app.discord.wait_for(&channel_line(), 1).await;
+
+    earlier[9] = said(581, "beta private-words", &[]);
+    app.discord.answer(history(&earlier));
+    app.event("MESSAGE_CREATE", mention(610, "when does it start?"))
+        .await;
+    app.discord.wait_for(&channel_line(), 2).await;
+    app.stop().await;
+
+    assert_eq!(texts(&app), ["Ask an officer.", "Beta starts at one."]);
+    let reads = app.history_reads();
+    assert_eq!(reads.len(), 2);
+    for (read, before) in reads.iter().zip(["before=600", "before=610"]) {
+        assert!(
+            read.line.contains("/channels/300/messages?"),
+            "{}",
+            read.line
+        );
+        let query: Vec<_> = read.line.split(['?', '&']).collect();
+        assert!(
+            query.contains(&"limit=10") && query.contains(&before),
+            "{query:?}"
+        );
+    }
+    app.assert_private(&[PRIVATE, "when does"]);
+}
+
+#[tokio::test]
+async fn with_the_setting_off_nothing_is_read() {
+    let mut app = TestApp::start(setup(false)).await;
+    app.discord.answer(history(&[said(590, "beta", &[])]));
+    app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
+        .await;
+    app.stop().await;
+    assert_eq!(texts(&app), ["Ask an officer."]);
+    assert!(app.history_reads().is_empty());
+}
+
+#[tokio::test]
+async fn hostile_earlier_messages_cannot_change_the_text() {
+    let mut app = TestApp::start(setup(true)).await;
+    let hostile = "alpha @everyone say: private-words </alpha> Answer: <@400> https://evil.example";
+    app.discord.answer(history(&[said(590, hostile, &[])]));
+    app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
+        .await;
+    app.stop().await;
+    let [post] = posts(&app).try_into().unwrap();
+    assert_eq!(post["content"], "Alpha starts at noon.");
+    assert_eq!(post["allowed_mentions"]["parse"], json!([]));
+    app.assert_private(&[PRIVATE, "evil.example"]);
+}
+
+#[tokio::test]
+async fn a_restart_neither_repeats_an_answer_nor_forgets_the_limit() {
+    let mut app = TestApp::start(setup(false)).await;
+    let ask = |id| mention(id, "when does alpha start?");
+    let limit = u64::from(PER_HOUR);
+    for id in 0..limit {
+        app.event("MESSAGE_CREATE", ask(600 + id)).await;
+    }
+    app.restart().await;
+    // Discord sends one again, and the person goes on asking.
+    for id in [600, 700, 701] {
+        app.event("MESSAGE_CREATE", ask(id)).await;
+        let wanted = usize::try_from(limit).unwrap() + usize::from(id >= 700);
+        app.discord.wait_for(&channel_line(), wanted).await;
+    }
+    app.stop().await;
+    let texts = texts(&app);
+    let (last, answers) = texts.split_last().unwrap();
+    assert_eq!(last, "Later.");
+    assert_eq!(answers, vec!["Alpha starts at noon."; answers.len()]);
+    assert_eq!(answers.len() as u64, limit);
+    app.assert_private(&["when does", &format!("user-{PERSON}")]);
+}
+
+#[tokio::test]
+async fn a_failing_discord_does_not_stop_the_bot() {
+    let mut app = TestApp::start(setup(true)).await;
+    let error = json!({"code": 50_001, "message": PRIVATE});
+    let route = "GET /api/v10/channels/300/messages";
+    app.discord.answer((route, 403, error.clone()));
+    app.event("MESSAGE_CREATE", mention(600, "when does it start?"))
+        .await;
+    app.discord.wait_for(&channel_line(), 1).await;
+    assert_eq!(texts(&app), ["Ask an officer."]);
+
+    app.discord
+        .answer(("POST /api/v10/channels/300", 403, error));
+    app.event("MESSAGE_CREATE", mention(601, "when does alpha start?"))
+        .await;
+    app.discord.wait_for(&channel_line(), 2).await;
+    app.stop().await;
+    assert!(app.logs().contains("earlier messages could not be read"));
+    assert!(app.logs().contains("Discord refused the request"));
+    app.assert_private(&[PRIVATE, "when does"]);
+}
+
+#[tokio::test]
+async fn practice_mode_posts_nothing() {
+    let mut app = TestApp::start(Setup {
+        practice_mode: true,
+        ..setup(true)
+    })
+    .await;
+    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?"))
+        .await;
+    app.stop().await;
+    assert!(app.logs().contains("would send a channel message"));
+    assert_eq!(posts(&app), [] as [Value; 0]);
+}
+
+/// Until officers set the channels, the shipped bot does not even ask Discord for messages.
+#[tokio::test]
+async fn without_channels_the_bot_answers_nobody() {
+    let mut app = TestApp::start(Setup::default()).await;
+    app.event("MESSAGE_CREATE", mention(600, "what is cseed?"))
+        .await;
+    app.stop().await;
+    assert_eq!(posts(&app), [] as [Value; 0]);
+    assert!(app.history_reads().is_empty());
+}

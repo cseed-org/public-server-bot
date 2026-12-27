@@ -1,0 +1,50 @@
+name: Test strength
+
+# Breaks the code on purpose, one change at a time, and lists the changes that no test noticed.
+# It only reports: it is not a required check.
+on:
+  schedule:
+    - cron: '13 9 * * 0'
+  workflow_dispatch:
+  pull_request: # TEMPORARY: one run to read the first report
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: cargo-mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Install cargo-mutants
+        env:
+          VERSION: 27.1.0
+          SHA256: dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+        run: |
+          archive=cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --silent --show-error --location "https://github.com/sourcefrog/cargo-mutants/releases/download/v$VERSION/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/mutants"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/mutants"
+          find "$RUNNER_TEMP/mutants" -name cargo-mutants -type f -exec cp {} ~/.cargo/bin/ \;
+      - name: Break the code and run the tests
+        run: |
+          status=0
+          cargo mutants --jobs 3 --timeout 90 --exclude 'src/testing/**' -- --locked || status=$?
+          {
+            echo "## Changes that no test noticed"
+            echo '```text'
+            cat mutants.out/missed.txt mutants.out/timeout.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2: some were missed. 3: some ran out of time. Anything else is a broken run.
+          case "$status" in 0 | 2 | 3) ;; *) exit "$status" ;; esac

@@ -25,13 +25,13 @@ pub const INTENTS: Intents = Intents::GUILDS.union(Intents::GUILD_MESSAGES);
 
 const EVENTS: EventTypeFlags = EventTypeFlags::READY.union(EventTypeFlags::MESSAGE_CREATE);
 
+const WATCH: Duration = Duration::from_secs(120);
+
 #[derive(Debug)]
 pub struct Check {
     pub token: SecretString,
     pub guild: Id<GuildMarker>,
     pub channel: Id<ChannelMarker>,
-    /// How long to watch live messages.
-    pub watch: Duration,
     /// Fake servers' addresses in tests. `None` connects to Discord.
     pub gateway_url: Option<String>,
     pub http_host: Option<String>,
@@ -58,7 +58,6 @@ impl Check {
                     token,
                     guild,
                     channel,
-                    watch: Duration::from_secs(120),
                     gateway_url: None,
                     http_host: None,
                 })
@@ -133,7 +132,8 @@ impl fmt::Display for Report {
     }
 }
 
-pub async fn run(check: &Check) -> Result<Report, Failure> {
+/// Counts live messages until `watched` resolves, then looks at the history.
+pub async fn run(check: &Check, watched: impl Future<Output = ()>) -> Result<Report, Failure> {
     outbound::install_tls();
     let http = rest::client(&check.token, check.http_host.as_deref());
     let application = http
@@ -150,7 +150,7 @@ pub async fn run(check: &Check) -> Result<Report, Failure> {
         )
     });
 
-    let (bot, live) = watch(check).await?;
+    let (bot, live) = watch(check, watched).await?;
 
     let messages = http
         .channel_messages(check.channel)
@@ -171,8 +171,10 @@ pub async fn run(check: &Check) -> Result<Report, Failure> {
     })
 }
 
-/// Counts live messages in the test channel until the time is up.
-async fn watch(check: &Check) -> Result<(Id<UserMarker>, Tally), Failure> {
+async fn watch(
+    check: &Check,
+    watched: impl Future<Output = ()>,
+) -> Result<(Id<UserMarker>, Tally), Failure> {
     let mut shard = discord::shard(
         &check.token,
         INTENTS,
@@ -198,8 +200,9 @@ async fn watch(check: &Check) -> Result<(Id<UserMarker>, Tally), Failure> {
             }
         }
     };
-    if time::timeout(check.watch, watching).await.is_ok() {
-        return Err(Failure("Discord refused the connection"));
+    tokio::select! {
+        () = watching => return Err(Failure("Discord refused the connection")),
+        () = watched => {}
     }
     discord::close(&mut shard).await;
     let bot = bot.ok_or(Failure("the connection to Discord was not ready in time"))?;
@@ -217,9 +220,9 @@ pub async fn main(get: &dyn Fn(&str) -> Option<String>) -> ExitCode {
     };
     eprintln!(
         "Watching for {} seconds. Post text in the test channel without mentioning the bot.",
-        check.watch.as_secs()
+        WATCH.as_secs()
     );
-    match run(&check).await {
+    match run(&check, time::sleep(WATCH)).await {
         Ok(report) => {
             println!("{report}");
             if report.is_conclusive() {

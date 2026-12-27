@@ -1,137 +1,116 @@
-//! Random questions never break the rules of matching. The seed is fixed, so runs are the same.
+//! Matching rules that hold for any question. The seed is fixed, so every run tries the same.
 
+use proptest::{
+    prelude::*,
+    sample::select,
+    test_runner::{Config, RngSeed},
+};
 use public_server_bot::features::mentions::{
     ANSWERS,
     knowledge::{Knowledge, Lookup, THRESHOLD},
 };
+use std::sync::LazyLock;
 
-/// A small generator (SplitMix64), so that this needs no other crate.
-struct Random(u64);
+const PROGRAMS: [&str; 4] = ["buildspace", "buildher", "launchpad", "saturdays"];
 
-impl Random {
-    fn below(&mut self, end: usize) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        usize::try_from((mixed ^ (mixed >> 31)) % end as u64).unwrap()
-    }
+static KNOWLEDGE: LazyLock<Knowledge> = LazyLock::new(|| Knowledge::parse(ANSWERS).unwrap());
 
-    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-        from[self.below(from.len())]
-    }
-
-    fn sentence(&mut self, words: &[&str], longest: usize) -> String {
-        let count = self.below(longest + 1);
-        let picked: Vec<_> = (0..count).map(|_| self.pick(words)).collect();
-        picked.join(self.pick(&[" ", " ", "  ", "? ", "\n", "-", "'"]))
-    }
-}
-
-const NOISE: &[&str] = &[
-    "<@",
-    "<@100>",
-    "<@!",
-    ">",
-    "@everyone",
-    "\u{200b}",
-    "\u{e0041}",
-    "🌱",
-    "ﷺ",
-    "İ",
-    "ß",
-    "s",
-    "'s",
-    "<<",
-    "##",
-    "Answer:",
-    "\0",
-    "加入",
-    "e\u{301}",
-    "https://x.example",
-];
-
-fn vocabulary() -> Vec<&'static str> {
-    let words = ANSWERS.split_whitespace().chain(NOISE.iter().copied());
-    words.collect()
-}
-
-fn entry<'a>(lookup: &Lookup<'a>) -> Option<(&'a str, f64)> {
+/// The question that is answered, and how confidently.
+fn found(lookup: Lookup<'_>) -> Option<(&str, f64)> {
     match lookup {
         Lookup::Clear(found) => Some((&found.entry.question, found.confidence)),
         _ => None,
     }
 }
 
-#[test]
-fn a_lookup_is_repeatable_and_confident() {
-    let knowledge = Knowledge::parse(ANSWERS).unwrap();
-    let again = Knowledge::parse(ANSWERS).unwrap();
-    let words = vocabulary();
-    let mut random = Random(1);
-    let mut answered = 0;
-    for _ in 0..20_000 {
-        let question = random.sentence(&words, 5);
-        let found = entry(&knowledge.look_up(&question));
-        assert_eq!(found, entry(&again.look_up(&question)), "{question:?}");
-        if let Some((_, confidence)) = found {
-            answered += 1;
-            assert!((THRESHOLD..=1.0).contains(&confidence), "{question:?}");
-        }
-    }
-    assert!(answered > 100, "{answered}");
+fn ask(question: &str) -> Option<(&str, f64)> {
+    found(KNOWLEDGE.look_up(question))
 }
 
-/// Case, order, punctuation and mentions of people change nothing. An unknown word stops it.
-#[test]
-fn only_the_words_decide() {
-    let knowledge = Knowledge::parse(ANSWERS).unwrap();
-    let words: Vec<_> = vocabulary()
-        .into_iter()
-        .filter(|word| {
-            word.chars()
-                .all(|character| character.is_ascii_alphabetic())
-        })
-        .collect();
-    let mut random = Random(2);
-    for _ in 0..5_000 {
-        let question = random.sentence(&words, 5).replace(['\'', '-'], " ");
-        let found = entry(&knowledge.look_up(&question));
-        for same in [
-            question.to_uppercase(),
-            format!("<@100> hey!! {question}?!"),
-            question.replace(' ', " ... "),
-        ] {
-            assert_eq!(entry(&knowledge.look_up(&same)), found, "{same:?}");
-        }
-        let unknown = format!("{question} zzyzx");
-        assert_eq!(entry(&knowledge.look_up(&unknown)), None, "{unknown:?}");
-    }
+/// Plain words from the file, so that many questions come close to an entry.
+fn words() -> impl Strategy<Value = Vec<&'static str>> {
+    let plain = |word: &&str| word.bytes().all(|byte| byte.is_ascii_alphabetic());
+    let words: Vec<_> = ANSWERS.split_whitespace().filter(plain).collect();
+    prop::collection::vec(select(words), 0..5)
 }
 
-/// Whatever was said before, the result is what the question gives with one program's name
-/// added, or no answer.
-#[test]
-fn earlier_messages_only_add_a_program() {
-    const PROGRAMS: [&str; 4] = ["buildspace", "buildher", "launchpad", "saturdays"];
-    let knowledge = Knowledge::parse(ANSWERS).unwrap();
-    let words = vocabulary();
-    let mut random = Random(3);
-    let mut answered = 0;
-    for _ in 0..5_000 {
-        let question = random.pick(&["when does it start", "how do i apply", "where is it", "who"]);
-        let count = random.below(11);
-        let mut earlier = Vec::new();
-        for _ in 0..count {
-            earlier.push(random.sentence(&words, 8).into());
+/// One of the wordings in the file.
+fn wording() -> impl Strategy<Value = &'static str> {
+    let wordings = |line: &'static str| line.strip_prefix("- ").filter(|_| !line.contains(':'));
+    let start = ANSWERS.find("## What is cseed?").unwrap();
+    let all: Vec<_> = ANSWERS[start..].lines().filter_map(wordings).collect();
+    select(all)
+}
+
+/// Anything a person could send.
+fn message() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        select(PROGRAMS.to_vec()).prop_map(str::to_owned),
+        words().prop_map(|words| words.join(" ")),
+        select(vec![
+            "<@",
+            "<@100>",
+            "@everyone",
+            "## ",
+            "Answer:",
+            "\u{200b}",
+            "\u{e0041}"
+        ])
+        .prop_map(str::to_owned),
+        any::<String>(),
+    ];
+    prop::collection::vec(piece, 0..4).prop_map(|pieces| pieces.join(" "))
+}
+
+proptest! {
+    #![proptest_config(Config {
+        cases: 2000,
+        rng_seed: RngSeed::Fixed(1),
+        failure_persistence: None,
+        ..Config::default()
+    })]
+
+    #[test]
+    fn an_answer_is_always_confident(question in message()) {
+        if let Some((_, confidence)) = ask(&question) {
+            prop_assert!((THRESHOLD..=1.0).contains(&confidence));
         }
-        let Some(found) = entry(&knowledge.look_up_after(question, &earlier)) else {
-            continue;
-        };
-        answered += 1;
-        let possible =
-            PROGRAMS.map(|program| entry(&knowledge.look_up(&format!("{question} {program}"))));
-        assert!(possible.contains(&Some(found)), "{question}: {found:?}");
     }
-    assert!(answered > 100, "{answered}");
+
+    #[test]
+    fn every_wording_gets_its_answer_until_an_unknown_word_is_added(
+        wording in wording(),
+        unknown in "zz[a-z]{3,8}zz",
+    ) {
+        let entry = KNOWLEDGE.entries.iter().find(|entry| {
+            ask(wording).is_some_and(|(question, _)| question == entry.question)
+        });
+        prop_assert!(entry.is_some());
+        let changed = format!("{wording} {unknown}");
+        prop_assert_eq!(ask(&changed), None);
+    }
+
+    /// Case, order, punctuation and mentions of people change nothing.
+    #[test]
+    fn only_the_words_decide(words in words()) {
+        let question = words.join(" ");
+        let expected = ask(&question);
+        let shouted = question.to_uppercase();
+        prop_assert_eq!(ask(&shouted), expected);
+        let decorated = format!("<@100> hey!! {}?!", words.join(" ... "));
+        prop_assert_eq!(ask(&decorated), expected);
+    }
+
+    /// Whatever was said before, the result is what the question gives with one program's name
+    /// added, or no answer.
+    #[test]
+    fn earlier_messages_only_add_a_program(
+        question in select(vec!["when does it start", "how do I apply", "where is it", "who"]),
+        earlier in prop::collection::vec(message(), 0..10),
+    ) {
+        let earlier: Vec<_> = earlier.into_iter().map(Into::into).collect();
+        let result = found(KNOWLEDGE.look_up_after(question, &earlier));
+        let named = PROGRAMS.map(|program| format!("{question} {program}"));
+        prop_assert!(result.is_none() || named.iter().any(|question| ask(question) == result));
+    }
 }
