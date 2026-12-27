@@ -11,7 +11,9 @@ use crate::{
     error::Failure,
     features::{Context, parse_custom_id},
     outbound::{Outgoing, RoleAction, RoleChange},
+    store::NEEDS_REPAIR,
 };
+use std::sync::PoisonError;
 use twilight_model::{
     application::interaction::{
         Interaction, InteractionData, application_command::CommandOptionValue,
@@ -109,29 +111,38 @@ impl Roles {
             Some(Action::Forget(person)) => {
                 // Discord waits only 3 seconds for this, and the turn can take longer. If it fails,
                 // the officer was told that the press failed, so nothing may be deleted.
-                reply(messages::replace_later()).await?;
-                let mut answered = self.deletions.lock().await;
+                //
+                // The first answer can name things to do by hand that nothing repeats. So another
+                // press never replaces it, and gets a message of its own.
+                let first = press.message.as_ref().is_none_or(|question| {
+                    let pressed = self.pressed.lock();
+                    let mut pressed = pressed.unwrap_or_else(PoisonError::into_inner);
+                    pressed.insert(question.id)
+                });
+                reply(if first {
+                    messages::replace_later()
+                } else {
+                    messages::private_later()
+                })
+                .await?;
+                let _turn = self.deletions.lock().await;
                 let forgotten = state::forget(&context.store, person).await;
                 let forgotten = match forgotten {
                     Ok(forgotten) => forgotten,
                     Err(error) => {
-                        let answer = messages::text(messages::FAILED);
+                        let answer = messages::text(if error == NEEDS_REPAIR {
+                            messages::NOT_DELETED
+                        } else {
+                            messages::FAILED
+                        });
                         context.interactions.edit(press, &answer).await?;
                         return Err(error);
                     }
                 };
                 self.stop_waiting(person);
-                // This was pressed again before the first answer came. Keep that answer: nothing
-                // else says what it asks the officer to do.
-                let question = press.message.as_ref().map(|message| message.id);
-                let has_answer = question.is_some_and(|question| answered.contains(&question));
-                if has_answer && forgotten.unsure.is_empty() {
-                    return Ok(());
-                }
                 let text = messages::forgotten(person, &forgotten, self.settings.channel);
                 let answer = messages::text(text.as_str());
                 context.interactions.edit(press, &answer).await?;
-                answered.extend(question);
                 self.take_out_of_messages(press, text, context).await?;
             }
             Some(Action::Help(_)) => {}
