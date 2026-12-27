@@ -6,7 +6,12 @@ use super::{
     alerts::{Service, Trouble},
     state::{Counts, Forgotten, Kind, LogEntry, Posted, Request},
 };
-use crate::{features::custom_id, outbound::Outgoing};
+use crate::{
+    error::SendError,
+    features::custom_id,
+    officer_channel::{NotPrivate, Viewer},
+    outbound::Outgoing,
+};
 use std::fmt::Write as _;
 use twilight_model::{
     channel::message::{
@@ -203,8 +208,22 @@ pub fn role_changes(entries: &[LogEntry]) -> Outgoing {
     text(message)
 }
 
-pub fn summary(counts: &Counts, failing: &[Service]) -> Outgoing {
-    let mut message = String::from("**The last 24 hours**");
+/// `held_back` says since when notices are held back, and why.
+pub fn summary(
+    counts: &Counts,
+    failing: &[Service],
+    held_back: Option<(i64, &NotPrivate)>,
+) -> Outgoing {
+    let mut message = String::new();
+    if let Some((since, reason)) = held_back {
+        let _ = write!(
+            message,
+            "**Officer notices are held back** since <t:{since}:f>: {}. The bot sends \
+             them once it knows that only officers can see that channel.\n\n",
+            why_held_back(reason)
+        );
+    }
+    message.push_str("**The last 24 hours**");
     if counts.changes.is_empty() {
         message.push_str("\nNo role changes.");
     }
@@ -231,6 +250,35 @@ pub fn summary(counts: &Counts, failing: &[Service]) -> Outgoing {
         let _ = write!(message, "\n{}", service.name());
     }
     text(message)
+}
+
+/// Roles and people named in one message.
+const VIEWERS: usize = 10;
+
+/// Only the officer who asked sees this, so unlike the log it names people.
+fn why_held_back(reason: &NotPrivate) -> String {
+    let viewers = match reason {
+        NotPrivate::Seen(viewers) => viewers,
+        NotPrivate::Unknown(SendError::Refused(reason)) => {
+            return format!("the bot can't check who can see the officer channel ({reason})");
+        }
+        NotPrivate::Unknown(_) => {
+            return "the bot can't check right now who can see the officer channel".into();
+        }
+    };
+    let mut names: Vec<_> = viewers
+        .iter()
+        .take(VIEWERS)
+        .map(|viewer| match viewer {
+            Viewer::Everyone => "everyone".to_owned(),
+            Viewer::Role(id) => format!("<@&{id}>"),
+            Viewer::Person(id) => format!("<@{id}>"),
+        })
+        .collect();
+    if viewers.len() > VIEWERS {
+        names.push(format!("{} more", viewers.len() - VIEWERS));
+    }
+    format!("{} can see the officer channel", names.join(", "))
 }
 
 /// `on_launchpad` is `None` if the bot could not find out.

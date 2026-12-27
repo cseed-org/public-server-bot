@@ -281,6 +281,7 @@ pub enum NonceFor {
     Request = 0,
     SecondAccount = 1,
     RoleLog = 2,
+    /// Also verification's alerts that were held back.
     DeletedMeanwhile = 3,
     LeftUnsure = 4,
 }

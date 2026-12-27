@@ -13,7 +13,7 @@ use super::{
 use crate::{
     clock::Clock as _,
     config::ConfigError,
-    officer_channel::{NotPrivate, OfficerChannel},
+    officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
         Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp, OfficerNotices,
         Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders, ServerMembers,
@@ -1548,7 +1548,11 @@ enum Fault {
     DeletedAtFetch,
     DeletedAtChange,
     DeletedAtPost,
+    /// The database cannot save any more once a message is posted. Messages cannot be edited.
+    FullAtPost,
 }
+
+const CANNOT_SAVE: &str = "PRAGMA query_only = 1";
 
 const TOO_HIGH: SendError = SendError::Refused("the role is not below the bot's highest role");
 
@@ -1637,6 +1641,10 @@ impl OfficerNotices for Quirks {
                 let added = self.store.call(move |db| db.execute(next, [now])).await;
                 assert_eq!(added.unwrap(), 1);
             }
+            if self.has(Fault::FullAtPost) {
+                let full = |db: &mut rusqlite::Connection| db.execute_batch(CANNOT_SAVE);
+                self.store.call(full).await.unwrap();
+            }
             if self.has(Fault::AnswerLost) {
                 return Err(SendError::Temporary("Discord could not be reached"));
             }
@@ -1649,7 +1657,7 @@ impl OfficerNotices for Quirks {
         notice: Id<MessageMarker>,
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
-        if self.has(Fault::EditRefused) {
+        if self.has(Fault::EditRefused) || self.has(Fault::FullAtPost) {
             return Box::pin(async { Err(SendError::Refused("synthetic")) });
         }
         OfficerNotices::edit(&*self.world, notice, message)
@@ -2903,6 +2911,161 @@ async fn officers_hear_once_about_messages_to_delete_by_hand() {
     pressed.unwrap();
     assert!(rig.last_edit().text.contains("by hand"));
     assert_eq!(rig.notices_with("by hand"), 0);
+}
+
+#[tokio::test]
+async fn officers_are_told_once_while_the_bot_cannot_save() {
+    for text in ["**Role log**", "by hand"] {
+        let mut rig = Rig::new(builders([])).await;
+        let quirks = quirks(&mut rig, Fault::None);
+        if text == "**Role log**" {
+            gives_role(&rig, 1).await;
+        } else {
+            rig.join(PERSON, &[]);
+            let ask = press_by(PERSON, &[], "help:asked");
+            rig.press(&ask).await.unwrap();
+            let store = &rig.fakes.context.store;
+            state::forget(store, Id::new(PERSON)).await.unwrap();
+        }
+        quirks.set(Fault::FullAtPost);
+        rig.minutes(60).await;
+        assert_eq!(rig.notices_with(text), 1);
+        // Once it can save again, the last try is made again, because it was not noted.
+        quirks.set(Fault::EditRefused);
+        rig.sql(|db| db.execute_batch("PRAGMA query_only = 0"))
+            .await;
+        rig.minutes(60).await;
+        assert_eq!(rig.notices_with(text), 2, "{text}");
+    }
+}
+
+/// An index can lack a row. Deleting by that index then skips the row, without an error.
+/// The quick check misses this in an index that holds only some rows.
+#[tokio::test]
+async fn nothing_is_deleted_from_a_damaged_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bot.sqlite3");
+    drop(Store::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO members VALUES (400, 'm-1', 0);
+         CREATE TABLE things (discord_id INTEGER);
+         CREATE INDEX things_person ON things (discord_id) WHERE discord_id <> 400;
+         INSERT INTO things VALUES (400);
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = 'CREATE INDEX things_person ON things (discord_id)
+             WHERE discord_id IS NOT NULL'
+         WHERE name = 'things_person';",
+    )
+    .unwrap();
+    drop(db);
+    let mut rig = Rig::new(builders([])).await;
+    let store = Store::open(&path).unwrap();
+    rig.fakes.context.store = store.clone();
+    let left = || {
+        store.call(|db| {
+            let count = "SELECT (SELECT count(*) FROM members)
+                         + (SELECT count(*) FROM things NOT INDEXED)";
+            db.query_row(count, [], |row| row.get::<_, i64>(0))
+        })
+    };
+
+    let press = officer(&format!("forget:{PERSON}"));
+    rig.press(&press).await.unwrap_err();
+    assert_eq!(rig.last_edit().text, messages::FAILED);
+    assert_eq!(left().await.unwrap(), 2);
+    assert_eq!(store.problem().await, Some("its file is damaged"));
+
+    rig.sql(|db| db.execute_batch("REINDEX things_person"))
+        .await;
+    assert_eq!(store.problem().await, None);
+    rig.press(&press).await.unwrap();
+    assert!(rig.last_edit().text.starts_with("Deleted 2 "));
+    assert_eq!(left().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_summary_says_why_notices_are_held_back() {
+    let mut rig = Rig::new(builders([])).await;
+    let viewers = |people: u64| {
+        let people = (401..401 + people).map(|id| Viewer::Person(Id::new(id)));
+        let role = std::iter::once(Viewer::Role(Id::new(806)));
+        Err(NotPrivate::Seen(role.chain(people).collect()))
+    };
+    let privacy = Arc::new(Privacy(Mutex::new(viewers(1))));
+    let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+    let channel = Arc::new(channel);
+    let outbound = rig.fakes.context.outbound.clone();
+    rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+    let ask = from(command_json(officers::SUMMARY), OFFICER, &[OFFICER_ROLE]);
+    let now = rig.fakes.clock.now();
+    let unknown = "the bot can't check right now who can see the officer channel.";
+    let refused = "the bot can't check who can see the officer channel (synthetic).";
+    let many = format!(
+        "{}, 6 more can see",
+        (401..410)
+            .map(|id| format!("<@{id}>"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (answer, expected) in [
+        (viewers(1), "<@&806>, <@401> can see the officer channel."),
+        (viewers(15), many.as_str()),
+        (
+            Err(NotPrivate::Seen(vec![Viewer::Everyone])),
+            "everyone can see",
+        ),
+        (Err(SendError::Temporary("synthetic").into()), unknown),
+        (Err(SendError::Refused("synthetic").into()), refused),
+        (Ok(()), ""),
+    ] {
+        let open = answer.is_ok();
+        *privacy.0.lock().unwrap() = answer;
+        channel.note_change();
+        channel.check_when_due().await;
+        rig.press(&ask).await.unwrap();
+        let (_, text, private) = rig.last_response();
+        assert!(private);
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("**The last 24 hours**"), "{text}");
+        assert_eq!(text.contains("held back"), !open, "{text}");
+        let since = (now - 5..=now).any(|at| text.contains(&format!("since <t:{at}:f>")));
+        assert_eq!(since, !open, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_press_keeps_the_answer_to_the_first() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    // Discord posts the question twice, and the bot knows only where the second one is.
+    let quirks = quirks(&mut rig, Fault::AnswerLost);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    quirks.set(Fault::EditRefused);
+    rig.minutes(10).await;
+    let edits = || {
+        let effects = rig.fakes.world.effects().into_iter();
+        effects
+            .filter(|effect| matches!(effect, Effect::Edit(_)))
+            .count()
+    };
+    let before = edits();
+    let press = officer(&format!("forget:{PERSON}"));
+    let (first, second) = tokio::join!(rig.press(&press), rig.press(&press));
+    first.and(second).unwrap();
+    rig.press(&press).await.unwrap();
+    assert_eq!(edits() - before, 2, "the answer, and then the links");
+    let answer = rig.last_edit().text;
+    for text in ["Search <#", "delete them by hand", "/channels/"] {
+        assert!(answer.contains(text), "{answer}");
+    }
+
+    // A new question gets an answer of its own.
+    let mut again = press;
+    again.message.as_mut().unwrap().id = Id::new(501);
+    rig.press(&again).await.unwrap();
+    assert!(rig.last_edit().text.starts_with("Deleted 0 "));
 }
 
 /// Discord gives up on a press after 3 seconds, and taking turns can take longer.
