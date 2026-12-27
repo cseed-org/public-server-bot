@@ -284,6 +284,13 @@ impl TestApp {
         requests
     }
 
+    /// Changes the bot's database. Stop the bot first.
+    pub fn sql(&self, change: &str) {
+        assert!(self.running.is_none(), "the bot still runs");
+        let db = rusqlite::Connection::open(self.dir.path().join("bot.sqlite3")).unwrap();
+        db.execute_batch(change).unwrap();
+    }
+
     /// The tables that hold something about this person. Stop the bot first.
     #[must_use]
     pub fn tables_about(&self, person: u64) -> Vec<String> {

@@ -832,7 +832,12 @@ impl ServerMembers for Rest {
             match self.client.guild_member(self.guild, member).await {
                 Ok(response) => response.model().await.map(Some).map_err(|_| UNREADABLE),
                 Err(error) => match error.kind() {
-                    ErrorType::Response { status, .. } if status.get() == 404 => Ok(None),
+                    // Unknown member, or an account that no longer exists. Any other 404, such as
+                    // one for the server itself, says nothing about the person.
+                    ErrorType::Response {
+                        error: ApiError::General(general),
+                        ..
+                    } if matches!(general.code, 10_007 | 10_013) => Ok(None),
                     _ => Err(send_error(&error)),
                 },
             }

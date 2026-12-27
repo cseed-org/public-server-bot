@@ -4,6 +4,7 @@
 use super::{
     NAME,
     alerts::{Service, Trouble},
+    left::Left,
     state::{Counts, Forgotten, Kind, LogEntry, Posted, Request},
 };
 use crate::{
@@ -172,11 +173,12 @@ pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {
         trouble.text
     ));
     if let Some(question) = &trouble.question {
-        let _ = write!(
-            message.text,
-            "\nPeople it would put up for review: {}.",
-            question.people
-        );
+        let effect = if service == Service::ServerList {
+            "People whose data would be deleted 30 days later, unless they are back by then"
+        } else {
+            "People it would put up for review"
+        };
+        let _ = write!(message.text, "\n{effect}: {}.", question.people);
         message.components = row(vec![button(
             "The new list is right",
             ButtonStyle::Danger,
@@ -213,6 +215,7 @@ pub fn role_changes(entries: &[LogEntry]) -> Outgoing {
 /// `held_back` says since when notices are held back, and why.
 pub fn summary(
     counts: &Counts,
+    left: Left,
     failing: &[Service],
     held_back: Option<(i64, &NotPrivate)>,
 ) -> Outgoing {
@@ -242,9 +245,17 @@ pub fn summary(
     }
     let _ = write!(
         message,
-        "\n\n**Waiting for officers**\nHelp requests: {}\nRole reviews: {}\n\n**Not working**",
-        counts.help, counts.reviews
+        "\n\n**Waiting for officers**\nHelp requests: {}\nRole reviews: {}\n\n\
+         **Left the server**\nPeople whose data the bot will delete: {}",
+        counts.help, counts.reviews, left.people
     );
+    if let Some((since, reason)) = left.longest {
+        let _ = write!(
+            message,
+            "\nThe longest has been waiting since <t:{since}:D>, probably because {reason}."
+        );
+    }
+    message.push_str("\n\n**Not working**");
     if failing.is_empty() {
         message.push_str("\nNothing.");
     }
@@ -344,6 +355,20 @@ pub fn forgotten(
         }
     }
     message
+}
+
+/// Asks officers to look for messages about people whose data was deleted because they left. At most
+/// [`LINKS`] requests.
+pub fn left_unsure(requests: &[i64], channel: Id<ChannelMarker>) -> Outgoing {
+    let mut message = format!(
+        "The bot deleted what it stored about people who left more than 30 days ago. Discord did \
+         not confirm every message about them. Search <#{channel}> for these requests, and delete \
+         by hand what still names them:"
+    );
+    for request in requests {
+        let _ = write!(message, " {request}");
+    }
+    text(message)
 }
 
 /// More links would not fit in one message.
