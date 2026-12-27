@@ -276,7 +276,7 @@ impl Rest {
             } else if !audience.allowed.contains(&id.cast())
                 && !has(role, Permissions::ADMINISTRATOR).ok_or(UNREADABLE)?
             {
-                others.push(id);
+                others.push(role);
             }
         }
         let mut people = Vec::new();
@@ -298,16 +298,17 @@ impl Rest {
         if !others.is_empty() || !people.is_empty() {
             let own_id = self.own_id().await?;
             people.retain(|id| *id != own_id);
-            if !others.is_empty() {
-                let bot = self.fetch(own_id).await?.ok_or(NOT_IN_SERVER)?;
-                others.retain(|id| !bot.roles.contains(id));
-            }
+            // Only the role that Discord made for this bot: people can have its other ones.
+            let own_id = own_id.to_string();
+            others.retain(|role| role["tags"]["bot_id"] != own_id.as_str());
         }
         if !people.is_empty() {
             let owner = self.owner().await?;
             people.retain(|id| *id != owner);
         }
-        seen.extend(others.into_iter().map(Viewer::Role));
+        for role in others {
+            seen.push(Viewer::Role(id_of(role).ok_or(UNREADABLE)?));
+        }
         seen.extend(people.into_iter().map(Viewer::Person));
         if seen.is_empty() {
             Ok(())

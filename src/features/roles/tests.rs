@@ -2897,7 +2897,7 @@ async fn holding_back_does_not_forget_earlier_tries() {
 #[tokio::test]
 async fn an_unsaved_decision_claims_only_what_is_true() {
     const MAYBE: &str = "The role may already have changed, so check it in Discord.";
-    const NO: &str = "No role was changed.";
+    const NO: &str = "This press changed no role.";
     // The bot cannot note that it is about to change a role, so it does not.
     const NO_LOG: &str = "CREATE TRIGGER no_log BEFORE INSERT ON role_log
                           BEGIN SELECT RAISE(ABORT, 'synthetic'); END";

@@ -146,7 +146,7 @@ pub fn not_saved(
     let role = if touched {
         "The role may already have changed, so check it in Discord."
     } else {
-        "No role was changed."
+        "This press changed no role."
     };
     let mut message = problem.map_or_else(String::new, |problem| format!("{problem}\n"));
     let _ = write!(

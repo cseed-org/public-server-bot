@@ -21,8 +21,9 @@ const MEMBER: u64 = 801;
 const BUILDER: u64 = 802;
 const OFFICER: u64 = 804;
 const BOT_ROLE: u64 = 805;
-/// A role that has nothing to do with the bot.
+/// A role that the bot and people have.
 const OTHER: u64 = 806;
+const OTHER_BOTS_ROLE: u64 = 808;
 /// A role and a person that the setting lets in.
 const EXTRA_ROLE: u64 = 807;
 const EXTRA_PERSON: u64 = 407;
@@ -31,6 +32,7 @@ const CHANNEL_LINE: &str = "GET /api/v10/channels/300";
 const ROLES_LINE: &str = "GET /api/v10/guilds/200/roles";
 
 const BOT_LINE: &str = "GET /api/v10/guilds/200/members/100";
+const SELF_LINE: &str = "GET /api/v10/users/@me";
 const GUILD_LINE: &str = "GET /api/v10/guilds/200";
 
 async fn check(channel: (u16, Value), roles: (u16, Value)) -> Result<(), NotPrivate> {
@@ -49,8 +51,9 @@ async fn check_with(
     ];
     routes.extend(others);
     routes.extend([
-        (BOT_LINE, 200, member_json(BOT, &[BOT_ROLE])),
-        ("GET /api/v10/users/@me", 200, user(BOT, true)),
+        // The bot also has a role that people can have.
+        (BOT_LINE, 200, member_json(BOT, &[BOT_ROLE, OTHER])),
+        (SELF_LINE, 200, user(BOT, true)),
         // Last, because the lines above start the same way. The owner is `PERSON`.
         (GUILD_LINE, 200, guild()),
     ]);
@@ -197,9 +200,28 @@ async fn what_cannot_be_found_out_is_not_private() {
 /// Every role has only what a test gives it.
 fn all_roles(changed: &[(u64, u64)]) -> Value {
     let mut roles = vec![role(GUILD, VIEW)];
-    for id in [MEMBER, BUILDER, OFFICER, BOT_ROLE, OTHER, EXTRA_ROLE] {
+    for id in [
+        MEMBER,
+        BUILDER,
+        OFFICER,
+        BOT_ROLE,
+        OTHER,
+        EXTRA_ROLE,
+        OTHER_BOTS_ROLE,
+    ] {
         let own = changed.iter().find(|(changed, _)| *changed == id);
-        roles.push(role(id, own.map_or(0, |(_, permissions)| *permissions)));
+        let mut role = role(id, own.map_or(0, |(_, permissions)| *permissions));
+        // Discord makes such a role for each bot, and nobody else can have it.
+        let bot = match id {
+            BOT_ROLE => Some(BOT),
+            OTHER_BOTS_ROLE => Some(BOT + 1),
+            _ => None,
+        };
+        if let Some(bot) = bot {
+            role["managed"] = json!(true);
+            role["tags"] = json!({"bot_id": bot.to_string()});
+        }
+        roles.push(role);
     }
     json!(roles)
 }
@@ -226,6 +248,11 @@ async fn only_officers_the_bot_and_who_the_setting_names_may_see_it() {
             "another role",
             vec![let_in(OTHER)],
             "role 806 can see the officer channel",
+        ),
+        (
+            "another bot's role",
+            vec![let_in(OTHER_BOTS_ROLE)],
+            "role 808 can see the officer channel",
         ),
         (
             "another person",
@@ -286,12 +313,12 @@ async fn what_a_role_may_do_in_the_whole_server_counts() {
 #[tokio::test]
 async fn a_viewer_who_cannot_be_looked_up_is_not_let_in() {
     let hidden = overwrite(GUILD, 0, VIEW);
-    let gone = json!({"code": 10_007, "message": "synthetic"});
+    let gone = json!({"code": 0, "message": "synthetic"});
     let mut odd = person_overwrite(PERSON, VIEW, 0);
     odd["type"] = json!(2);
     for (overwrite, route) in [
-        (overwrite(BOT_ROLE, VIEW, 0), (BOT_LINE, 404, gone)),
-        (overwrite(BOT_ROLE, VIEW, 0), (BOT_LINE, 500, json!({}))),
+        (overwrite(BOT_ROLE, VIEW, 0), (SELF_LINE, 401, gone)),
+        (overwrite(BOT_ROLE, VIEW, 0), (SELF_LINE, 500, json!({}))),
         (
             person_overwrite(PERSON, VIEW, 0),
             (GUILD_LINE, 500, json!({})),
