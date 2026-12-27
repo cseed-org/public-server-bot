@@ -1,13 +1,23 @@
 //! Verification with the real bot, from a new member to their role, against local servers.
 
-use public_server_bot::testing::{
-    BOT, PERSON,
-    app::{Setup, TestApp, channel_line, dm_line},
-    http::{FakeHttp, Request},
-    payloads::{button_json, command_json, form_json, member_json, role, user},
-    until,
+use public_server_bot::{
+    Boxed,
+    error::Failure,
+    features::{Context, Feature, Incoming},
+    testing::{
+        BOT, PERSON,
+        app::{Setup, TestApp, channel_line, dm_line},
+        http::{FakeHttp, Request},
+        payloads::{button_json, command_json, form_json, member_json, role, user},
+        until, within,
+    },
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Notify,
+};
 
 const TYPED: &str = "Synthetic.Person+club@UW.edu";
 const EMAIL: &str = "synthetic.person@uw.edu";
@@ -353,4 +363,64 @@ async fn a_hanging_lookup_does_not_stop_the_buttons() {
     .await;
     let press = app.discord.wait_for("/callback", 17).await;
     assert_eq!(body(&press)["type"], 9);
+}
+
+/// Its job lasts until the bot stops all jobs, and tells when that happens.
+struct TellsWhenStopping(Arc<Notify>);
+
+impl Feature for TellsWhenStopping {
+    fn name(&self) -> &'static str {
+        "stopping"
+    }
+
+    fn handle<'a>(&'a self, _: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn tasks(&self, _: &Context) -> Vec<Boxed<'static, ()>> {
+        struct Tell(Arc<Notify>);
+        impl Drop for Tell {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let tell = Tell(self.0.clone());
+        vec![Box::pin(async move {
+            let _tell = tell;
+            std::future::pending().await
+        })]
+    }
+}
+
+/// The person was told that a code is on its way, so a restart must not lose it.
+#[tokio::test]
+async fn a_request_that_is_under_way_ends_before_the_bot_stops() {
+    let services = Services::start(json!("m-1")).await;
+    let website = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stopping = Arc::new(Notify::new());
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
+    let mut setup = services.setup();
+    setup.urls[0].1 = format!("http://{}", website.local_addr().unwrap());
+    setup.features = vec![Arc::new(TellsWhenStopping(stopping.clone()))];
+    // The website answers only once the bot is stopping.
+    tokio::spawn(async move {
+        let (mut stream, _) = website.accept().await.unwrap();
+        stream.read_u8().await.unwrap();
+        asked.send(()).unwrap();
+        stopping.notified().await;
+        let body = r#"{"memberId":"m-1"}"#;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        // Keeps the connection open until the bot closes it.
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+    });
+    let mut app = TestApp::start(setup).await;
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    within(was_asked).await.unwrap();
+    app.stop().await;
+    assert_eq!(services.resend.matching("POST /emails").len(), 1);
+    app.assert_private(&[EMAIL, TYPED]);
 }

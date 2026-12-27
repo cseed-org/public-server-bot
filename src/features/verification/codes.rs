@@ -27,8 +27,10 @@ const ADDRESS_PER_DAY: i64 = 3;
 const ADDRESS_PER_MONTH: i64 = 6;
 /// How many of those one person can use up. Otherwise one person could keep the owner of an
 /// address from verifying.
-const ADDRESS_PER_MONTH_EACH: i64 = 2;
-/// Wrong codes before only an officer can help, for a person and for an address.
+const ADDRESS_PER_MONTH_EACH: i64 = 3;
+/// Wrong codes before only an officer can help, for a person and for an address. Several people
+/// together can make more than these at one address, because of the limit for each below. It is
+/// 30 a month at most: six codes with five tries each. One person can make 15 of them.
 const FAILURES: i64 = 20;
 /// How many of an address's wrong codes count for each person, for the same reason as above.
 const FAILURES_EACH: i64 = FAILURES / 3;
@@ -39,9 +41,6 @@ pub(super) const MAILS_PER_DAY: i64 = 40;
 /// and then see whether an address uses up the last.
 const LEAST_MAILS_FOR_NEW_ACCOUNTS: i64 = 15;
 const MOST_MAILS_FOR_NEW_ACCOUNTS: i64 = MAILS_PER_DAY / 2;
-/// How long nobody can ask for a code after the mail service refused an email.
-const MAIL_OUTAGE: i64 = 5 * 60;
-const MAIL_REFUSED: &str = "mail_refused";
 /// How long someone who presses again after verifying is told that they are done.
 const JUST_GIVEN: i64 = 10 * 60;
 /// Wrong codes in a day, from everyone, that officers should know about.
@@ -165,7 +164,11 @@ fn refusal(
         || count(tx, by_address, params![address, now - DAY])? >= ADDRESS_PER_DAY
         || count(tx, by_address, params![address, now - MONTH])? >= ADDRESS_PER_MONTH
     {
-        Refusal::AddressLimit { shared: true }
+        // One person can use up a whole day alone.
+        let people = "SELECT count(DISTINCT discord_id) FROM verification_requests
+             WHERE address_hash = ?1 AND at > ?2";
+        let shared = address_locked || count(tx, people, params![address, now - MONTH])? > 1;
+        Refusal::AddressLimit { shared }
     } else if mailed(tx, now)? >= mail_limit {
         Refusal::Capacity
     } else {
@@ -236,16 +239,6 @@ pub(super) fn ready(
 pub(super) fn not_mailed(db: &Connection, request: &str) -> rusqlite::Result<()> {
     let sql = "UPDATE verification_requests SET mailed = 0 WHERE id = ?1";
     db.execute(sql, [request]).map(drop)
-}
-
-/// Records that the mail service refuses emails.
-pub(super) fn mail_refused(db: &Connection, now: i64) -> rusqlite::Result<()> {
-    people::mark(db, MAIL_REFUSED, 0, now).map(drop)
-}
-
-/// Whether the mail service refused an email a short while ago.
-pub(super) fn mail_is_out(db: &Connection, now: i64) -> rusqlite::Result<bool> {
-    people::marked_since(db, MAIL_REFUSED, now - MAIL_OUTAGE)
 }
 
 /// Forgets requests whose lookup had not ended when the bot stopped, so that they count towards

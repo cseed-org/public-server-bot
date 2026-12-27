@@ -143,14 +143,8 @@ impl Verification {
             return Ok((answer, None));
         }
         let now = context.clock.now();
-        // Both are the same for every address.
-        if context
-            .store
-            .call(move |db| codes::mail_is_out(db, now))
-            .await?
-        {
-            return Ok((self.trouble(), None));
-        }
+        // The same for every address. Never add a refusal here that depends on what the mail
+        // service did: only members' addresses reach it.
         let Some(place) = self.0.deliveries.place() else {
             tracing::error!("too many requests for codes are waiting; one was refused");
             return Ok((self.trouble(), None));
@@ -243,26 +237,20 @@ impl Verification {
             idempotency_key: format!("verification-{}", started.request),
         };
         let sent = context.outbound.mail(&mail).await;
-        if number == MAILS_PER_DAY / 2 {
+        // Only then the mail service certainly has not taken it.
+        let not_mailed = matches!(sent, Err(SendError::Refused(_)) | Ok(Sent::Practice));
+        if not_mailed {
+            let request = started.request;
+            context
+                .store
+                .call(move |db| codes::not_mailed(db, &request))
+                .await?;
+        } else if number == MAILS_PER_DAY / 2 {
             let text = "Half of today's 40 verification emails are used. The rest are kept for \
                         Discord accounts older than 30 days";
             self.alert("half", text, None, context).await;
         } else if number >= MAILS_PER_DAY {
             self.alert_full(context).await;
-        }
-        // Only then the mail service certainly has not taken it.
-        let refused = matches!(sent, Err(SendError::Refused(_)));
-        if refused || sent == Ok(Sent::Practice) {
-            let request = started.request;
-            context
-                .store
-                .call(move |db| {
-                    if refused {
-                        codes::mail_refused(db, now)?;
-                    }
-                    codes::not_mailed(db, &request)
-                })
-                .await?;
         }
         match sent {
             Ok(_) => Ok(()),

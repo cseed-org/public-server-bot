@@ -574,6 +574,52 @@ async fn stopping_waits_for_running_handlers() {
     assert!(seen.lock().unwrap().contains(&"one slow".to_owned()));
 }
 
+/// A handler can leave work for `finish`, so `finish` must come after the last handler.
+#[tokio::test]
+async fn features_finish_after_the_handlers() {
+    struct Finishes(Recorder);
+    impl Feature for Finishes {
+        fn name(&self) -> &'static str {
+            self.0.name
+        }
+        fn handle<'a>(
+            &'a self,
+            incoming: Incoming,
+            context: &'a Context,
+        ) -> Boxed<'a, Result<(), Failure>> {
+            self.0.handle(incoming, context)
+        }
+        fn finish(&self, _: &Context) -> Boxed<'static, ()> {
+            let seen = self.0.seen.clone();
+            Box::pin(async move { seen.lock().unwrap().push("finished".to_owned()) })
+        }
+    }
+    let server = FakeGateway::start().await;
+    let (seen, release) = (Seen::default(), Arc::new(Notify::new()));
+    let recorder = Recorder {
+        name: "one",
+        seen: seen.clone(),
+        release: release.clone(),
+    };
+    let mut bot = Bot::start(&server.url, vec![Arc::new(Finishes(recorder))]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    let join = member_json(PERSON, &[]);
+    let press = button_json("one:slow", true);
+    connection.dispatch(3, "INTERACTION_CREATE", press).await;
+    connection.dispatch(4, "GUILD_MEMBER_ADD", join).await;
+    until(|| seen.lock().unwrap().len() == 1).await;
+    bot.stop();
+    within(connection.closed()).await;
+    until_healthy(&bot.health_file(), false).await;
+    release.notify_one();
+    bot.finished().await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["one joined", "one slow", "finished"]
+    );
+}
+
 #[tokio::test]
 async fn another_server_does_not_change_the_health() {
     let server = FakeGateway::start().await;

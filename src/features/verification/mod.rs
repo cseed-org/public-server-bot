@@ -225,10 +225,15 @@ impl Feature for Verification {
     }
 
     fn tasks(&self, context: &Context) -> Vec<Boxed<'static, ()>> {
-        let mut tasks = self.deliver_all(context);
         let (feature, context) = (self.clone(), context.clone());
-        tasks.push(Box::pin(async move { feature.run_jobs(&context).await }));
-        tasks
+        vec![
+            Box::pin(self.clone().deliver_all(context.clone())),
+            Box::pin(async move { feature.run_jobs(&context).await }),
+        ]
+    }
+
+    fn finish(&self, context: &Context) -> Boxed<'static, ()> {
+        Box::pin(self.clone().finish_deliveries(context.clone()))
     }
 }
 
