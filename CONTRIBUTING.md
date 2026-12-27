@@ -22,8 +22,11 @@ cargo llvm-cov --locked --ignore-filename-regex 'src/testing/' --fail-under-line
 cargo deny --locked check                                                             # 0.22.3
 docker build --file Dockerfile.rust --tag public-server-bot-rust .
 scripts/smoke-test-image.sh
+scripts/unchecked-workflows.test.sh
 python -m unittest discover -s tests -v                                               # the Python bot
 ```
+
+Do not put `[skip ci]` or similar in a commit message or pull request description: GitHub then checks nothing on `main`. A daily job opens an issue if that happened. To check such a commit, start CI, Security and CodeQL with **Run workflow**.
 
 [docs/testing.md](docs/testing.md) explains the test suite. `cargo-mutants` runs weekly and only reports.
 
@@ -79,10 +82,13 @@ Run it **only on a test server**, with a test bot that has no other server:
      rust:1.100.0-slim-trixie cargo run --locked --bin privacy_check
    ```
 
-4. Within the 2 minutes it watches, post a few text messages in that channel from a normal account. Do not mention the bot or reply to it.
+4. Within the 2 minutes it watches, use a normal account in that channel. Post a few text messages without mentioning the bot. Then reply to one of them, and type an @mention of the bot in the reply.
+
+The check compares the messages it saw live with the same messages in the channel's history, which shows whether they hold text.
 
 | Line | Meaning |
 | --- | --- |
 | `live_content_received` | `no` means the design holds. `yes` means Discord sends the text of messages that do not mention the bot: stop, and do not build the @mention feature on this design. |
 | `history_content_received` | `yes` means the bot can fetch the messages before a mention. |
-| `conclusive` | `false` means the setting was off or no message was seen, so run it again. |
+| `nested_content_received` | `yes` means that a reply that mentions the bot carries the text of the message it answers. The bot drops that text before a feature sees it. |
+| `conclusive` | `false` means that the setting was off, or that no message was proven to hold text, so run it again. |
