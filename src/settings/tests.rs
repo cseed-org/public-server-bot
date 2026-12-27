@@ -732,6 +732,7 @@ async fn a_role_that_was_given_out_never_makes_an_officer() {
         );
         assert!(!follower.check().await, "officer: {field}");
         assert_eq!(refused_field(&follower), "officerRoleId", "{field}");
+        assert!(told(&follower).contains(CHOOSE_ANOTHER));
         let viewers = json!({"memberRoleId": three, "officerChannelViewerIds": [old]});
         rig.save(revision * 10 + 1, viewers);
         assert!(!follower.check().await, "viewer: {field}");
@@ -758,8 +759,18 @@ async fn a_role_that_made_officers_is_never_given_out() {
             rig.save(revision, settings);
             assert!(!follower.check().await, "{field} {old}");
             assert_eq!(refused_field(&follower), field);
+            assert!(told(&follower).contains(CHOOSE_ANOTHER));
         }
     }
+}
+
+const CHOOSE_ANOTHER: &str = "\nChoose another role, or create a new one. The bot";
+const FIX_IT: &str = "\nFix it in the dashboard or in Discord. The bot";
+
+/// What officers read about the refused revision.
+fn told(follower: &Follower) -> String {
+    let (revision, refusal) = follower.refused.as_ref().unwrap();
+    notice(*revision, refusal).text
 }
 
 #[tokio::test]
@@ -777,9 +788,9 @@ async fn a_notice_fits_into_one_message() {
     let mut follower = rig.follower().await;
     rig.save(1, json!({"practiceMode": true}));
     follower.check().await;
-    let (revision, refusal) = follower.refused.as_ref().unwrap();
-    let text = notice(*revision, refusal).text;
+    let text = told(&follower);
     assert!(text.chars().count() < 1000, "{text}");
+    assert!(text.contains(FIX_IT), "{text}");
     assert!(text.contains("role 20000000000000000,"), "{text}");
     assert!(text.contains("70 other roles can see"), "{text}");
 }

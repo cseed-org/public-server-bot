@@ -168,6 +168,8 @@ struct Refusal {
     label: &'static str,
     /// Fixed text, except for the IDs of who can see the officer channel.
     why: String,
+    /// What officers can do about it.
+    remedy: &'static str,
 }
 
 impl Refusal {
@@ -176,6 +178,7 @@ impl Refusal {
             field: field.name,
             label: field.label,
             why: why.into(),
+            remedy: "Fix it in the dashboard or in Discord.",
         }
     }
 }
@@ -331,20 +334,20 @@ impl Purposes {
             "the bot gives this role to members, or did before, so they would count as officers";
         let new = Self::of(get);
         if !new.officer.is_disjoint(&self.given) {
-            return Err(refuse(OFFICER, GIVEN_OUT));
+            return Err(refuse_used(OFFICER, GIVEN_OUT));
         }
         let viewers = get(VIEWERS).unwrap_or_default();
         for id in viewers.split(',').map(str::trim) {
             if id.parse().is_ok_and(|id| self.given.contains(&id)) {
                 let why = format!("{id} is a role that the bot gives to members, or did before");
-                return Err(refuse(VIEWERS, &why));
+                return Err(refuse_used(VIEWERS, &why));
             }
         }
         for setting in GIVEN {
             let role = get(setting).and_then(|id| id.parse().ok());
             if role.is_some_and(|role| self.officer.contains(&role)) {
                 let why = "this role makes someone an officer, or did before";
-                return Err(refuse(setting, why));
+                return Err(refuse_used(setting, why));
             }
         }
         Ok(())
@@ -871,6 +874,15 @@ fn refuse(setting: &str, why: &str) -> Answer {
     }
 }
 
+/// Refuses a role for what it was used for. Nothing in Discord changes that.
+fn refuse_used(setting: &str, why: &str) -> Answer {
+    let mut answer = refuse(setting, why);
+    if let Answer::Bad(refusal) = &mut answer {
+        refusal.remedy = "Choose another role, or create a new one.";
+    }
+    answer
+}
+
 /// Trouble of the bot itself, which no field can cause.
 fn is_the_bots(why: &'static str) -> bool {
     [BAD_TOKEN, NOT_IN_SERVER].contains(&SendError::Refused(why))
@@ -931,11 +943,12 @@ const fn explain(problem: NoAnswer) -> &'static str {
 
 fn notice(revision: i64, refusal: &Refusal) -> Outgoing {
     let Refusal { label, why, .. } = refusal;
+    let remedy = refusal.remedy;
     Outgoing {
         text: format!(
             "**New settings were not used**\nThe bot refused revision {revision} from the \
-             dashboard and keeps its earlier settings.\n**{label}** {why}.\nFix it in the \
-             dashboard or in Discord. The bot checks again every few minutes."
+             dashboard and keeps its earlier settings.\n**{label}** {why}.\n{remedy} The bot \
+             checks again every few minutes."
         ),
         components: vec![],
     }
