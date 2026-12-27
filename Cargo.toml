@@ -1,0 +1,56 @@
+[package]
+name = "public-server-bot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The public Discord server's membership bot"
+repository = "https://github.com/cseed-org/public-server-bot"
+publish = false
+default-run = "bot"
+
+[[bin]]
+name = "bot"
+path = "src/main.rs"
+
+[features]
+# Fake Discord and HTTP servers and fakes of every shared trait. Tests only; never in the image.
+testing = ["dep:tempfile", "dep:tokio-tungstenite", "tokio/io-util", "tokio/net"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "rustls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+secrecy = "0.10"
+serde_json = "1"
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# No transport compression: one small server doesn't need it, and it would add a C library.
+twilight-gateway = { version = "0.18", default-features = false, features = ["rustls-platform-verifier"] }
+twilight-http = { version = "0.18", default-features = false, features = ["rustls-platform-verifier"] }
+twilight-model = "0.18"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+public-server-bot = { path = ".", features = ["testing"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+await_holding_lock = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,430 @@
+use public_server_bot::{
+    discord::rest::Rest,
+    error::SendError,
+    features::officer_command,
+    outbound::{
+        DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing, RoleAction, RoleChange,
+        RoleChanges, Sent, ServerMembers,
+    },
+    testing::{
+        CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
+        http::FakeHttp,
+        payloads::{application, button, member_json, message, role},
+    },
+};
+use serde_json::{Value, json};
+use tracing::Level;
+use twilight_model::{
+    channel::message::{AllowedMentions, MentionType, MessageFlags},
+    http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::Id,
+};
+
+const CHANGE: RoleChange = RoleChange {
+    member: Id::new(PERSON),
+    role: Id::new(800),
+    action: RoleAction::Add,
+    reason: "verified by email",
+};
+
+fn note() -> Outgoing {
+    Outgoing {
+        text: "hello @everyone".into(),
+        components: vec![],
+    }
+}
+
+fn mail() -> Mail {
+    Mail {
+        to: "person@example.com".into(),
+        subject: "subject".into(),
+        text: "text".into(),
+        idempotency_key: "key-1".into(),
+    }
+}
+
+async fn log_statuses(fakes: &Fakes) -> Vec<String> {
+    fakes
+        .context
+        .store
+        .call(|db| {
+            db.prepare("SELECT status FROM role_log ORDER BY id")?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn practice_mode_changes_nothing_outside() {
+    let fakes = Fakes::with_practice_mode(true);
+    let outbound = &fakes.context.outbound;
+    let person = Id::new(PERSON);
+    assert_eq!(
+        outbound.direct_message(person, &note()).await,
+        Ok(Sent::Practice)
+    );
+    assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
+    assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
+    assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
+    assert_eq!(fakes.world.effects(), []);
+    assert_eq!(log_statuses(&fakes).await, ["practice"]);
+}
+
+#[tokio::test]
+async fn outside_practice_mode_everything_is_sent() {
+    let fakes = Fakes::new();
+    let outbound = &fakes.context.outbound;
+    let person = Id::new(PERSON);
+    assert_eq!(
+        outbound.direct_message(person, &note()).await,
+        Ok(Sent::Yes)
+    );
+    assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Yes));
+    assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Yes));
+    assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Yes));
+    assert_eq!(
+        fakes.world.effects(),
+        [
+            Effect::DirectMessage(person, note()),
+            Effect::Mail {
+                to: "person@example.com".into(),
+                subject: "subject".into(),
+                text: "text".into(),
+                idempotency_key: "key-1".into(),
+            },
+            Effect::OfficerNotice(note()),
+            Effect::Role(CHANGE),
+        ]
+    );
+    fakes.world.fail_with(Some(SendError::Closed));
+    assert_eq!(outbound.change_role(CHANGE).await, Err(SendError::Closed));
+    assert_eq!(log_statuses(&fakes).await, ["done", "failed"]);
+}
+
+fn rest(server: &FakeHttp) -> Rest {
+    let officers = Some(Id::new(CHANNEL));
+    Rest::new(&TOKEN.into(), Id::new(GUILD), officers, Some(&server.host))
+}
+
+fn error(code: u64) -> Value {
+    json!({"code": code, "message": "synthetic"})
+}
+
+#[tokio::test]
+async fn messages_go_out_without_pings() {
+    let server = FakeHttp::start(vec![
+        (
+            "POST /api/v10/users/@me/channels",
+            200,
+            json!({"id": "301", "type": 1}),
+        ),
+        ("POST /api/v10/channels/", 200, message("", &[])),
+    ])
+    .await;
+    let rest = rest(&server);
+    rest.send(Id::new(PERSON), &note()).await.unwrap();
+    rest.notify(&note()).await.unwrap();
+    let requests = server.requests();
+    let lines: Vec<_> = requests
+        .iter()
+        .map(|request| request.line.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "POST /api/v10/users/@me/channels",
+            "POST /api/v10/channels/301/messages",
+            "POST /api/v10/channels/300/messages",
+        ]
+    );
+    for request in &requests[1..] {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn failures_say_whether_to_try_again() {
+    for (status, code, expected) in [
+        (403, 50_007, SendError::Closed),
+        (400, 40_003, SendError::Limited),
+    ] {
+        let server = FakeHttp::start(vec![("/users/@me/channels", status, error(code))]).await;
+        let result = rest(&server).send(Id::new(PERSON), &note()).await;
+        assert_eq!(result, Err(expected));
+    }
+    let notify = async |status, body| {
+        let server = FakeHttp::start(vec![("/channels/", status, body)]).await;
+        rest(&server).notify(&note()).await.unwrap_err()
+    };
+    assert!(matches!(
+        notify(403, error(50_013)).await,
+        SendError::Refused(_)
+    ));
+    assert!(matches!(
+        notify(404, error(10_003)).await,
+        SendError::Refused(_)
+    ));
+    assert!(matches!(
+        notify(500, error(0)).await,
+        SendError::Temporary(_)
+    ));
+    assert_eq!(
+        notify(401, error(0)).await,
+        SendError::Refused("Discord refused the bot's token")
+    );
+    let nowhere = Rest::new(&TOKEN.into(), Id::new(GUILD), None, Some("127.0.0.1:9"));
+    assert!(matches!(
+        nowhere.notify(&note()).await,
+        Err(SendError::Refused(_))
+    ));
+    assert!(matches!(
+        nowhere.fetch(Id::new(1)).await,
+        Err(SendError::Temporary(_))
+    ));
+}
+
+/// Every permission that a role from the bot may have, by its bit.
+const HARMLESS: [u32; 26] = [
+    0, 6, 9, 10, 11, 12, 14, 15, 16, 18, 20, 21, 25, 26, 31, 32, 35, 36, 37, 38, 39, 42, 45, 46,
+    49, 50,
+];
+
+#[tokio::test]
+async fn only_harmless_roles_are_given_out() {
+    let mut roles: Vec<_> = (0..64).map(|bit| role(1000 + bit, 1 << bit)).collect();
+    let mut managed = role(801, 0);
+    managed["managed"] = json!(true);
+    let mut unreadable = role(802, 0);
+    unreadable["permissions"] = json!("many");
+    let mut huge = role(803, 0);
+    huge["permissions"] = json!("36893488147419103232"); // Bit 65.
+    let ordinary = role(800, HARMLESS.iter().map(|bit| 1 << bit).sum());
+    let mixed = role(804, 1 << 10 | 1 << 2);
+    roles.extend([ordinary, managed, unreadable, huge, mixed]);
+    let server = FakeHttp::start(vec![
+        ("GET /api/v10/guilds/200/roles", 200, json!(roles)),
+        ("/members/400/roles/", 204, Value::Null),
+    ])
+    .await;
+    let rest = rest(&server);
+    rest.change(CHANGE).await.unwrap();
+    let change = server.wait_for("PUT", 1).await;
+    assert_eq!(change.line, "PUT /api/v10/guilds/200/members/400/roles/800");
+    assert!(
+        change.headers.contains("x-audit-log-reason: verified"),
+        "{}",
+        change.headers
+    );
+
+    let give = async |id: u64| {
+        let role = Id::new(id);
+        rest.change(RoleChange { role, ..CHANGE }).await
+    };
+    for bit in 0..64 {
+        let given = give(1000 + u64::from(bit)).await;
+        assert_eq!(
+            given.is_ok(),
+            HARMLESS.contains(&bit),
+            "bit {bit}: {given:?}"
+        );
+        assert_eq!(rest.check(Id::new(1000 + u64::from(bit))).await, given);
+    }
+    let given = server.matching("PUT").len();
+    assert_eq!(given, 1 + HARMLESS.len());
+
+    // The reason tells an officer what to change in the role.
+    for (id, reason) in [
+        (1003, "Administrator"),
+        (1005, "manage the server"),
+        (1019, "insights"),
+        (1002, "ban"),
+        (804, "ban"),
+        (1052, "slowmode"),
+        (1008, "priority speaker"),
+        (1044, "events"),
+        (1053, "does not know"),
+        (801, "managed"),
+        (802, "does not know"),
+        (803, "does not know"),
+        (805, "does not exist"),
+    ] {
+        let error = give(id).await.unwrap_err();
+        assert!(matches!(error, SendError::Refused(_)), "{id}");
+        assert!(error.to_string().contains(reason), "{id}: {error}");
+    }
+    assert_eq!(server.matching("PUT").len(), given);
+
+    // Taking a role away is always allowed.
+    let remove = RoleChange {
+        role: Id::new(1003),
+        action: RoleAction::Remove,
+        ..CHANGE
+    };
+    rest.change(remove).await.unwrap();
+    assert_eq!(server.matching("DELETE").len(), 1);
+}
+
+#[tokio::test]
+async fn practice_mode_says_when_a_role_would_be_refused() {
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    let fakes = Fakes::with_practice_mode(true);
+    let outbound = &fakes.context.outbound;
+    assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
+    assert!(
+        !logs.text().contains("would not be given"),
+        "{}",
+        logs.text()
+    );
+
+    let refused = SendError::Refused("synthetic reason");
+    fakes.world.fail_with(Some(refused));
+    assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
+    let text = logs.text();
+    assert!(
+        text.contains("would not be given: synthetic reason"),
+        "{text}"
+    );
+    assert_eq!(log_statuses(&fakes).await, ["practice", "practice"]);
+    assert_eq!(fakes.world.effects(), []);
+}
+
+#[tokio::test]
+async fn members_are_read_from_discord() {
+    let server = FakeHttp::start(vec![
+        ("/members/400", 200, member_json(PERSON, &[800])),
+        ("/members?", 200, json!([member_json(PERSON, &[])])),
+    ])
+    .await;
+    let rest = rest(&server);
+    let person = rest.fetch(Id::new(PERSON)).await.unwrap().unwrap();
+    assert_eq!(person.roles, [Id::new(800)]);
+    assert_eq!(rest.fetch(Id::new(401)).await, Ok(None));
+    // A failure must not look like someone who left.
+    server.answer(("/members/402", 500, error(0)));
+    let failed = rest.fetch(Id::new(402)).await;
+    assert!(matches!(failed, Err(SendError::Temporary(_))), "{failed:?}");
+    assert_eq!(rest.page(Some(Id::new(7))).await.unwrap().len(), 1);
+    let line = server.requests().last().unwrap().line.clone();
+    assert!(
+        line.contains("limit=1000") && line.contains("after=7"),
+        "{line}"
+    );
+}
+
+fn response(kind: InteractionResponseType, flags: Option<MessageFlags>) -> InteractionResponse {
+    InteractionResponse {
+        kind,
+        data: Some(InteractionResponseData {
+            content: Some("<@400> @everyone".into()),
+            flags,
+            ..InteractionResponseData::default()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn interactions_are_answered_without_pings() {
+    use InteractionResponseType::{ChannelMessageWithSource, UpdateMessage};
+    let server = FakeHttp::start(vec![
+        ("/callback", 204, Value::Null),
+        ("PATCH", 200, message("", &[])),
+    ])
+    .await;
+    let rest = rest(&server);
+    let press = button("verification:start", true);
+    let private = Some(MessageFlags::EPHEMERAL);
+    let mut asks_to_ping = response(UpdateMessage, None);
+    asks_to_ping.data.as_mut().unwrap().allowed_mentions = Some(AllowedMentions {
+        parse: vec![MentionType::Everyone],
+        ..AllowedMentions::default()
+    });
+    for response in [response(ChannelMessageWithSource, private), asks_to_ping] {
+        rest.respond(&press, &response).await.unwrap();
+    }
+    rest.edit(&press, &note()).await.unwrap();
+    let requests = server.requests();
+    assert!(requests[0].line.contains("/interactions/700/"));
+    assert!(requests[2].line.contains("/webhooks/101/"));
+    for request in requests {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        let message = body.get("data").unwrap_or(&body);
+        assert_eq!(message["allowed_mentions"]["parse"], json!([]), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_response_in_a_server_channel_must_be_private() {
+    use InteractionResponseType::{
+        ChannelMessageWithSource, DeferredChannelMessageWithSource, DeferredUpdateMessage, Modal,
+    };
+    let server = FakeHttp::start(vec![("/callback", 204, Value::Null)]).await;
+    let rest = rest(&server);
+    let fakes = Fakes::new();
+    let private = Some(MessageFlags::EPHEMERAL);
+    let other = Some(MessageFlags::SUPPRESS_EMBEDS);
+    let nothing = InteractionResponse {
+        kind: DeferredChannelMessageWithSource,
+        data: None,
+    };
+    for (in_server, response, allowed) in [
+        (true, response(ChannelMessageWithSource, None), false),
+        (true, response(ChannelMessageWithSource, other), false),
+        (
+            true,
+            response(DeferredChannelMessageWithSource, None),
+            false,
+        ),
+        (true, nothing.clone(), false),
+        (true, response(ChannelMessageWithSource, private), true),
+        (
+            true,
+            response(DeferredChannelMessageWithSource, private),
+            true,
+        ),
+        (true, response(DeferredUpdateMessage, None), true),
+        (true, response(Modal, None), true),
+        (false, response(ChannelMessageWithSource, None), true),
+        (false, nothing, true),
+    ] {
+        let press = button("verification:start", in_server);
+        // The fake refuses the same, so that a feature's own tests notice.
+        for replies in [&rest as &dyn InteractionReplies, &*fakes.world] {
+            let sent = replies.respond(&press, &response).await;
+            assert_eq!(sent.is_ok(), allowed, "{in_server} {response:?}");
+        }
+    }
+    assert_eq!(server.requests().len(), 6);
+}
+
+#[tokio::test]
+async fn slash_commands_are_for_officers_by_default() {
+    let server = FakeHttp::start(vec![
+        ("GET /api/v10/applications/@me", 200, application(0)),
+        (
+            "PUT /api/v10/applications/101/guilds/200/commands",
+            200,
+            json!([]),
+        ),
+    ])
+    .await;
+    let mut unmarked = officer_command("roles-other", "Synthetic", vec![]);
+    unmarked.default_member_permissions = None;
+    let queue = officer_command("roles-queue", "Synthetic", vec![]);
+    let commands = vec![queue, unmarked];
+    rest(&server).set_commands(commands).await.unwrap();
+
+    let body = server.requests().last().unwrap().body.clone();
+    let sent: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sent[0]["name"], "roles-queue");
+    for command in sent.as_array().unwrap() {
+        // Manage Roles.
+        assert_eq!(command["default_member_permissions"], "268435456");
+    }
+
+    let failing = FakeHttp::start(vec![]).await;
+    let result = rest(&failing).set_commands(vec![]).await;
+    assert!(matches!(result, Err(SendError::Refused(_))));
+}

@@ -1,0 +1,145 @@
+name: CI
+
+# Every job runs on every pull request and every push to main. Do not add path filters: an admin
+# may push to main directly, and then this is the first time the change is tested.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # to check a commit whose push was skipped
+
+permissions:
+  contents: read
+
+# A run id is unique, so runs on main never cancel or wait for each other.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - name: The image and Cargo.toml use the pinned Rust version
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          grep -q "^FROM rust:$version-" Dockerfile.rust
+          grep -q "^rust-version = \"${version%.*}\"" Cargo.toml
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: clippy-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Without the test-only feature, as the image is built.
+      - run: cargo clippy --locked --bins -- -D warnings
+
+  scripts:
+    name: scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/unchecked-workflows.test.sh
+
+  # The Raspberry Pi is ARM64.
+  test:
+    name: test (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: rustup toolchain install
+      - run: cargo test --locked
+
+  coverage:
+    name: test and coverage (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: coverage-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: rustup toolchain install
+      - name: Install cargo-llvm-cov
+        env:
+          VERSION: 0.9.4
+          SHA256: bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
+        run: |
+          archive=cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$VERSION/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C ~/.cargo/bin cargo-llvm-cov
+      # The fakes in src/testing do not count towards the 85%.
+      - run: cargo llvm-cov --locked --ignore-filename-regex 'src/testing/' --fail-under-lines 85
+
+  image:
+    name: image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --file Dockerfile.rust --tag public-server-bot-rust .
+      - run: scripts/smoke-test-image.sh
+
+  # Remove with the Python bot.
+  python:
+    name: python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: pip install --requirement requirements.txt
+      - run: python -m unittest discover -s tests -v

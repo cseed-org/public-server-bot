@@ -1,0 +1,372 @@
+//! Discord's HTTP API behind the shared traits.
+
+use crate::{
+    Boxed,
+    error::SendError,
+    features::OFFICER_PERMISSIONS,
+    outbound::{
+        DirectMessages, InteractionReplies, OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction,
+        RoleChange, RoleChanges, ServerMembers, check_private,
+    },
+};
+use secrecy::{ExposeSecret as _, SecretString};
+use serde_json::Value;
+use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
+use twilight_model::{
+    application::{command::Command, interaction::Interaction},
+    channel::message::AllowedMentions,
+    guild::{Member, Permissions},
+    http::interaction::{InteractionResponse, InteractionResponseType},
+    id::{
+        Id,
+        marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker},
+    },
+};
+
+/// What a role that the bot gives out may allow: taking part, and nothing that acts on others.
+/// Everything else is refused, whatever the settings say, and so is a permission that Discord
+/// adds later.
+const ALLOWED: Permissions = Permissions::CREATE_INVITE
+    .union(Permissions::ADD_REACTIONS)
+    .union(Permissions::STREAM)
+    .union(Permissions::VIEW_CHANNEL)
+    .union(Permissions::SEND_MESSAGES)
+    .union(Permissions::SEND_TTS_MESSAGES)
+    .union(Permissions::EMBED_LINKS)
+    .union(Permissions::ATTACH_FILES)
+    .union(Permissions::READ_MESSAGE_HISTORY)
+    .union(Permissions::USE_EXTERNAL_EMOJIS)
+    .union(Permissions::CONNECT)
+    .union(Permissions::SPEAK)
+    .union(Permissions::USE_VAD)
+    .union(Permissions::CHANGE_NICKNAME)
+    .union(Permissions::USE_SLASH_COMMANDS)
+    .union(Permissions::REQUEST_TO_SPEAK)
+    .union(Permissions::CREATE_PUBLIC_THREADS)
+    .union(Permissions::CREATE_PRIVATE_THREADS)
+    .union(Permissions::USE_EXTERNAL_STICKERS)
+    .union(Permissions::SEND_MESSAGES_IN_THREADS)
+    .union(Permissions::USE_EMBEDDED_ACTIVITIES)
+    .union(Permissions::USE_SOUNDBOARD)
+    .union(Permissions::USE_EXTERNAL_SOUNDS)
+    .union(Permissions::SEND_VOICE_MESSAGES)
+    .union(Permissions::SEND_POLLS)
+    .union(Permissions::USE_EXTERNAL_APPS);
+
+/// Names the kinds of refused permissions, so that an officer can fix the role.
+const REFUSED: [(Permissions, &str); 6] = [
+    (
+        Permissions::ADMINISTRATOR,
+        "the role has the Administrator permission",
+    ),
+    (
+        Permissions::MANAGE_GUILD
+            .union(Permissions::MANAGE_ROLES)
+            .union(Permissions::MANAGE_CHANNELS)
+            .union(Permissions::MANAGE_WEBHOOKS)
+            .union(Permissions::VIEW_AUDIT_LOG)
+            .union(Permissions::VIEW_GUILD_INSIGHTS)
+            .union(Permissions::VIEW_CREATOR_MONETIZATION_ANALYTICS),
+        "the role can manage the server, its roles, channels or webhooks, or see its audit log or \
+         insights",
+    ),
+    (
+        Permissions::KICK_MEMBERS
+            .union(Permissions::BAN_MEMBERS)
+            .union(Permissions::MODERATE_MEMBERS)
+            .union(Permissions::MANAGE_NICKNAMES),
+        "the role can kick, ban, time out or rename members",
+    ),
+    (
+        Permissions::MANAGE_MESSAGES
+            .union(Permissions::MANAGE_THREADS)
+            .union(Permissions::PIN_MESSAGES)
+            .union(Permissions::BYPASS_SLOWMODE)
+            .union(Permissions::MENTION_EVERYONE),
+        "the role can manage or pin messages, manage threads, bypass slowmode or mention everyone",
+    ),
+    (
+        Permissions::MUTE_MEMBERS
+            .union(Permissions::DEAFEN_MEMBERS)
+            .union(Permissions::MOVE_MEMBERS)
+            .union(Permissions::PRIORITY_SPEAKER),
+        "the role can mute, deafen or move members, or is a priority speaker",
+    ),
+    (
+        Permissions::MANAGE_EVENTS
+            .union(Permissions::CREATE_EVENTS)
+            .union(Permissions::MANAGE_GUILD_EXPRESSIONS)
+            .union(Permissions::CREATE_GUILD_EXPRESSIONS),
+        "the role can create or manage events, emoji, stickers or sounds",
+    ),
+];
+
+/// `None` when a role with these permissions may be given out. Takes the raw number, because the
+/// library drops permissions that it does not know.
+fn refusal(permissions: u64) -> Option<&'static str> {
+    if permissions & !ALLOWED.bits() == 0 {
+        return None;
+    }
+    let known = REFUSED
+        .iter()
+        .find(|(kind, _)| permissions & kind.bits() != 0);
+    Some(known.map_or(UNKNOWN_PERMISSION, |(_, reason)| reason))
+}
+
+const UNKNOWN_PERMISSION: &str = "the role has a permission that this bot does not know";
+
+#[derive(Debug)]
+pub struct Rest {
+    client: Client,
+    guild: Id<GuildMarker>,
+    officer_channel: Option<Id<ChannelMarker>>,
+}
+
+/// `fake_host` is a fake server's address in tests. `None` connects to Discord.
+pub(crate) fn client(token: &SecretString, fake_host: Option<&str>) -> Client {
+    let builder = Client::builder()
+        .token(token.expose_secret().to_owned())
+        .timeout(REQUEST_TIMEOUT)
+        // Nothing the bot sends may ping anyone.
+        .default_allowed_mentions(AllowedMentions::default());
+    match fake_host {
+        Some(host) => builder.proxy(host.to_owned(), true).ratelimiter(None),
+        None => builder,
+    }
+    .build()
+}
+
+impl Rest {
+    #[must_use]
+    pub fn new(
+        token: &SecretString,
+        guild: Id<GuildMarker>,
+        officer_channel: Option<Id<ChannelMarker>>,
+        fake_host: Option<&str>,
+    ) -> Self {
+        Self {
+            client: client(token, fake_host),
+            guild,
+            officer_channel,
+        }
+    }
+
+    /// Replaces the server's slash commands with these. One that does not say who may see it is
+    /// shown only to officers.
+    pub async fn set_commands(&self, mut commands: Vec<Command>) -> Result<(), SendError> {
+        for command in &mut commands {
+            command
+                .default_member_permissions
+                .get_or_insert(OFFICER_PERMISSIONS);
+        }
+        let application = self
+            .client
+            .current_user_application()
+            .await
+            .map_err(|error| send_error(&error))?
+            .model()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        self.client
+            .interaction(application.id)
+            .set_guild_commands(self.guild, &commands)
+            .await
+            .map(drop)
+            .map_err(|error| send_error(&error))
+    }
+
+    async fn post(&self, to: Id<ChannelMarker>, message: &Outgoing) -> Result<(), SendError> {
+        self.client
+            .create_message(to)
+            .content(&message.text)
+            .components(&message.components)
+            .await
+            .map_err(|error| send_error(&error))?;
+        Ok(())
+    }
+
+    async fn check_role(&self, role: Id<RoleMarker>) -> Result<(), SendError> {
+        let roles = self
+            .client
+            .roles(self.guild)
+            .await
+            .map_err(|error| send_error(&error))?
+            .text()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        let roles: Vec<Value> = serde_json::from_str(&roles).map_err(|_| UNREADABLE)?;
+        let role = roles
+            .iter()
+            .find(|candidate| candidate["id"].as_str() == Some(role.to_string().as_str()))
+            .ok_or(SendError::Refused("the role does not exist"))?;
+        if role["managed"] != false {
+            return Err(SendError::Refused(
+                "the role is managed by Discord or an integration",
+            ));
+        }
+        let permissions = role["permissions"]
+            .as_str()
+            .and_then(|raw| raw.parse().ok());
+        // A number too large to read holds a permission from the future.
+        permissions
+            .map_or(Some(UNKNOWN_PERMISSION), refusal)
+            .map_or(Ok(()), |reason| Err(SendError::Refused(reason)))
+    }
+}
+
+const UNREADABLE: SendError = SendError::Temporary("Discord's answer could not be read");
+
+const BAD_TOKEN: SendError = SendError::Refused("Discord refused the bot's token");
+
+/// Keeps only Discord's error code: the error's own text can hold the whole answer.
+fn send_error(error: &twilight_http::Error) -> SendError {
+    match error.kind() {
+        ErrorType::Response {
+            error: ApiError::General(general),
+            ..
+        } if general.code == 50_007 => SendError::Closed,
+        ErrorType::Response {
+            error: ApiError::General(general),
+            ..
+        } if general.code == 40_003 => SendError::Limited,
+        ErrorType::Unauthorized => BAD_TOKEN,
+        ErrorType::Response { status, .. } if status.get() == 401 => BAD_TOKEN,
+        ErrorType::Response { status, .. } if status.get() == 404 => {
+            SendError::Refused("Discord does not know this person, role or channel")
+        }
+        ErrorType::Response { status, .. } if (400..500).contains(&status.get()) => {
+            SendError::Refused("Discord refused the request; check the bot's permissions")
+        }
+        _ => SendError::Temporary("Discord could not be reached"),
+    }
+}
+
+impl DirectMessages for Rest {
+    fn send<'a>(
+        &'a self,
+        to: Id<UserMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let channel = self
+                .client
+                .create_private_channel(to)
+                .await
+                .map_err(|error| send_error(&error))?
+                .model()
+                .await
+                .map_err(|_| UNREADABLE)?;
+            self.post(channel.id, message).await
+        })
+    }
+}
+
+impl OfficerNotices for Rest {
+    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let channel = self
+                .officer_channel
+                .ok_or(SendError::Refused("the officer channel is not set up"))?;
+            self.post(channel, message).await
+        })
+    }
+}
+
+impl RoleChanges for Rest {
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(self.check_role(role))
+    }
+
+    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+        Box::pin(async move {
+            let RoleChange { member, role, .. } = change;
+            let result = match change.action {
+                RoleAction::Add => {
+                    self.check_role(role).await?;
+                    self.client
+                        .add_guild_member_role(self.guild, member, role)
+                        .reason(change.reason)
+                        .await
+                }
+                RoleAction::Remove => {
+                    self.client
+                        .remove_guild_member_role(self.guild, member, role)
+                        .reason(change.reason)
+                        .await
+                }
+            };
+            result.map(drop).map_err(|error| send_error(&error))
+        })
+    }
+}
+
+impl ServerMembers for Rest {
+    fn fetch(&self, member: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>> {
+        Box::pin(async move {
+            match self.client.guild_member(self.guild, member).await {
+                Ok(response) => response.model().await.map(Some).map_err(|_| UNREADABLE),
+                Err(error) => match error.kind() {
+                    ErrorType::Response { status, .. } if status.get() == 404 => Ok(None),
+                    _ => Err(send_error(&error)),
+                },
+            }
+        })
+    }
+
+    fn page(&self, after: Option<Id<UserMarker>>) -> Boxed<'_, Result<Vec<Member>, SendError>> {
+        Box::pin(async move {
+            let mut request = self.client.guild_members(self.guild).limit(1000);
+            if let Some(after) = after {
+                request = request.after(after);
+            }
+            request
+                .await
+                .map_err(|error| send_error(&error))?
+                .models()
+                .await
+                .map_err(|_| UNREADABLE)
+        })
+    }
+}
+
+impl InteractionReplies for Rest {
+    fn respond<'a>(
+        &'a self,
+        to: &'a Interaction,
+        response: &'a InteractionResponse,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            check_private(to, response)?;
+            // Unlike for other messages, the library does not add the client's default here.
+            let mut response = response.clone();
+            if let Some(data) = &mut response.data
+                && response.kind != InteractionResponseType::Modal
+            {
+                data.allowed_mentions = Some(AllowedMentions::default());
+            }
+            self.client
+                .interaction(to.application_id)
+                .create_response(to.id, &to.token, &response)
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        to: &'a Interaction,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            self.client
+                .interaction(to.application_id)
+                .update_response(&to.token)
+                .content(Some(&message.text))
+                .components(Some(&message.components))
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
+        })
+    }
+}

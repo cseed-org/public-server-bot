@@ -1,0 +1,358 @@
+//! Everything the bot changes or asks outside itself: the traits, and the one `Outbound` that
+//! features send through.
+
+use crate::{
+    Boxed,
+    clock::Clock,
+    error::{Failure, SendError},
+    store::Store,
+};
+use rusqlite::params;
+use secrecy::SecretString;
+use std::{fmt, sync::Arc, time::Duration};
+use twilight_model::{
+    application::interaction::Interaction,
+    channel::message::{Component, MessageFlags},
+    guild::Member,
+    http::interaction::{InteractionResponse, InteractionResponseType},
+    id::{
+        Id,
+        marker::{RoleMarker, UserMarker},
+    },
+};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Picks the TLS implementation. Call once before any connection; later calls do nothing.
+pub fn install_tls() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// Settings for every HTTP client. It never follows a redirect, which could send a credential
+/// to another place.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    install_tls();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(concat!("public-server-bot/", env!("CARGO_PKG_VERSION")))
+}
+
+/// The client for outside services. It refuses plain HTTP.
+pub fn client() -> Result<reqwest::Client, Failure> {
+    client_builder()
+        .https_only(true)
+        .build()
+        .map_err(|_| Failure("the HTTPS client could not be set up"))
+}
+
+/// A Discord message. It can never ping anyone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outgoing {
+    pub text: String,
+    pub components: Vec<Component>,
+}
+
+/// An email. No `Debug`, because it holds an address and a code.
+#[derive(Clone)]
+pub struct Mail {
+    pub to: SecretString,
+    pub subject: String,
+    pub text: SecretString,
+    /// The same for every try at sending this one email.
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleAction {
+    Add,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleChange {
+    pub member: Id<UserMarker>,
+    pub role: Id<RoleMarker>,
+    pub action: RoleAction,
+    /// Shown in Discord's audit log. Fixed text, so it cannot hold an email.
+    pub reason: &'static str,
+}
+
+pub trait DirectMessages: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        to: Id<UserMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
+}
+
+pub trait MailSender: Send + Sync {
+    fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
+}
+
+pub trait RoleChanges: Send + Sync {
+    /// Why this role may not be given out, if so. It only reads, so practice mode uses it too.
+    fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
+    /// Must refuse to add a role that `check` refuses.
+    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
+}
+
+pub trait OfficerNotices: Send + Sync {
+    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
+}
+
+/// The website's membership service.
+pub trait MemberLookup: Send + Sync {
+    /// The membership that an email belongs to.
+    fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>>;
+    /// Which of these memberships still exist.
+    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>>;
+    fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>>;
+}
+
+/// Reads the server's current members.
+pub trait ServerMembers: Send + Sync {
+    /// `None` when the person is not in the server.
+    fn fetch(&self, member: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>>;
+    /// Up to 1000 members with a higher ID than `after`, in order. Empty at the end.
+    fn page(&self, after: Option<Id<UserMarker>>) -> Boxed<'_, Result<Vec<Member>, SendError>>;
+}
+
+/// Answers a button or form. These also work in practice mode, because only the person who
+/// pressed sees them: in a server channel, a new message must be private, or it is refused.
+pub trait InteractionReplies: Send + Sync {
+    /// The first response, due within 3 seconds.
+    fn respond<'a>(
+        &'a self,
+        to: &'a Interaction,
+        response: &'a InteractionResponse,
+    ) -> Boxed<'a, Result<(), SendError>>;
+    /// Replaces the first response, for up to 15 minutes.
+    fn edit<'a>(
+        &'a self,
+        to: &'a Interaction,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
+}
+
+/// Refuses a first response that would post a message for everyone in a server channel. Discord
+/// decides from the first response whether later edits are private too.
+pub(crate) fn check_private(
+    to: &Interaction,
+    response: &InteractionResponse,
+) -> Result<(), SendError> {
+    let new_message = matches!(
+        response.kind,
+        InteractionResponseType::ChannelMessageWithSource
+            | InteractionResponseType::DeferredChannelMessageWithSource
+    );
+    let private = response
+        .data
+        .as_ref()
+        .and_then(|data| data.flags)
+        .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
+    if new_message && to.guild_id.is_some() && !private {
+        return Err(SendError::Refused(
+            "a response in a server channel must be private",
+        ));
+    }
+    Ok(())
+}
+
+/// Stands in for a service that no feature has set up.
+#[derive(Clone, Copy, Debug)]
+pub struct NotSetUp;
+
+impl MailSender for NotSetUp {
+    fn send<'a>(&'a self, _: &'a Mail) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Err(SendError::Refused("email is not set up")) })
+    }
+}
+
+const NO_LOOKUP: SendError = SendError::Refused("the membership lookup is not set up");
+
+impl MemberLookup for NotSetUp {
+    fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(NO_LOOKUP) })
+    }
+
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Vec<String>, SendError>> {
+        Box::pin(async { Err(NO_LOOKUP) })
+    }
+
+    fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(NO_LOOKUP) })
+    }
+}
+
+/// Whether something was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Sent {
+    Yes,
+    /// Practice mode is on, so the bot only recorded it.
+    Practice,
+}
+
+/// The real senders. `Outbound` takes them and keeps them private.
+#[derive(Clone)]
+pub struct Senders {
+    pub direct_messages: Arc<dyn DirectMessages>,
+    pub mail: Arc<dyn MailSender>,
+    pub roles: Arc<dyn RoleChanges>,
+    pub officers: Arc<dyn OfficerNotices>,
+}
+
+/// The only way for a feature to change anything outside the bot.
+#[derive(Clone)]
+pub struct Outbound {
+    senders: Senders,
+    practice_mode: bool,
+    store: Store,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for Outbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outbound")
+            .field("practice_mode", &self.practice_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Outbound {
+    #[must_use]
+    pub fn new(senders: Senders, practice_mode: bool, store: Store, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            senders,
+            practice_mode,
+            store,
+            clock,
+        }
+    }
+
+    /// Says in practice mode what would go wrong for real. It only reads.
+    async fn rehearse(&self, change: RoleChange) {
+        if self.practice_mode
+            && change.action == RoleAction::Add
+            && let Err(error) = self.senders.roles.check(change.role).await
+        {
+            tracing::warn!("practice mode: this role would not be given: {error}");
+        }
+    }
+
+    /// Every sending goes through here, so that practice mode cannot be forgotten. In practice
+    /// mode the sender is not even called.
+    async fn send<'a>(
+        &self,
+        what: &'static str,
+        send: impl FnOnce() -> Boxed<'a, Result<(), SendError>>,
+    ) -> Result<Sent, SendError> {
+        if self.practice_mode {
+            tracing::info!("practice mode: would send {what}");
+            return Ok(Sent::Practice);
+        }
+        send().await.map(|()| Sent::Yes)
+    }
+
+    pub async fn direct_message(
+        &self,
+        to: Id<UserMarker>,
+        message: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        self.send("a direct message", || {
+            self.senders.direct_messages.send(to, message)
+        })
+        .await
+    }
+
+    pub async fn mail(&self, mail: &Mail) -> Result<Sent, SendError> {
+        self.send("an email", || self.senders.mail.send(mail)).await
+    }
+
+    pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {
+        self.send("an officer notice", || {
+            self.senders.officers.notify(message)
+        })
+        .await
+    }
+
+    /// Changes a role and records it in `role_log`, before and after.
+    pub async fn change_role(&self, change: RoleChange) -> Result<Sent, SendError> {
+        let id = self.log_role_change(change).await?;
+        self.rehearse(change).await;
+        let result = self
+            .send("a role change", || self.senders.roles.change(change))
+            .await;
+        let status = match result {
+            Ok(Sent::Yes) => "done",
+            Ok(Sent::Practice) => "practice",
+            Err(_) => "failed",
+        };
+        let update = "UPDATE role_log SET status = ?1 WHERE id = ?2";
+        let logged = self
+            .store
+            .call(move |db| db.execute(update, params![status, id]))
+            .await;
+        if let Err(error) = logged {
+            // The change itself is over, so report that and not this.
+            tracing::error!("a role change could not be marked {status}: {error}");
+        }
+        result
+    }
+
+    async fn log_role_change(&self, change: RoleChange) -> Result<i64, Failure> {
+        let at = self.clock.now();
+        let action = match change.action {
+            RoleAction::Add => "add",
+            RoleAction::Remove => "remove",
+        };
+        let id = self
+            .store
+            .call(move |db| {
+                db.execute(
+                    "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'started')",
+                    params![
+                        at,
+                        change.member.get().cast_signed(),
+                        change.role.get().cast_signed(),
+                        action,
+                        change.reason
+                    ],
+                )?;
+                Ok(db.last_insert_rowid())
+            })
+            .await?;
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plain_http_is_refused_before_connecting() {
+        let request = client().unwrap().get("http://127.0.0.1:9/").send();
+        let error = request.await.unwrap_err();
+        assert!(error.is_builder(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_service_that_is_not_set_up_says_so() {
+        let mail = Mail {
+            to: "a@example.com".into(),
+            subject: String::new(),
+            text: "".into(),
+            idempotency_key: String::new(),
+        };
+        let error = MailSender::send(&NotSetUp, &mail).await.unwrap_err();
+        assert_eq!(error.to_string(), "email is not set up");
+        assert_eq!(NotSetUp.find(&mail.to).await, Err(NO_LOOKUP));
+        assert_eq!(NotSetUp.existing(&[]).await, Err(NO_LOOKUP));
+        assert_eq!(NotSetUp.display_name("m-1").await, Err(NO_LOOKUP));
+    }
+}

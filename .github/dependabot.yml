@@ -1,0 +1,54 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    commit-message:
+      prefix: deps
+      prefix-development: deps-dev
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+        # Majors of a 0.x crate are its minor versions; twilight's crates must move together.
+        exclude-patterns: ["twilight-*"]
+      twilight:
+        patterns: ["twilight-*"]
+  # Both Dockerfiles: the Python one, and Dockerfile.rust. The Rust image's version must match
+  # rust-toolchain.toml, so CI stays red until a person moves both in the same pull request.
+  - package-ecosystem: docker
+    directory: /
+    commit-message:
+      prefix: deps
+      prefix-development: deps-dev
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: github-actions
+    directory: /
+    commit-message:
+      prefix: deps
+      prefix-development: deps-dev
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  # Remove with the Python bot.
+  - package-ecosystem: pip
+    directory: /
+    commit-message:
+      prefix: deps
+      prefix-development: deps-dev
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]

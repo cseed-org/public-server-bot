@@ -1,0 +1,53 @@
+name: Main unchecked
+
+# Once a day, opens an issue if the newest commit on main was never checked. That happens when a
+# commit message holds [skip ci]: GitHub then starts nothing, so nothing can fail.
+on:
+  schedule:
+    - cron: '41 9 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# Shares main-failure's issue, so it also waits for it.
+concurrency:
+  group: main-failure
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: look for skipped checks
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # lists the commit's runs
+      contents: read
+      issues: write # opens the issue or comments on it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash # stops if any part of a pipe fails
+        run: |
+          commit="$(gh api "repos/$GH_REPO/commits/main" --jq .sha)"
+          runs="$(gh api "repos/$GH_REPO/actions/runs?head_sha=$commit&per_page=100")"
+          missing="$(printf '%s' "$runs" | scripts/unchecked-workflows.sh | paste -sd, -)"
+          if [ -z "$missing" ]; then
+            echo "Every required workflow passed on $commit, or is still running."
+            exit 0
+          fi
+          title="A check is failing on main"
+          body="No successful run on $commit: $missing. Start each one with Run workflow, or push a commit without [skip ci]."
+          issue="$(gh issue list --state open --author app/github-actions --limit 100 --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body
+
+          Close this issue once main is green again."
+          fi
