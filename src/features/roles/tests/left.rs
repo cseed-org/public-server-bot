@@ -1,7 +1,7 @@
 //! People who left the server: what is stored about them is deleted after 30 days.
 
 use super::*;
-use crate::features::roles::left::{COMPARE_EVERY, FORGET_EVERY, KEEP, forget_left};
+use crate::features::roles::left::{COMPARE_EVERY, FORGET_EVERY, KEEP, forget_left, list_seen};
 
 const OTHER: u64 = 401;
 const TEMPORARY: SendError = SendError::Temporary("synthetic");
@@ -83,6 +83,14 @@ impl Rig {
         self.roles.look_after_left(&self.fakes.context).await;
     }
 
+    /// The same, with the bot running all the time.
+    async fn pass(&self, seconds: i64) {
+        for _ in 0..seconds / COMPARE_EVERY {
+            self.later(COMPARE_EVERY).await;
+        }
+        self.later(seconds % COMPARE_EVERY).await;
+    }
+
     /// Discord reports that someone left.
     async fn leaves(&self, person: u64) {
         self.leave(person);
@@ -158,7 +166,7 @@ async fn someone_who_stays_away_is_deleted_after_30_days_without_a_word() {
     let rig = linked_person().await;
     rig.link(OTHER, "m-2", true).await;
     rig.leaves(PERSON).await;
-    rig.later(KEEP - FORGET_EVERY).await;
+    rig.pass(KEEP - FORGET_EVERY).await;
     assert_eq!(
         rig.tables(PERSON).await,
         ["members", "roles_left", "verification_met"]
@@ -173,14 +181,14 @@ async fn someone_who_stays_away_is_deleted_after_30_days_without_a_word() {
 async fn someone_who_returns_on_day_29_keeps_everything() {
     let rig = linked_person().await;
     rig.leaves(PERSON).await;
-    rig.later(29 * DAY).await;
+    rig.pass(29 * DAY).await;
     rig.rejoins(PERSON).await;
     assert_eq!(rig.tables(PERSON).await, ["members", "verification_met"]);
-    rig.later(2 * DAY).await;
+    rig.pass(2 * DAY).await;
     assert_eq!(rig.tables(PERSON).await, ["members", "verification_met"]);
     // Leaving again starts another 30 days.
     rig.leaves(PERSON).await;
-    rig.later(KEEP - FORGET_EVERY).await;
+    rig.pass(KEEP - FORGET_EVERY).await;
     assert!(rig.tables(PERSON).await.contains(&"members".to_owned()));
     rig.later(FORGET_EVERY).await;
     assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
@@ -190,26 +198,26 @@ async fn someone_who_returns_on_day_29_keeps_everything() {
 async fn someone_who_returns_on_day_31_starts_afresh() {
     let rig = linked_person().await;
     rig.leaves(PERSON).await;
-    rig.later(31 * DAY).await;
+    rig.pass(31 * DAY).await;
     rig.rejoins(PERSON).await;
     assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
     // The membership is free, also for another account.
     rig.link(OTHER, "m-1", true).await;
     rig.link(PERSON, "m-2", true).await;
-    rig.later(31 * DAY).await;
+    rig.pass(31 * DAY).await;
     assert_eq!(rig.tables(PERSON).await, ["members", "verification_met"]);
 }
 
 #[tokio::test]
 async fn a_return_that_the_bot_missed_is_noticed_before_deleting() {
-    // The bot is off from the leave until after day 30. The list is unusable, or not.
-    for pages in [Pages::Right, Pages::Fail] {
+    let wrong = Pages::Without(PERSON..=PERSON);
+    for pages in [Pages::Right, Pages::Fail, wrong] {
         let mut rig = linked_person().await;
         let members = members(&mut rig);
         rig.leaves(PERSON).await;
         rig.join(PERSON, &[]);
         members.pages(pages.clone());
-        rig.later(31 * DAY).await;
+        rig.pass(31 * DAY).await;
         assert_eq!(
             rig.tables(PERSON).await,
             ["members", "verification_met"],
@@ -223,11 +231,11 @@ async fn an_older_leave_does_not_shorten_a_later_one() {
     let rig = linked_person().await;
     rig.leaves(PERSON).await;
     // They come back and leave again, and the bot sees only the second leave.
-    rig.fakes.clock.advance(20 * DAY);
+    rig.pass(20 * DAY).await;
     rig.leaves(PERSON).await;
-    rig.later(20 * DAY).await;
+    rig.pass(20 * DAY).await;
     assert!(rig.tables(PERSON).await.contains(&"members".to_owned()));
-    rig.later(10 * DAY).await;
+    rig.pass(KEEP - 20 * DAY).await;
     assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
 }
 
@@ -242,11 +250,11 @@ async fn who_left_while_the_bot_was_off_has_30_days_from_when_it_notices() {
     let noticed = rig.fakes.clock.now();
     assert_eq!(rig.counting().await, [(PERSON, noticed)]);
     // Later comparisons do not start it again.
-    for _ in 0..29 {
-        rig.later(DAY).await;
+    for _ in 0..30 {
+        rig.pass(DAY).await;
         assert_eq!(rig.counting().await, [(PERSON, noticed)]);
     }
-    rig.later(DAY).await;
+    rig.pass(DAY).await;
     assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
 }
 
@@ -353,7 +361,7 @@ async fn nobody_is_deleted_while_discord_is_unsure() {
     rig.leaves(PERSON).await;
     for error in [TEMPORARY, SendError::Refused("synthetic")] {
         members.one(Some(Err(error)));
-        rig.later(KEEP).await;
+        rig.pass(KEEP).await;
         assert!(rig.tables(PERSON).await.contains(&"members".to_owned()));
     }
     members.one(None);
@@ -372,7 +380,8 @@ async fn a_role_change_or_decision_under_way_ends_before_the_deletion() {
     ] {
         let rig = linked_person().await;
         rig.leaves(PERSON).await;
-        rig.fakes.clock.advance(KEEP);
+        rig.pass(KEEP - FORGET_EVERY).await;
+        rig.fakes.clock.advance(FORGET_EVERY);
         let now = rig.fakes.clock.now();
         rig.sql(move |db| db.execute(busy, [now])).await;
         let before = rig.tables(PERSON).await;
@@ -387,7 +396,8 @@ async fn a_role_change_or_decision_under_way_ends_before_the_deletion() {
 async fn someone_who_joins_at_the_last_moment_keeps_everything() {
     let rig = linked_person().await;
     rig.leaves(PERSON).await;
-    rig.fakes.clock.advance(KEEP);
+    rig.pass(KEEP - FORGET_EVERY).await;
+    rig.fakes.clock.advance(FORGET_EVERY);
     // Discord has just said that they are gone.
     rig.rejoins(PERSON).await;
     let now = rig.fakes.clock.now();
@@ -400,7 +410,7 @@ async fn someone_who_joins_at_the_last_moment_keeps_everything() {
 async fn open_requests_close_and_a_restart_in_the_middle_loses_nothing() {
     let rig = waiting_help().await;
     rig.leaves(PERSON).await;
-    rig.later(KEEP).await;
+    rig.pass(KEEP).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let edits = |rig: &Rig| {
         let mut effects = rig.fakes.world.effects();
@@ -430,7 +440,8 @@ async fn officers_hear_only_about_messages_that_the_bot_cannot_find() {
     rig.press(&ask).await.unwrap();
     quirks.set(Fault::None);
     rig.leaves(PERSON).await;
-    rig.later(KEEP).await;
+    rig.pass(KEEP).await;
+    rig.tick().await;
     assert_eq!(rig.tables(PERSON).await, [""; 0]);
     let notices = rig.notices();
     let notice = &notices.last().unwrap().text;
@@ -444,7 +455,7 @@ async fn an_officer_who_left_is_taken_out_of_decisions() {
     rig.join(OFFICER, &[]);
     rig.press(&officer("no:1")).await.unwrap();
     rig.leaves(OFFICER).await;
-    rig.later(KEEP).await;
+    rig.pass(KEEP).await;
     let named: i64 = rig
         .sql(|db| {
             let query = "SELECT count(officer_id) FROM roles_requests";
@@ -463,7 +474,7 @@ async fn practice_mode_deletes_too() {
     rig.link(PERSON, "m-1", true).await;
     rig.join(OTHER, &[]);
     rig.later(0).await;
-    rig.later(KEEP).await;
+    rig.pass(KEEP).await;
     assert_eq!(rig.tables(PERSON).await, [""; 0]);
     assert_eq!(rig.fakes.world.effects(), []);
 }
@@ -518,6 +529,304 @@ async fn every_table_starts_the_30_days_and_is_emptied() {
     rig.sql(move |db| tables.iter().try_for_each(|table| fill(db, table)))
         .await;
     rig.later(0).await;
-    rig.later(KEEP).await;
+    rig.pass(KEEP).await;
     assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
+}
+
+// When the bot cannot know whether someone came back meanwhile.
+
+/// Off from the leave until day 31. They came back on day 2 and left again on day 30.
+#[tokio::test]
+async fn a_long_time_off_starts_the_30_days_again() {
+    let rig = linked_person().await;
+    rig.leaves(PERSON).await;
+    rig.fakes.clock.advance(31 * DAY);
+    let rig = rig.restart(200, builders([])).await;
+    rig.later(0).await;
+    assert_eq!(
+        rig.counting().await,
+        [(PERSON, rig.fakes.clock.now())],
+        "it starts again"
+    );
+    rig.pass(KEEP - FORGET_EVERY).await;
+    assert!(rig.tables(PERSON).await.contains(&"members".to_owned()));
+    rig.later(FORGET_EVERY).await;
+    assert_eq!(rig.tables(PERSON).await, ["verification_met"]);
+}
+
+#[tokio::test]
+async fn a_short_time_off_changes_nothing() {
+    let rig = linked_person().await;
+    rig.leaves(PERSON).await;
+    let left_at = rig.fakes.clock.now();
+    rig.fakes.clock.advance(COMPARE_EVERY + HOUR);
+    let rig = rig.restart(200, builders([])).await;
+    rig.later(0).await;
+    assert_eq!(rig.counting().await, [(PERSON, left_at)]);
+}
+
+/// A computer without its own clock starts with the time at which it stopped.
+#[tokio::test]
+async fn a_clock_that_jumps_forward_deletes_nobody_early() {
+    let rig = linked_person().await;
+    rig.leave(PERSON);
+    let mut rig = rig.restart(200, builders([])).await;
+    let members = members(&mut rig);
+    rig.later(COMPARE_EVERY).await;
+    assert_eq!(rig.counting().await.len(), 1);
+    // Also if the list cannot be read right after the jump.
+    members.pages(Pages::Fail);
+    rig.later(40 * DAY).await;
+    assert_eq!(rig.counting().await.len(), 1);
+    members.pages(Pages::Right);
+    rig.later(REVIEW_RETRY).await;
+    assert_eq!(rig.counting().await, [(PERSON, rig.fakes.clock.now())]);
+}
+
+#[tokio::test]
+async fn a_leave_while_the_clock_is_behind_deletes_nobody_early() {
+    // The clock is put right before the bot looks again, or after.
+    for looks in [false, true] {
+        let rig = linked_person().await;
+        rig.fakes.clock.advance(-40 * DAY);
+        rig.leaves(PERSON).await;
+        if looks {
+            rig.later(0).await;
+            assert_eq!(rig.counting().await, [(PERSON, rig.fakes.clock.now())]);
+        }
+        rig.later(40 * DAY).await;
+        assert_eq!(rig.counting().await, [(PERSON, rig.fakes.clock.now())]);
+    }
+}
+
+// What can go wrong around a deletion.
+
+#[tokio::test]
+async fn officers_still_hear_about_unsure_messages_after_the_channel_opens() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    rig.join(OTHER, &[]);
+    let quirks = quirks(&mut rig, Fault::AnswerLost);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    quirks.set(Fault::None);
+    rig.leaves(PERSON).await;
+    // At a start, notices are held back until the channel was checked.
+    let privacy = Arc::new(Privacy(Mutex::new(Ok(()))));
+    let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy);
+    let channel = Arc::new(channel);
+    let outbound = rig.fakes.context.outbound.clone();
+    rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
+    rig.pass(KEEP).await;
+    rig.tick().await;
+    assert_eq!(rig.tables(PERSON).await, [""; 0]);
+    assert_eq!(rig.notices_with("still names them"), 0);
+
+    let mut rig = rig.restart(200, builders([])).await;
+    channel.check_when_due().await;
+    let outbound = rig.fakes.context.outbound.clone();
+    rig.fakes.context.outbound = outbound.with_officer_channel(channel);
+    for _ in 0..5 {
+        rig.tick().await;
+        rig.later(FORGET_EVERY).await;
+    }
+    assert_eq!(rig.notices_with("still names them: 1"), 1, "exactly once");
+}
+
+#[tokio::test]
+async fn many_unsure_messages_are_all_named() {
+    let rig = Rig::new(builders([])).await;
+    let many = i64::try_from(messages::LINKS).unwrap() + 1;
+    rig.sql(move |db| {
+        (1..=many).try_for_each(|request| {
+            let insert = "INSERT INTO roles_left_unsure VALUES (?1)";
+            db.execute(insert, [request]).map(drop)
+        })
+    })
+    .await;
+    for _ in 0..3 {
+        rig.tick().await;
+    }
+    assert_eq!(rig.notices_with("still names them: 1 2 3"), 1);
+    assert_eq!(rig.notices_with(&format!("still names them: {many}")), 1);
+}
+
+#[tokio::test]
+async fn one_failing_deletion_stops_no_other_and_officers_hear_of_it() {
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=3).await;
+    rig.join(OTHER, &[]);
+    for person in 1..=3 {
+        rig.leaves(person).await;
+    }
+    rig.sql(|db| {
+        db.execute_batch(
+            "CREATE TRIGGER fails BEFORE DELETE ON members WHEN OLD.discord_id = 1
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+        )
+    })
+    .await;
+    rig.pass(KEEP).await;
+    let counting = rig.counting().await;
+    assert_eq!(counting.iter().map(|one| one.0).collect::<Vec<_>>(), [1]);
+    for _ in 0..90 {
+        rig.tick().await;
+        rig.later(60).await;
+    }
+    assert_eq!(rig.notices_with("**Problem: The bot's database**"), 1);
+
+    rig.sql(|db| db.execute_batch("DROP TRIGGER fails")).await;
+    rig.later(FORGET_EVERY).await;
+    assert_eq!(rig.counting().await, []);
+    rig.tick().await;
+    assert_eq!(rig.notices_with("Solved"), 1);
+}
+
+#[tokio::test]
+async fn a_role_that_was_waiting_for_someone_deleted_is_not_remembered() {
+    let rig = linked_person().await;
+    let waits = (Id::new(PERSON), Id::new(BUILDER));
+    rig.roles.waiting().insert(waits, i64::MAX);
+    rig.leaves(PERSON).await;
+    rig.pass(KEEP).await;
+    assert_eq!(rig.roles.waiting().get(&waits), None);
+}
+
+// The list of members.
+
+#[tokio::test]
+async fn being_on_the_list_ends_the_30_days_unless_they_left_after_it_was_read() {
+    let rig = linked_person().await;
+    rig.leaves(PERSON).await;
+    let now = rig.fakes.clock.now();
+    let present = BTreeSet::from([Id::new(PERSON)]);
+    let store = &rig.fakes.context.store;
+    list_seen(store, present, now, now).await.unwrap();
+    assert_eq!(rig.counting().await, [(PERSON, now)]);
+    // They come back, and the bot does not hear of it.
+    rig.join(PERSON, &[]);
+    rig.later(COMPARE_EVERY).await;
+    assert_eq!(rig.counting().await, []);
+}
+
+/// 20 people with something stored, compared once, and then `missing` are gone from the list.
+async fn shorter_list(missing: std::ops::RangeInclusive<u64>) -> (Rig, Arc<Members>) {
+    let mut rig = Rig::new(builders([])).await;
+    rig.link_all(1..=20).await;
+    let members = members(&mut rig);
+    rig.later(0).await;
+    members.pages(Pages::Without(missing));
+    members.one(Some(Ok(())));
+    (rig, members)
+}
+
+#[tokio::test]
+async fn an_officers_yes_is_kept_while_discord_does_not_answer() {
+    let (rig, members) = shorter_list(1..=6).await;
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    rig.press(&officer("accept:server:1")).await.unwrap();
+    members.one(Some(Err(TEMPORARY)));
+    rig.later(60).await;
+    assert_eq!(rig.counting().await, []);
+    members.one(Some(Ok(())));
+    rig.later(CONFIRMED_RETRY).await;
+    rig.tick().await;
+    assert_eq!(rig.counting().await.len(), 6);
+    assert_eq!(rig.notices_with("Problem: The list of people"), 1);
+}
+
+#[tokio::test]
+async fn an_officers_yes_to_a_wrong_list_starts_nothing() {
+    let (rig, members) = shorter_list(1..=6).await;
+    // Discord knows that they are there.
+    members.one(None);
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    rig.press(&officer("accept:server:1")).await.unwrap();
+    rig.later(60).await;
+    assert_eq!(rig.counting().await, []);
+}
+
+#[tokio::test]
+async fn the_question_ends_when_the_list_is_right_again() {
+    let (rig, members) = shorter_list(1..=6).await;
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    members.pages(Pages::Right);
+    rig.later(REVIEW_RETRY).await;
+    rig.tick().await;
+    assert_eq!(rig.notices_with("Solved"), 1);
+}
+
+#[tokio::test]
+async fn a_shorter_total_alone_raises_the_question() {
+    let mut rig = linked_person().await;
+    for stranger in 1..=20 {
+        rig.join(stranger, &[]);
+    }
+    let members = members(&mut rig);
+    rig.later(COMPARE_EVERY).await;
+    for stranger in 1..=6 {
+        rig.leave(stranger);
+    }
+    members.pages(Pages::Without(PERSON..=PERSON));
+    members.one(Some(Ok(())));
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    assert_eq!(rig.counting().await, []);
+    assert_eq!(rig.notices_with("Problem: The list of people"), 1);
+}
+
+#[tokio::test]
+async fn many_missing_people_alone_raise_the_question() {
+    let (rig, _members) = shorter_list(1..=6).await;
+    // The list is as long as before.
+    for newcomer in 101..=106 {
+        rig.join(newcomer, &[]);
+    }
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    assert_eq!(rig.counting().await, []);
+    assert_eq!(rig.notices_with("Problem: The list of people"), 1);
+}
+
+#[tokio::test]
+async fn people_who_count_already_do_not_hide_that_many_are_missing() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.link_all(1..=30).await;
+    let members = members(&mut rig);
+    rig.later(0).await;
+    for person in 21..=30 {
+        rig.leaves(person).await;
+    }
+    for newcomer in 101..=115 {
+        rig.join(newcomer, &[]);
+    }
+    members.pages(Pages::Without(1..=5));
+    members.one(Some(Ok(())));
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    assert_eq!(rig.counting().await.len(), 10);
+    assert_eq!(rig.notices_with("Problem: The list of people"), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_shrinks_slowly_raises_no_question() {
+    let rig = linked_person().await;
+    for stranger in 1..=40 {
+        rig.join(stranger, &[]);
+    }
+    rig.later(COMPARE_EVERY).await;
+    for first in [1, 5, 9] {
+        for stranger in first..first + 4 {
+            rig.leave(stranger);
+        }
+        rig.later(COMPARE_EVERY).await;
+    }
+    rig.leave(PERSON);
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    assert_eq!(rig.counting().await.len(), 1);
+    assert_eq!(rig.notices_with("Problem: The list of people"), 0);
 }

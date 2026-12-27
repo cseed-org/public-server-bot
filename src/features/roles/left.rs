@@ -5,36 +5,52 @@
 //! alone never does. Being in the server ends them, and Discord is asked again before a deletion.
 
 use super::{
-    CONFIRMED_RETRY, DAY, HOUR, REVIEW_RETRY, Roles,
+    CONFIRMED_RETRY, DAY, HOUR, NonceFor, REVIEW_RETRY, Roles, nonce,
     alerts::{Question, Service},
     messages,
     review::{count, read_members, sharp_drop},
     state::{
-        self, CHANGE_SECONDS, CLAIM_SECONDS, Forgotten, List, MET, Shape, stored,
+        self, CHANGE_SECONDS, CLAIM_SECONDS, Forgotten, List, MET, Shape, UNSURE, stored,
         tables_about_people,
     },
 };
 use crate::{
-    error::{Failure, SendError},
+    error::Failure,
     features::Context,
     store::Store,
 };
 use rusqlite::{Connection, params};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{MutexGuard, PoisonError},
+};
 use twilight_model::id::{Id, marker::UserMarker};
 
-/// How long the bot keeps what it stores about someone who left.
-pub const KEEP: i64 = 30 * DAY;
 /// How often to look for people who left without the bot noticing.
 pub const COMPARE_EVERY: i64 = 6 * HOUR;
+/// If the bot did not see the list of members for longer than this, or the clock moved, someone may
+/// have come back and left again meanwhile. So everyone's 30 days start again.
+pub const UNSURE_AFTER: i64 = 2 * COMPARE_EVERY;
+/// How long the bot keeps what it stores about someone who left. The clock can jump forward by up to
+/// [`UNSURE_AFTER`] unnoticed, and that must not make it less than 30 days.
+pub const KEEP: i64 = 30 * DAY + UNSURE_AFTER;
 pub const FORGET_EVERY: i64 = HOUR;
 
 const TABLE: &str = "roles_left";
+/// When the bot last saw a complete list of members, in `roles_state`.
+const SEEN: &str = "server-list-seen";
 
 const SHRUNK: &str = "People are missing from it, more than the bot accepts without asking, so it \
                       treats none of them as having left. If they really left, press the button";
 
 type Person = Id<UserMarker>;
+
+/// What went wrong the last time, for the next alert.
+#[derive(Debug, Default)]
+pub struct Trouble {
+    comparing: Option<Failure>,
+    deleting: Option<Failure>,
+}
 
 /// Everyone about whom something is stored that a deletion removes, apart from when they left.
 fn known(db: &Connection) -> rusqlite::Result<BTreeSet<Person>> {
@@ -59,15 +75,17 @@ fn ids(db: &Connection, query: &str) -> rusqlite::Result<BTreeSet<Person>> {
 }
 
 /// Starts the 30 days of someone whom Discord just reported as gone, if anything is stored about
-/// them. They were here until now, so an earlier start no longer counts.
+/// them. They were here until now, so an earlier start no longer counts. If the clock is behind the
+/// last list, it may soon be put right, so the later time counts.
 async fn left(store: &Store, person: Person, now: i64) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;
             if known(&transaction)?.contains(&person) {
                 transaction.execute(
-                    "INSERT OR REPLACE INTO roles_left (discord_id, left_at) VALUES (?1, ?2)",
-                    [stored(person), now],
+                    "INSERT OR REPLACE INTO roles_left (discord_id, left_at) VALUES (?1,
+                         max(?2, coalesce((SELECT value FROM roles_state WHERE name = ?3), 0)))",
+                    params![stored(person), now, SEEN],
                 )?;
             }
             transaction.commit()
@@ -76,14 +94,18 @@ async fn left(store: &Store, person: Person, now: i64) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Starts the 30 days of someone who left at an unknown time, unless they run already.
-async fn found_gone(store: &Store, person: Person, now: i64) -> Result<(), Failure> {
+/// Starts the 30 days of people who left at an unknown time, unless they run already.
+async fn found_gone(store: &Store, gone: Vec<Person>, now: i64) -> Result<(), Failure> {
     store
         .call(move |db| {
-            db.execute(
-                "INSERT OR IGNORE INTO roles_left (discord_id, left_at) VALUES (?1, ?2)",
-                [stored(person), now],
-            )
+            let transaction = db.transaction()?;
+            for person in gone {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO roles_left (discord_id, left_at) VALUES (?1, ?2)",
+                    [stored(person), now],
+                )?;
+            }
+            transaction.commit()
         })
         .await?;
     Ok(())
@@ -101,9 +123,14 @@ async fn is_back(store: &Store, person: Person) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The same for everyone on a list of members, unless they left after `read_at`, when the bot began
-/// to read it.
-async fn are_back(store: &Store, present: BTreeSet<Person>, read_at: i64) -> Result<(), Failure> {
+/// The same for everyone on a complete list of members, unless they left after `read_at`, when the
+/// bot began to read it. For the others, the 30 days start again if the last list is too old.
+pub async fn list_seen(
+    store: &Store,
+    present: BTreeSet<Person>,
+    read_at: i64,
+    now: i64,
+) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;
@@ -115,15 +142,35 @@ async fn are_back(store: &Store, present: BTreeSet<Person>, read_at: i64) -> Res
                     )?;
                 }
             }
+            if !is_seen(&transaction, now)? {
+                transaction.execute("UPDATE roles_left SET left_at = ?1", [now])?;
+            }
+            transaction.execute(
+                "INSERT OR REPLACE INTO roles_state (name, value) VALUES (?1, ?2)",
+                params![SEEN, now],
+            )?;
             transaction.commit()
         })
         .await?;
     Ok(())
 }
 
+/// Whether the bot saw a complete list of members recently. If not, a start of the 30 days may be
+/// too early to count.
+fn is_seen(db: &Connection, now: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM roles_state WHERE name = ?1 AND value BETWEEN ?2 AND ?3)",
+        params![SEEN, now - UNSURE_AFTER, now],
+        |row| row.get(0),
+    )
+}
+
 async fn due(store: &Store, now: i64) -> Result<BTreeSet<Person>, Failure> {
     let due = store
         .call(move |db| {
+            if !is_seen(db, now)? {
+                return Ok(BTreeSet::new());
+            }
             let query = format!(
                 "SELECT discord_id FROM roles_left WHERE left_at <= {}",
                 now - KEEP
@@ -135,14 +182,15 @@ async fn due(store: &Store, now: i64) -> Result<BTreeSet<Person>, Failure> {
 }
 
 /// The same deletion as an officer's. It does nothing, and returns `None`, if the person came back
-/// meanwhile, or while a role change or an officer's decision about them is being carried out.
+/// meanwhile, or while a role change or an officer's decision about them is being carried out. It
+/// notes the requests that officers have to look for.
 pub async fn forget_left(
     store: &Store,
     person: Person,
     now: i64,
 ) -> Result<Option<Forgotten>, Failure> {
     state::forget_if(store, person, move |db| {
-        db.query_row(
+        let is_due = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM roles_left WHERE discord_id = ?1 AND left_at <= ?2)
              AND NOT EXISTS (SELECT 1 FROM role_log WHERE discord_id = ?1 AND status = 'started'
                  AND at > ?3)
@@ -155,9 +203,40 @@ pub async fn forget_left(
                 now - CLAIM_SECONDS
             ],
             |row| row.get(0),
-        )
+        )?;
+        if is_due {
+            let note = "INSERT OR IGNORE INTO roles_left_unsure (request_id)";
+            db.execute(&format!("{note} {UNSURE}"), [stored(person)])?;
+        }
+        Ok(is_due)
     })
     .await
+}
+
+/// Requests that officers have to look for, as many as fit in one message.
+async fn unsure(store: &Store) -> Result<Vec<i64>, Failure> {
+    let requests = store
+        .call(|db| {
+            db.prepare("SELECT request_id FROM roles_left_unsure ORDER BY request_id LIMIT ?1")?
+                .query_map([messages::LINKS], |row| row.get(0))?
+                .collect()
+        })
+        .await?;
+    Ok(requests)
+}
+
+async fn told(store: &Store, requests: Vec<i64>) -> Result<(), Failure> {
+    store
+        .call(move |db| {
+            let transaction = db.transaction()?;
+            for request in requests {
+                let delete = "DELETE FROM roles_left_unsure WHERE request_id = ?1";
+                transaction.execute(delete, [request])?;
+            }
+            transaction.commit()
+        })
+        .await?;
+    Ok(())
 }
 
 impl Roles {
@@ -181,11 +260,28 @@ impl Roles {
     pub(super) async fn look_after_left(&self, context: &Context) {
         let compared = self.compare_members(context).await;
         let forgotten = self.forget_everyone_due(context).await;
-        for error in [compared, forgotten].into_iter().filter_map(Result::err) {
+        let failed = [compared.err(), forgotten.and_then(Result::err)];
+        for error in failed.iter().flatten() {
             tracing::error!("the data of people who left has to wait: {error}");
-            let error = Err::<(), _>(SendError::from(error));
-            self.signals.note(Service::Database, &error);
         }
+        let [comparing, deleting] = failed;
+        let mut trouble = self.lock_left_trouble();
+        trouble.comparing = comparing;
+        // Until it runs again, the last result counts.
+        if forgotten.is_some() {
+            trouble.deleting = deleting;
+        }
+    }
+
+    fn lock_left_trouble(&self) -> MutexGuard<'_, Trouble> {
+        self.left_trouble
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn left_trouble(&self) -> Option<Failure> {
+        let trouble = self.lock_left_trouble();
+        trouble.comparing.or(trouble.deleting)
     }
 
     /// Finds people who left, or came back, without the bot noticing.
@@ -193,7 +289,8 @@ impl Roles {
         let (store, now) = (&context.store, context.clock.now());
         let name = List::Server.checked();
         let checked = state::number(store, name).await?;
-        if checked.is_some_and(|checked| now - checked < COMPARE_EVERY) {
+        // A time in the future means that the clock was put back.
+        if checked.is_some_and(|checked| (0..COMPARE_EVERY).contains(&(now - checked))) {
             return Ok(());
         }
         let next = if self.compare(context).await? {
@@ -234,7 +331,7 @@ impl Roles {
             .filter(|person| !counting.contains(person))
             .copied()
             .collect();
-        are_back(store, present, now).await?;
+        list_seen(store, present, now, context.clock.now()).await?;
 
         let last = state::last_total(store, List::Server).await?;
         let doubtful = !missing.is_empty()
@@ -249,18 +346,26 @@ impl Roles {
         }
         self.signals.works(Service::ServerList);
 
+        let mut gone = Vec::new();
         let mut done = true;
         for person in missing {
             let member = context.members.fetch(person).await;
             self.signals.note(Service::People, &member);
             match member {
-                Ok(None) => found_gone(store, person, now).await?,
+                Ok(None) => gone.push(person),
                 // The list was incomplete, or they are back already.
                 Ok(Some(_)) => {}
                 Err(_) => done = false,
             }
         }
-        state::accept_list(store, List::Server, total, vec![], vec![], now).await?;
+        if doubtful && !done {
+            // The officer's yes is about exactly these people, so keep it for the next try.
+            return Ok(false);
+        }
+        found_gone(store, gone, now).await?;
+        if done {
+            state::accept_list(store, List::Server, total, vec![], vec![], now).await?;
+        }
         Ok(done)
     }
 
@@ -289,45 +394,62 @@ impl Roles {
     }
 
     /// Asks Discord once more about everyone whose 30 days are over, and deletes what is stored
-    /// about those who are gone. If Discord does not say, or something is under way, they wait.
-    async fn forget_everyone_due(&self, context: &Context) -> Result<(), Failure> {
+    /// about those who are gone. If Discord does not say, or something is under way, they wait. One
+    /// failure does not stop the rest. Returns the last one, or `None` if it was not time yet.
+    async fn forget_everyone_due(&self, context: &Context) -> Option<Result<(), Failure>> {
         let (store, now) = (&context.store, context.clock.now());
         if !self.starts(|runs| &mut runs.forget_left, FORGET_EVERY, now) {
-            return Ok(());
+            return None;
         }
-        for person in due(store, now).await? {
-            let member = context.members.fetch(person).await;
-            self.signals.note(Service::People, &member);
-            match member {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    is_back(store, person).await?;
-                    continue;
-                }
-                Err(_) => continue,
+        let due = match due(store, now).await {
+            Ok(due) => due,
+            Err(error) => return Some(Err(error)),
+        };
+        let mut result = Ok(());
+        for person in due {
+            if let Err(error) = self.forget_one(person, now, context).await {
+                result = Err(error);
             }
-            let forgotten = forget_left(store, person, now).await?;
-            let Some(forgotten) = forgotten else { continue };
+        }
+        Some(result)
+    }
+
+    async fn forget_one(
+        &self,
+        person: Person,
+        now: i64,
+        context: &Context,
+    ) -> Result<(), Failure> {
+        let member = context.members.fetch(person).await;
+        self.signals.note(Service::People, &member);
+        match member {
+            Ok(None) => {}
+            Ok(Some(_)) => return is_back(&context.store, person).await,
+            Err(_) => return Ok(()),
+        }
+        if forget_left(&context.store, person, now).await?.is_some() {
             self.stop_waiting(person);
             tracing::info!("deleted what was stored about someone who left 30 days ago");
-            self.name_unsure_messages(&forgotten, context).await;
         }
         Ok(())
     }
 
     /// An officer who deletes someone is told in the answer which messages may still name them. Here
     /// nobody waits for an answer, so officers get a notice, but only if there are such messages.
-    async fn name_unsure_messages(&self, forgotten: &Forgotten, context: &Context) {
-        if forgotten.unsure.is_empty() {
-            return;
+    /// It is kept until it is sent.
+    pub(super) async fn tell_unsure(&self, context: &Context) -> Result<(), Failure> {
+        let requests = unsure(&context.store).await?;
+        let Some(&last) = requests.last() else {
+            return Ok(());
+        };
+        let notice = messages::left_unsure(&requests, self.settings.channel);
+        // Requests are only added until it is sent, so these two numbers change with the text.
+        let marker = nonce(NonceFor::LeftUnsure, count(requests.len()), last);
+        let sent = context.outbound.officer_question(&notice, marker).await;
+        self.signals.note(Service::Discord, &sent);
+        if let Ok(Some(_)) = sent {
+            told(&context.store, requests).await?;
         }
-        let notice = messages::left_unsure(&forgotten.unsure, self.settings.channel);
-        if let Err(error) = context.outbound.officer_notice(&notice).await {
-            let requests = &forgotten.unsure;
-            tracing::error!(
-                "messages about requests {requests:?} may still name someone who was deleted, and \
-                 officers could not be told: {error}"
-            );
-        }
+        Ok(())
     }
 }

@@ -4,3 +4,9 @@ CREATE TABLE roles_left (
     discord_id INTEGER PRIMARY KEY,
     left_at INTEGER NOT NULL
 ) STRICT;
+
+-- Requests about people who were deleted because they left, whose messages Discord never confirmed.
+-- Officers still have to be told to look for them. Only the requests' numbers.
+CREATE TABLE roles_left_unsure (
+    request_id INTEGER PRIMARY KEY
+) STRICT;

@@ -282,6 +282,7 @@ pub enum NonceFor {
     SecondAccount = 1,
     RoleLog = 2,
     DeletedMeanwhile = 3,
+    LeftUnsure = 4,
 }
 
 /// The same for every try at one message, and different for one that gets the same `id` after the
@@ -289,9 +290,9 @@ pub enum NonceFor {
 #[must_use]
 pub const fn nonce(kind: NonceFor, at: i64, id: i64) -> u64 {
     // Below 2^53, because JSON readers may lose digits above that.
-    ((kind as u64) << 51)
-        | ((at.cast_unsigned() & 0x7fff_ffff) << 20)
-        | (id.cast_unsigned() & 0xf_ffff)
+    ((kind as u64) << 50)
+        | ((at.cast_unsigned() & 0x7fff_ffff) << 19)
+        | (id.cast_unsigned() & 0x7_ffff)
 }
 
 /// Whether something was sent.

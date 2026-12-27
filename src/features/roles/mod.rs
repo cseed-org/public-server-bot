@@ -204,6 +204,7 @@ struct Roles {
     alerts: tokio::sync::Mutex<Alerts>,
     last_runs: Mutex<LastRuns>,
     waiting: Mutex<Waiting>,
+    left_trouble: Mutex<left::Trouble>,
     /// Held while deleted people are taken out of messages, so that officers hear only once about
     /// what they have to delete by hand.
     deletions: tokio::sync::Mutex<()>,
@@ -308,6 +309,7 @@ impl Roles {
             alerts: tokio::sync::Mutex::default(),
             last_runs: Mutex::default(),
             waiting: Mutex::default(),
+            left_trouble: Mutex::default(),
             deletions: tokio::sync::Mutex::default(),
         }
     }
@@ -350,6 +352,8 @@ impl Roles {
         results.push(self.finish_deletions(context).await);
         results.push(self.post_requests(context).await);
         results.push(self.post_role_log(context).await);
+        results.push(self.tell_unsure(context).await);
+        results.extend(self.left_trouble().map(Err));
         for error in results.into_iter().filter_map(Result::err) {
             // Everything else that can fail there is noted where it happens.
             let error = Err::<(), _>(SendError::from(error));

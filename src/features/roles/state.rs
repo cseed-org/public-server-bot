@@ -884,6 +884,10 @@ pub async fn counts(store: &Store, since: i64) -> Result<Counts, Failure> {
 /// Ends the name of a table that only marks who the bot has met.
 pub const MET: &str = "_met";
 
+/// Requests about a person that Discord may have shown more often than it confirmed.
+pub const UNSURE: &str = "SELECT id FROM roles_requests WHERE discord_id = ?1
+    AND tries > (message_id IS NOT NULL) ORDER BY id";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Forgotten {
     pub rows: usize,
@@ -903,7 +907,8 @@ pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, 
     Ok(forgotten.unwrap_or_default())
 }
 
-/// The same, but only if `condition` holds at that moment.
+/// The same, but only if `condition` holds at that moment. What `condition` writes is saved together
+/// with the deletion, or not at all.
 pub async fn forget_if(
     store: &Store,
     person: Id<UserMarker>,
@@ -953,10 +958,7 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
     )?;
     let mut forgotten = Forgotten {
         unsure: transaction
-            .prepare(
-                "SELECT id FROM roles_requests WHERE discord_id = ?1
-                 AND tries > (message_id IS NOT NULL) ORDER BY id",
-            )?
+            .prepare(UNSURE)?
             .query_map([person], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?,
         ..Forgotten::default()

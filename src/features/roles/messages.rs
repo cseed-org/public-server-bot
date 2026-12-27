@@ -296,14 +296,15 @@ pub fn forgotten(
     message
 }
 
-/// Asks officers to look for messages about someone whose data was deleted because they left.
+/// Asks officers to look for messages about people whose data was deleted because they left. At most
+/// [`LINKS`] requests.
 pub fn left_unsure(requests: &[i64], channel: Id<ChannelMarker>) -> Outgoing {
     let mut message = format!(
-        "Someone left 30 days ago, so the bot deleted what it stored about them. Discord did not \
-         confirm every message about them. Search <#{channel}> for these requests, and delete by \
-         hand what still names them:"
+        "The bot deleted what it stored about people who left more than 30 days ago. Discord did \
+         not confirm every message about them. Search <#{channel}> for these requests, and delete \
+         by hand what still names them:"
     );
-    for request in requests.iter().take(LINKS) {
+    for request in requests {
         let _ = write!(message, " {request}");
     }
     text(message)

@@ -26,7 +26,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 
 **If you leave the server**, the bot deletes your unused code, a reminder you asked for, and a role it still owed you. After 30 days, it deletes everything else in the table that is about you. Only the bare list of the IDs that the bot has met stays. If you come back within the 30 days, the bot keeps the rest as if you had not left.
 
-The 30 days start when the bot notices that you left. If it was off at that moment, that is later. Just before it deletes your data, it asks Discord whether you are really gone. If Discord does not say, the bot waits and asks again.
+The 30 days start when the bot notices that you left. If it was off at that moment, that is later. If many people seem to have left at once, officers have to confirm it first. If the bot is off for long meanwhile, the 30 days start again, because you may have come back. Just before it deletes your data, it asks Discord whether you are really gone. If Discord does not say, the bot waits and asks again. So it can take longer than 30 days.
 
 ## What the bot never stores or reads
 

@@ -227,10 +227,11 @@ fn every_message_has_its_own_nonce() {
         NonceFor::SecondAccount,
         NonceFor::RoleLog,
         NonceFor::DeletedMeanwhile,
+        NonceFor::LeftUnsure,
     ];
     for kind in kinds {
         for at in [0, 1_800_000_000, i64::from(i32::MAX)] {
-            for id in [0, 1, 0xf_ffff] {
+            for id in [0, 1, 0x7_ffff] {
                 let nonce = nonce(kind, at, id);
                 assert!(nonce < 1 << 53, "{kind:?} {at} {id}");
                 assert!(seen.insert(nonce), "{kind:?} {at} {id}");

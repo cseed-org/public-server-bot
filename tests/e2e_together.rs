@@ -542,7 +542,19 @@ async fn someone_who_left_is_deleted_and_can_verify_again() {
         assert!(before.contains(&table.to_owned()), "{before:?}");
     }
 
-    app.clock.advance(30 * DAY);
+    // The bot sees the list of members, and has been running for 31 days since they left.
+    let list = "GET /api/v10/guilds/200/members?";
+    app.discord
+        .answer((list, 200, json!([member_json(100, &[])])));
+    app.sql("DELETE FROM roles_state WHERE name = 'server-checked'");
+    app.restart_stopped().await;
+    app.saved("SELECT 1 FROM roles_state WHERE name = 'server-list-seen'")
+        .await;
+    app.stop().await;
+    app.sql(&format!(
+        "UPDATE roles_left SET left_at = left_at - {}",
+        31 * DAY
+    ));
     app.restart_stopped().await;
     until(|| app.logs().contains("someone who left 30 days ago")).await;
     // The question to officers is closed, at this start or the next.
