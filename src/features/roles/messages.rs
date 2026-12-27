@@ -1,0 +1,312 @@
+//! Everything the feature says. Names of people appear only as Discord mentions, which cannot
+//! ping here, and nothing repeats what a person typed.
+
+use super::{
+    NAME,
+    alerts::{Service, Trouble},
+    state::{Counts, Forgotten, Kind, LogEntry, Request},
+};
+use crate::{features::custom_id, outbound::Outgoing};
+use std::fmt::Write as _;
+use twilight_model::{
+    channel::message::{
+        AllowedMentions, Component, MessageFlags,
+        component::{ActionRow, Button, ButtonStyle},
+    },
+    http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::{
+        Id,
+        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+    },
+};
+
+pub const OFFICERS_ONLY: &str = "Only officers can do this.";
+pub const FAILED: &str = "Something went wrong. Please try again in a few minutes.";
+
+/// Why someone needs an officer: the code in the button's `custom_id`, and what officers read.
+/// Any other code counts as the first one.
+const HELP_REASONS: [(&str, &str); 4] = [
+    ("asked", "asked an officer for help with verification"),
+    ("lapsed", "can no longer use the email address they signed up with"),
+    (
+        "second-account",
+        "proved a membership that is linked to another Discord account",
+    ),
+    ("too-many-codes", "entered too many wrong codes"),
+];
+
+/// The known code that `code` stands for, so that nothing else is ever stored.
+pub fn help_reason(code: &str) -> &'static str {
+    let known = HELP_REASONS.iter().find(|(known, _)| *known == code);
+    known.unwrap_or(&HELP_REASONS[0]).0
+}
+
+pub const NOT_A_MEMBER: &str = "not-a-member";
+pub const NOT_IN_LAUNCHPAD: &str = "not-in-launchpad";
+
+pub fn text(text: impl Into<String>) -> Outgoing {
+    Outgoing {
+        text: text.into(),
+        components: vec![],
+    }
+}
+
+fn button(label: &str, style: ButtonStyle, action: &str) -> Component {
+    Component::Button(Button {
+        custom_id: Some(custom_id(NAME, action)),
+        disabled: false,
+        emoji: None,
+        id: None,
+        label: Some(label.to_owned()),
+        sku_id: None,
+        style,
+        url: None,
+    })
+}
+
+fn row(components: Vec<Component>) -> Vec<Component> {
+    vec![Component::ActionRow(ActionRow {
+        components,
+        id: None,
+    })]
+}
+
+fn question(request: &Request) -> String {
+    let (person, role) = (request.person, request.role);
+    match request.kind {
+        Kind::Help => {
+            let known = HELP_REASONS
+                .iter()
+                .find(|(code, _)| *code == request.reason);
+            let reason = known.unwrap_or(&HELP_REASONS[0]).1;
+            format!(
+                "**Help request {}**\n<@{person}> {reason}.\nCheck who they are. **Approve** gives them <@&{role}>.",
+                request.id
+            )
+        }
+        Kind::Review => {
+            let list = if request.reason == NOT_A_MEMBER {
+                "membership"
+            } else {
+                "Launchpad"
+            };
+            format!(
+                "**Role review {}**\n<@{person}> has <@&{role}> but is no longer on the {list} list.\nNothing changes until an officer decides.",
+                request.id
+            )
+        }
+    }
+}
+
+/// The question to officers, with its buttons.
+pub fn request(request: &Request) -> Outgoing {
+    let (yes, no) = match request.kind {
+        Kind::Help => (("Approve", ButtonStyle::Success), "Deny"),
+        Kind::Review => (("Remove", ButtonStyle::Danger), "Keep"),
+    };
+    Outgoing {
+        text: question(request),
+        components: row(vec![
+            button(yes.0, yes.1, &format!("yes:{}", request.id)),
+            button(no, ButtonStyle::Secondary, &format!("no:{}", request.id)),
+        ]),
+    }
+}
+
+/// The question once it is settled, without buttons.
+pub fn settled(request: &Request, outcome: &str) -> Outgoing {
+    text(format!("{}\n\n{outcome}", question(request)))
+}
+
+/// The question again, with what stopped the last try.
+pub fn try_again(request: &Request, problem: &str) -> Outgoing {
+    let mut message = self::request(request);
+    let _ = write!(message.text, "\n\n{problem}");
+    message
+}
+
+pub fn alert(service: Service, trouble: &Trouble) -> Outgoing {
+    let components = trouble.accept.as_ref().map_or_else(Vec::new, |action| {
+        row(vec![button(
+            "The new list is right",
+            ButtonStyle::Danger,
+            action,
+        )])
+    });
+    Outgoing {
+        text: format!("**Problem: {}**\n{}.", service.name(), trouble.text),
+        components,
+    }
+}
+
+pub fn recovered(service: Service) -> Outgoing {
+    text(format!("**Solved: {}** is fine again.", service.name()))
+}
+
+/// Several role changes in one message.
+pub fn role_changes(entries: &[LogEntry]) -> Outgoing {
+    let mut message = String::from("**Role log**");
+    for entry in entries {
+        let (person, role) = (entry.person, entry.role);
+        let _ = match (entry.status.as_str(), entry.added) {
+            ("done", true) => write!(message, "\n<@{person}> got <@&{role}>"),
+            ("done", false) => write!(message, "\n<@{person}> lost <@&{role}>"),
+            ("practice", _) => write!(message, "\nPractice: <@&{role}> for <@{person}>"),
+            ("started", _) => write!(
+                message,
+                "\nThe bot stopped while changing <@&{role}> for <@{person}>, so check it"
+            ),
+            _ => write!(message, "\nFailed: changing <@&{role}> for <@{person}>"),
+        };
+        let _ = write!(message, " ({}).", entry.reason);
+    }
+    text(message)
+}
+
+pub fn summary(counts: &Counts, failing: &[Service]) -> Outgoing {
+    let mut message = String::from("**The last 24 hours**");
+    if counts.changes.is_empty() {
+        message.push_str("\nNo role changes.");
+    }
+    for (role, added, status, times) in &counts.changes {
+        let what = match (status.as_str(), added) {
+            ("done", true) => "Gave",
+            ("done", false) => "Took away",
+            ("practice", true) => "Practice mode: would have given",
+            ("practice", false) => "Practice mode: would have taken away",
+            ("started", _) => "Did not finish changing",
+            _ => "Failed to change",
+        };
+        let _ = write!(message, "\n{what} <@&{role}>: {times}");
+    }
+    let _ = write!(
+        message,
+        "\n\n**Waiting for officers**\nHelp requests: {}\nRole reviews: {}\n\n**Not working**",
+        counts.help, counts.reviews
+    );
+    if failing.is_empty() {
+        message.push_str("\nNothing.");
+    }
+    for service in failing {
+        let _ = write!(message, "\n{}", service.name());
+    }
+    text(message)
+}
+
+pub fn confirm_forget(person: Id<UserMarker>) -> Outgoing {
+    Outgoing {
+        text: format!(
+            "Delete what the bot stores about <@{person}>? This cannot be undone.\n\
+             Their open requests are closed. Their limits, such as failed codes, start again.\n\
+             Their roles do not change: take those away in Discord if you need to."
+        ),
+        components: row(vec![button(
+            "Delete",
+            ButtonStyle::Danger,
+            &format!("forget:{person}"),
+        )]),
+    }
+}
+
+/// What was deleted, and what was not.
+pub fn forgotten(person: Id<UserMarker>, forgotten: Forgotten) -> String {
+    let mut message = format!(
+        "Deleted {} stored records about <@{person}>. Their open requests are closed, and their \
+         limits, such as failed codes, start again. Their roles did not change.\n\
+         Not deleted: entries in this server's role log messages, and backups.",
+        forgotten.rows
+    );
+    if forgotten.marker {
+        message.push_str(
+            "\nThe bot keeps only their Discord ID, to know that it must not invite them again.",
+        );
+    }
+    message
+}
+
+/// Asks officers to delete messages that the bot could not change, with a link to each.
+pub fn delete_by_hand(
+    guild: Id<GuildMarker>,
+    channel: Id<ChannelMarker>,
+    messages: &[Id<MessageMarker>],
+) -> String {
+    // More links would not fit in one message. A person can ask for help only a few times.
+    const LINKS: usize = 10;
+    let mut text = String::from(
+        "The bot could not take a deleted person out of these messages. Please delete them by \
+         hand if they are still there:",
+    );
+    for message in messages.iter().take(LINKS) {
+        let _ = write!(
+            text,
+            "\nhttps://discord.com/channels/{guild}/{channel}/{message}"
+        );
+    }
+    text
+}
+
+/// Replaces a question about a person whose data was deleted.
+pub fn redacted(request: i64) -> Outgoing {
+    text(format!(
+        "**Request {request}** is closed: the person's data was deleted."
+    ))
+}
+
+/// An answer that only the person who pressed can see.
+pub fn private(message: Outgoing) -> InteractionResponse {
+    respond(
+        InteractionResponseType::ChannelMessageWithSource,
+        InteractionResponseData {
+            flags: Some(MessageFlags::EPHEMERAL),
+            ..content(message)
+        },
+    )
+}
+
+pub fn private_text(message: &str) -> InteractionResponse {
+    private(text(message))
+}
+
+/// Promises a private answer, which `InteractionReplies::edit` then gives.
+pub fn private_later() -> InteractionResponse {
+    respond(
+        InteractionResponseType::DeferredChannelMessageWithSource,
+        InteractionResponseData {
+            flags: Some(MessageFlags::EPHEMERAL),
+            ..InteractionResponseData::default()
+        },
+    )
+}
+
+/// Replaces the message that the button is on.
+pub fn replace(message: &str) -> InteractionResponse {
+    respond(
+        InteractionResponseType::UpdateMessage,
+        content(text(message)),
+    )
+}
+
+/// Promises to change the message that the button is on.
+pub const fn replace_later() -> InteractionResponse {
+    InteractionResponse {
+        kind: InteractionResponseType::DeferredUpdateMessage,
+        data: None,
+    }
+}
+
+fn respond(kind: InteractionResponseType, data: InteractionResponseData) -> InteractionResponse {
+    InteractionResponse {
+        kind,
+        data: Some(data),
+    }
+}
+
+fn content(message: Outgoing) -> InteractionResponseData {
+    InteractionResponseData {
+        // Say it here, because the client's default does not cover first responses.
+        allowed_mentions: Some(AllowedMentions::default()),
+        content: Some(message.text),
+        components: Some(message.components),
+        ..InteractionResponseData::default()
+    }
+}

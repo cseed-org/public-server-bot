@@ -1,0 +1,252 @@
+//! The roles feature in the real bot, from the settings to the shutdown.
+
+use public_server_bot::testing::{
+    BOT, CHANNEL, GUILD, PERSON,
+    app::{Setup, TestApp, channel_line},
+    http::{FakeHttp, Route},
+    payloads::{button_json, command_json, member_json, role, user},
+};
+use serde_json::{Value, json};
+
+const MEMBER: u64 = 801;
+const BUILDER: u64 = 802;
+const MENTOR: u64 = 803;
+const OFFICER_ROLE: u64 = 804;
+const BOT_ROLE: u64 = 805;
+const OFFICER: u64 = 901;
+const DAY: i64 = 24 * 60 * 60;
+/// What the person in these journeys is called. The bot must never keep it.
+const NAME: &str = "user-400";
+
+const PERSON_LINE: &str = "GET /api/v10/guilds/200/members/400";
+const CHANGE_LINE: &str = "/members/400/roles/";
+
+fn list(kinds: &[&str]) -> Value {
+    let entry = |kind| json!({"discordId": PERSON.to_string(), "kind": kind});
+    json!({"roles": kinds.iter().map(entry).collect::<Vec<_>>()})
+}
+
+fn person(roles: &[u64]) -> Route {
+    (PERSON_LINE, 200, member_json(PERSON, roles))
+}
+
+fn everyone(roles: &[u64]) -> Route {
+    let people = json!([member_json(PERSON, roles)]);
+    ("GET /api/v10/guilds/200/members?limit=1000", 200, people)
+}
+
+fn discord() -> Vec<Route> {
+    let mut bot_role = role(BOT_ROLE, 1 << 28);
+    bot_role["position"] = json!(5);
+    let roles = json!([
+        role(MEMBER, 0),
+        role(BUILDER, 0),
+        role(MENTOR, 0),
+        bot_role
+    ]);
+    vec![
+        ("GET /api/v10/users/@me", 200, user(BOT, true)),
+        ("GET /api/v10/guilds/200/roles", 200, roles),
+        (
+            "GET /api/v10/guilds/200/members/100",
+            200,
+            member_json(BOT, &[BOT_ROLE]),
+        ),
+        (CHANGE_LINE, 204, Value::Null),
+        person(&[]),
+        // The page after the last person.
+        ("after=400", 200, json!([])),
+        everyone(&[]),
+    ]
+}
+
+fn setup(dashboard: &FakeHttp) -> Setup {
+    let id = |id: u64| id.to_string();
+    Setup {
+        settings: vec![
+            ("ROLES_MEMBER_ID", id(MEMBER)),
+            ("ROLES_BUILDER_ID", id(BUILDER)),
+            ("ROLES_MENTOR_ID", id(MENTOR)),
+            ("ROLES_OFFICER_ID", id(OFFICER_ROLE)),
+            ("ROLES_OFFICER_CHANNEL_ID", id(CHANNEL)),
+            ("ROLES_DASHBOARD_URL", "https://dashboard.example.com".into()),
+        ],
+        secrets: vec![
+            ("ROLES_DASHBOARD_TOKEN_FILE", "synthetic-dashboard-token"),
+            ("ROLES_ACCESS_ID_FILE", "synthetic-access-id"),
+            ("ROLES_ACCESS_SECRET_FILE", "synthetic-access-secret"),
+        ],
+        urls: vec![("https://dashboard.example.com", dashboard.url.clone())],
+        discord: discord(),
+        ..Setup::default()
+    }
+}
+
+async fn dashboard(kinds: &[&str]) -> FakeHttp {
+    FakeHttp::start(vec![(
+        "GET /api/bot/launchpad-roles",
+        200,
+        list(kinds),
+    )])
+    .await
+}
+
+fn by_officer(mut interaction: Value) -> Value {
+    interaction["member"] = member_json(OFFICER, &[OFFICER_ROLE]);
+    interaction["member"]["permissions"] = json!("0");
+    interaction
+}
+
+fn officer_presses(action: &str) -> Value {
+    by_officer(button_json(&format!("roles:{action}"), true))
+}
+
+/// Messages in the officer channel that contain this text.
+fn notices(app: &TestApp, text: &str) -> usize {
+    let messages = app.discord.matching(&channel_line());
+    let with_text = messages.iter().filter(|sent| sent.body.contains(text));
+    with_text.count()
+}
+
+async fn notice(app: &TestApp, text: &str) {
+    public_server_bot::testing::until(|| notices(app, text) > 0).await;
+}
+
+#[tokio::test]
+async fn a_builder_gets_the_role_and_loses_it_only_when_an_officer_says_so() {
+    let dashboard = dashboard(&["builder"]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let added = app.discord.wait_for(CHANGE_LINE, 1).await;
+    assert_eq!(
+        added.line,
+        format!("PUT /api/v10/guilds/{GUILD}/members/{PERSON}/roles/{BUILDER}")
+    );
+    let request = dashboard.wait_for("launchpad-roles", 1).await;
+    assert!(request.headers.contains("synthetic-access-secret"));
+    notice(&app, "got").await;
+
+    // A day later they are not on the list, which still has someone else.
+    app.discord.answer(person(&[BUILDER]));
+    app.discord.answer(everyone(&[BUILDER]));
+    let other = json!({"roles": [{"discordId": "7", "kind": "mentor"}]});
+    dashboard.answer(("launchpad-roles", 200, other));
+    app.clock.advance(DAY);
+    app.restart().await;
+    notice(&app, "Role review 1").await;
+    assert_eq!(app.discord.matching(CHANGE_LINE).len(), 1);
+
+    // A restart repeats neither the question nor the log.
+    app.restart().await;
+    app.event("INTERACTION_CREATE", officer_presses("yes:1")).await;
+    let removed = app.discord.wait_for(CHANGE_LINE, 2).await;
+    assert!(removed.line.starts_with("DELETE "), "{}", removed.line);
+    app.stop().await;
+    assert_eq!(notices(&app, "Role review 1"), 1);
+    assert_eq!(notices(&app, "got <@&"), 1);
+    app.assert_private(&[NAME]);
+    assert!(app.history_reads().is_empty());
+}
+
+#[tokio::test]
+async fn a_help_request_survives_a_restart_and_is_answered_once() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let ask = button_json("roles:help:lapsed", false);
+    app.event("INTERACTION_CREATE", ask).await;
+    notice(&app, "Help request 1").await;
+    app.restart().await;
+
+    // Someone else tries first, and then the officer presses twice.
+    app.event("INTERACTION_CREATE", button_json("roles:yes:1", true)).await;
+    app.event("INTERACTION_CREATE", officer_presses("yes:1")).await;
+    app.event("INTERACTION_CREATE", officer_presses("yes:1")).await;
+    app.stop().await;
+    let changes = app.discord.matching(CHANGE_LINE);
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].line.ends_with(&format!("roles/{MEMBER}")));
+    let answers = app.discord.matching("/callback");
+    let said = |text: &str| answers.iter().filter(|one| one.body.contains(text)).count();
+    assert_eq!(said("Only officers"), 1);
+    assert_eq!(said("already handled"), 1);
+    app.assert_private(&[NAME]);
+}
+
+#[tokio::test]
+async fn an_expired_dashboard_token_is_reported_and_changes_nothing() {
+    let dashboard = dashboard(&["builder"]).await;
+    dashboard.answer(("launchpad-roles", 401, json!({"error": "synthetic"})));
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    notice(&app, "expired or was revoked").await;
+    app.restart().await;
+    dashboard.wait_for("launchpad-roles", 3).await;
+    app.stop().await;
+    assert_eq!(notices(&app, "expired or was revoked"), 1);
+    assert!(app.discord.matching(CHANGE_LINE).is_empty());
+    app.assert_private(&[NAME]);
+}
+
+#[tokio::test]
+async fn practice_mode_changes_nothing_and_can_be_read() {
+    let dashboard = dashboard(&["builder", "mentor"]).await;
+    let mut app = TestApp::start(Setup {
+        practice_mode: true,
+        ..setup(&dashboard)
+    })
+    .await;
+    public_server_bot::testing::until(|| {
+        app.logs().matches("would send a role change").count() == 2
+    })
+    .await;
+    let command = by_officer(command_json("roles-summary"));
+    app.event("INTERACTION_CREATE", command).await;
+    let answer = app.discord.wait_for("/callback", 1).await;
+    assert!(answer.body.contains("would have given"), "{}", answer.body);
+    app.stop().await;
+    assert!(app.discord.matching(CHANGE_LINE).is_empty());
+    assert!(app.discord.matching(&channel_line()).is_empty());
+}
+
+#[tokio::test]
+async fn deletion_takes_the_person_out_of_the_database_and_the_question() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    app.discord.answer((
+        "PATCH /api/v10/channels/300/messages/500",
+        200,
+        public_server_bot::testing::payloads::message("", &[]),
+    ));
+    let ask = button_json("roles:help:asked", false);
+    app.event("INTERACTION_CREATE", ask).await;
+    notice(&app, "Help request 1").await;
+    app.event("INTERACTION_CREATE", officer_presses(&format!("forget:{PERSON}"))).await;
+    let edited = app.discord.wait_for("PATCH /api/v10/channels/300", 1).await;
+    assert!(!edited.body.contains(&PERSON.to_string()), "{}", edited.body);
+    app.stop().await;
+    let answers = app.discord.matching("/callback");
+    let answer = &answers.last().unwrap().body;
+    assert!(answer.contains("roles did not change"), "{answer}");
+    app.assert_private(&[NAME]);
+}
+
+#[tokio::test]
+async fn an_officer_learns_which_message_to_delete_by_hand() {
+    let dashboard = dashboard(&[]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let gone = json!({"code": 10_008, "message": "synthetic"});
+    app.discord
+        .answer(("PATCH /api/v10/channels/300/messages/500", 404, gone));
+    let ask = button_json("roles:help:asked", false);
+    app.event("INTERACTION_CREATE", ask).await;
+    notice(&app, "Help request 1").await;
+    let forget = officer_presses(&format!("forget:{PERSON}"));
+    app.event("INTERACTION_CREATE", forget).await;
+    // The first change answers the person who asked for help.
+    let told = app.discord.wait_for("PATCH /api/v10/webhooks/", 2).await;
+    let link = format!("https://discord.com/channels/{GUILD}/{CHANNEL}/500");
+    assert!(told.body.contains(&link), "{}", told.body);
+    app.restart().await;
+    app.stop().await;
+    assert_eq!(notices(&app, "by hand"), 0, "told once");
+    let changes = app.discord.matching("PATCH /api/v10/channels/300");
+    assert_eq!(changes.len(), 1);
+}
