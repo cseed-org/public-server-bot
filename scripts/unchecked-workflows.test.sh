@@ -8,7 +8,7 @@ run() { # name, status, conclusion, branch, event
 }
 
 expect() { # what it tests, the expected names, the runs
-  found="$(printf '{"workflow_runs":[%s]}' "$3" | sh unchecked-workflows.sh | tr '\n' ' ')"
+  found="$(printf '{"workflow_runs":[%s]}' "$3" | ./unchecked-workflows.sh | tr '\n' ' ')"
   if [ "$found" != "$2" ]; then
     echo "$1: expected '$2' but found '$found'" >&2
     exit 1
