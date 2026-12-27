@@ -1,11 +1,14 @@
 //! The website's member lookups. `backend/README.md` in cseed-landing-page describes them.
 
-use crate::{Boxed, error::SendError, outbound::{Existing, MemberLookup}};
+use crate::{
+    Boxed,
+    error::SendError,
+    outbound::{Existing, MemberLookup},
+};
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use std::time::Duration;
-
 
 const UNREADABLE: SendError = SendError::Temporary("the membership lookup's answer was unreadable");
 

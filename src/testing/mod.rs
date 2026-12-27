@@ -16,9 +16,9 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        ChannelMessages, DirectMessages, Existing, InteractionReplies, Mail, MailSender, MemberLookup,
-        Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders,
-        ServerMembers,
+        ChannelMessages, DirectMessages, Existing, InteractionReplies, Mail, MailSender,
+        MemberLookup, Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges,
+        Senders, ServerMembers,
     },
     store::Store,
 };

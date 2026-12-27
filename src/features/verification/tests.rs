@@ -1173,7 +1173,11 @@ async fn a_forgotten_person_is_not_contacted_again() {
     bot.restart();
     assert_eq!(bot.days(5).await, []);
     let kept = "SELECT count(*) FROM verification_people WHERE discord_id = 401";
-    assert_eq!(bot.number(kept).await, 0, "nothing is stored about them again");
+    assert_eq!(
+        bot.number(kept).await,
+        0,
+        "nothing is stored about them again"
+    );
 }
 
 #[tokio::test]

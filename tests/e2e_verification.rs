@@ -79,7 +79,9 @@ fn member(after: i64) -> Value {
     let mut member = member_json(PERSON, &[]);
     // The fake clock starts at 2027-01-15T08:00:00.
     let (minutes, seconds) = (after / 60, after % 60);
-    member["joined_at"] = json!(format!("2027-01-15T08:{minutes:02}:{seconds:02}.000000+00:00"));
+    member["joined_at"] = json!(format!(
+        "2027-01-15T08:{minutes:02}:{seconds:02}.000000+00:00"
+    ));
     member
 }
 
@@ -127,7 +129,12 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     // The next round is at the next start.
     app.restart().await;
     let invitation = body(&app.discord.wait_for(&dm_line(), 1).await);
-    assert!(invitation["content"].as_str().unwrap().contains("**Verify**"));
+    assert!(
+        invitation["content"]
+            .as_str()
+            .unwrap()
+            .contains("**Verify**")
+    );
 
     app.event(
         "INTERACTION_CREATE",
@@ -183,7 +190,8 @@ async fn seen(member: Value) -> (Vec<Value>, Services) {
     services.website.wait_for("/member-id", 1).await;
     // Stopping lets the handler finish, and with it the email.
     app.restart().await;
-    app.event("INTERACTION_CREATE", form("code", "no code")).await;
+    app.event("INTERACTION_CREATE", form("code", "no code"))
+        .await;
     answer(&app, 2).await;
     app.event("INTERACTION_CREATE", form("email", TYPED)).await;
     answer(&app, 3).await;

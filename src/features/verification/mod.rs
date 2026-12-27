@@ -34,12 +34,7 @@ mod ui;
 mod website;
 
 use super::{Context, Feature, Incoming, Registry, officer_command, parse_custom_id};
-use crate::{
-    Boxed,
-    config::Reader,
-    error::Failure,
-    outbound::Outgoing,
-};
+use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
 use keys::Keys;
 use people::Seen;
 use resend::Resend;
@@ -167,7 +162,13 @@ fn services(reader: &mut Reader<'_>, registry: &mut Registry) {
         registry.member_lookup = Some(Arc::new(Website::new(client.clone(), base, token)));
     }
     if let (Some(from), Some(key)) = (from, key) {
-        let resend = Resend::new(client, registry.services.url(RESEND_URL), key, from, reply_to);
+        let resend = Resend::new(
+            client,
+            registry.services.url(RESEND_URL),
+            key,
+            from,
+            reply_to,
+        );
         registry.mail = Some(Arc::new(resend));
     }
 }
