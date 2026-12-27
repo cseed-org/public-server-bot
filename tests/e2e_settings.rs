@@ -17,6 +17,7 @@ const OFFICER_ROLE: u64 = 804;
 const BOT_ROLE: u64 = 805;
 /// The dashboard takes only IDs of a real length.
 const NEW_BUILDER: u64 = 10_000_000_000_000_001;
+const NEW_MENTOR: u64 = 10_000_000_000_000_003;
 const POWERFUL: u64 = 10_000_000_000_000_002;
 const VIEW: u64 = 1 << 10;
 
@@ -27,7 +28,15 @@ fn discord() -> Vec<Route> {
     let mut bot_role = role(BOT_ROLE, 1 << 28);
     bot_role["position"] = json!(5);
     let mut roles = vec![role(GUILD, VIEW), bot_role, role(POWERFUL, 1 << 3)];
-    roles.extend([MEMBER, BUILDER, MENTOR, OFFICER_ROLE, NEW_BUILDER].map(|id| role(id, 0)));
+    let harmless = [
+        MEMBER,
+        BUILDER,
+        MENTOR,
+        OFFICER_ROLE,
+        NEW_BUILDER,
+        NEW_MENTOR,
+    ];
+    roles.extend(harmless.map(|id| role(id, 0)));
     let overwrites = [overwrite(GUILD, 0, VIEW), overwrite(OFFICER_ROLE, VIEW, 0)];
     let person = member_json(PERSON, &[]);
     vec![
@@ -79,10 +88,15 @@ fn setup(dashboard: &FakeHttp) -> Setup {
     }
 }
 
+/// What one person is in Launchpad.
+fn launchpad(kinds: &[&str]) -> Route {
+    let entry = |kind| json!({"discordId": PERSON.to_string(), "kind": kind});
+    let list: Vec<_> = kinds.iter().map(entry).collect();
+    ("GET /api/bot/launchpad-roles", 200, json!({"roles": list}))
+}
+
 async fn dashboard() -> FakeHttp {
-    let builder = json!({"discordId": PERSON.to_string(), "kind": "builder"});
-    let list = json!({"roles": [builder]});
-    FakeHttp::start(vec![("GET /api/bot/launchpad-roles", 200, list)]).await
+    FakeHttp::start(vec![launchpad(&["builder"])]).await
 }
 
 fn save(dashboard: &FakeHttp, revision: i64, settings: Value) {
@@ -103,16 +117,17 @@ async fn a_save_in_the_dashboard_restarts_the_bot_with_it() {
     let mut app = TestApp::start(setup(&dashboard)).await;
     app.discord.wait_for(&format!("{GIVE}{BUILDER}"), 1).await;
     asked_again(&dashboard).await;
-    let new_builder = NEW_BUILDER.to_string();
-    save(&dashboard, 1, json!({"builderRoleId": new_builder}));
+    let (builder, mentor) = (NEW_BUILDER.to_string(), NEW_MENTOR.to_string());
+    let new = json!({"builderRoleId": builder, "mentorRoleId": mentor});
+    save(&dashboard, 1, new);
     app.restarts_itself().await;
-    let given = format!("{GIVE}{NEW_BUILDER}");
-    app.discord.wait_for(&given, 1).await;
+    app.discord.wait_for(&format!("{GIVE}{builder}"), 1).await;
 
     // Without the dashboard, it keeps what was saved, and takes no role away.
     dashboard.answer((SETTINGS_LINE, 503, json!({})));
+    dashboard.answer(launchpad(&["builder", "mentor"]));
     app.restart().await;
-    app.discord.wait_for(&given, 2).await;
+    app.discord.wait_for(&format!("{GIVE}{mentor}"), 1).await;
     assert_eq!(app.discord.matching("DELETE /api/v10/guilds").len(), 0);
 
     save(&dashboard, 2, json!({"practiceMode": true}));
@@ -120,7 +135,11 @@ async fn a_save_in_the_dashboard_restarts_the_bot_with_it() {
     let changes = app.discord.matching(GIVE).len();
     app.event("INTERACTION_CREATE", button_json("roles:help:asked", false))
         .await;
-    until(|| app.logs().contains("practice mode: would send")).await;
+    until(|| {
+        app.logs()
+            .contains("practice mode: would send an officer notice")
+    })
+    .await;
     app.stop().await;
     assert_eq!(app.discord.matching(GIVE).len(), changes);
     app.assert_private(&[]);
