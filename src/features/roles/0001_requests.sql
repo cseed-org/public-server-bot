@@ -42,20 +42,19 @@ CREATE TABLE roles_state (
     value INTEGER NOT NULL
 ) STRICT;
 
--- What the membership and Launchpad lists looked like. Only counts, never who was on them.
+-- What the membership and Launchpad lists looked like. Never who was on them.
 CREATE TABLE roles_lists (
     name TEXT PRIMARY KEY,
     -- How long it was when it last raised no question.
     total INTEGER,
     -- The number of the last question about it. Its button carries this, so an old one does nothing.
     question INTEGER NOT NULL DEFAULT 0,
-    -- What that question was about: the length, and how many people it would put up for review for
-    -- each of the list's roles. NULL when no question is open.
+    -- What that question was about: the length, and a keyed hash of who was missing. NULL when no
+    -- question is open.
     asked_total INTEGER,
-    asked_first INTEGER,
-    asked_second INTEGER,
-    -- 1 once an officer said that the list is right.
-    confirmed INTEGER NOT NULL DEFAULT 0
+    asked_missing BLOB,
+    -- When an officer said that the list is right. That counts for an hour.
+    confirmed_at INTEGER
 ) STRICT;
 
 -- Services that are failing, so that a restart does not repeat an alert.

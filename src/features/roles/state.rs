@@ -40,6 +40,8 @@ pub struct Request {
     pub role: Id<RoleMarker>,
     pub reason: String,
     pub created_at: i64,
+    /// Whether the person's account is linked to a membership.
+    pub linked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +82,13 @@ fn request(row: &Row<'_>) -> rusqlite::Result<Request> {
         role: id_at(row, "role_id")?,
         reason: row.get("reason")?,
         created_at: row.get("created_at")?,
+        linked: row.get("linked")?,
     })
 }
+
+/// Ends a change of requests, for [`request`] to read.
+const RETURNING: &str = "RETURNING *, EXISTS (SELECT 1 FROM members
+    WHERE members.discord_id = roles_requests.discord_id) AS linked";
 
 /// The highest request ID that a deletion may have removed.
 const LAST_DELETED: &str = "last-deleted-request";
@@ -195,18 +202,22 @@ impl List {
     }
 }
 
-/// What a list looks like: its length, and how many people it would put up for review for each of
-/// its roles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How long an officer's yes to a list counts. The list may be another one later.
+const CONFIRMED_SECONDS: i64 = 60 * 60;
+
+/// What a list looks like.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub total: i64,
-    pub gone: [i64; 2],
+    /// A keyed hash of who would be put up for review.
+    pub missing: Vec<u8>,
 }
 
 impl Shape {
-    /// Whether an officer who confirmed `self` has also confirmed `later`.
-    pub fn covers(self, later: Self) -> bool {
-        later.total >= self.total && later.gone[0] <= self.gone[0] && later.gone[1] <= self.gone[1]
+    /// Whether a question about `self` is also one about `later`: exactly the same people are
+    /// missing, and the list did not get shorter. People who signed up since make no difference.
+    pub fn covers(&self, later: &Self) -> bool {
+        later.missing == self.missing && later.total >= self.total
     }
 }
 
@@ -226,11 +237,12 @@ pub async fn last_total(store: &Store, list: List) -> Result<Option<i64>, Failur
 }
 
 /// Asks officers whether a list that looks wrong is right. Returns the question's number, or
-/// `None` if an officer has already said yes to this list or a worse one.
+/// `None` if an officer has just said yes to exactly this.
 pub async fn question_list(
     store: &Store,
     list: List,
     shape: Shape,
+    now: i64,
 ) -> Result<Option<i64>, Failure> {
     let question = store
         .call(move |db| {
@@ -239,31 +251,32 @@ pub async fn question_list(
                 "INSERT OR IGNORE INTO roles_lists (name) VALUES (?1)",
                 [list.name()],
             )?;
-            let (question, asked, confirmed): (i64, Option<Shape>, bool) = transaction.query_row(
-                "SELECT question, asked_total, asked_first, asked_second, confirmed
-                 FROM roles_lists WHERE name = ?1",
+            let (question, asked, confirmed_at) = transaction.query_row(
+                "SELECT question, asked_total, asked_missing, confirmed_at FROM roles_lists
+                 WHERE name = ?1",
                 [list.name()],
                 |row| {
                     let asked = match row.get(1)? {
                         Some(total) => Some(Shape {
                             total,
-                            gone: [row.get(2)?, row.get(3)?],
+                            missing: row.get(2)?,
                         }),
                         None => None,
                     };
-                    Ok((row.get(0)?, asked, row.get(4)?))
+                    Ok((row.get::<_, i64>(0)?, asked, row.get::<_, Option<i64>>(3)?))
                 },
             )?;
-            if confirmed && asked.is_some_and(|asked| asked.covers(shape)) {
-                return Ok(None);
-            }
-            if !confirmed && asked == Some(shape) {
-                return Ok(Some(question));
+            if asked.is_some_and(|asked| asked.covers(&shape)) {
+                match confirmed_at {
+                    None => return Ok(Some(question)),
+                    Some(at) if now - at < CONFIRMED_SECONDS => return Ok(None),
+                    Some(_) => {}
+                }
             }
             transaction.execute(
                 "UPDATE roles_lists SET question = question + 1, asked_total = ?2,
-                 asked_first = ?3, asked_second = ?4, confirmed = 0 WHERE name = ?1",
-                params![list.name(), shape.total, shape.gone[0], shape.gone[1]],
+                 asked_missing = ?3, confirmed_at = NULL WHERE name = ?1",
+                params![list.name(), shape.total, shape.missing],
             )?;
             transaction.commit()?;
             Ok(Some(question + 1))
@@ -272,16 +285,35 @@ pub async fn question_list(
     Ok(question)
 }
 
+/// Whether an officer's yes to this list is waiting to be used.
+pub async fn is_confirmed(store: &Store, list: List, now: i64) -> Result<bool, Failure> {
+    let confirmed = store
+        .call(move |db| {
+            db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM roles_lists WHERE name = ?1 AND confirmed_at > ?2)",
+                params![list.name(), now - CONFIRMED_SECONDS],
+                |row| row.get(0),
+            )
+        })
+        .await?;
+    Ok(confirmed)
+}
+
 /// Notes an officer's yes to the newest question about a list, and lets the bot check it again at
 /// once. Returns `false` if the question is an older one.
-pub async fn confirm_list(store: &Store, list: List, question: i64) -> Result<bool, Failure> {
+pub async fn confirm_list(
+    store: &Store,
+    list: List,
+    question: i64,
+    now: i64,
+) -> Result<bool, Failure> {
     let confirmed = store
         .call(move |db| {
             let transaction = db.transaction()?;
             let confirmed = transaction.execute(
-                "UPDATE roles_lists SET confirmed = 1
-                 WHERE name = ?1 AND question = ?2 AND asked_total IS NOT NULL AND confirmed = 0",
-                params![list.name(), question],
+                "UPDATE roles_lists SET confirmed_at = ?3 WHERE name = ?1 AND question = ?2
+                 AND asked_total IS NOT NULL AND confirmed_at IS NULL",
+                params![list.name(), question, now],
             )?;
             transaction.execute("DELETE FROM roles_state WHERE name = ?1", [list.checked()])?;
             transaction.commit()?;
@@ -300,13 +332,13 @@ pub struct Gone {
 }
 
 /// Takes a list as right: asks officers about each of these people, and closes any question about
-/// the list itself.
+/// the list itself. `confirmed` holds the list's roles if an officer said that it is right.
 pub async fn accept_list(
     store: &Store,
     list: List,
     total: i64,
     gone: Vec<Gone>,
-    confirmed: bool,
+    confirmed: Vec<Id<RoleMarker>>,
     now: i64,
 ) -> Result<(), Failure> {
     store
@@ -322,18 +354,18 @@ pub async fn accept_list(
                     INSERT,
                     params!["review", stored(person), stored(role), reason, now],
                 )?;
-                if confirmed {
-                    transaction.execute(
-                        "UPDATE roles_requests SET confirmed = 1
-                         WHERE kind = 'review' AND role_id = ?1 AND status IN ('open', 'claimed')",
-                        [stored(role)],
-                    )?;
-                }
+            }
+            for role in confirmed {
+                transaction.execute(
+                    "UPDATE roles_requests SET confirmed = 1
+                     WHERE kind = 'review' AND role_id = ?1 AND status IN ('open', 'claimed')",
+                    [stored(role)],
+                )?;
             }
             transaction.execute(
                 "INSERT INTO roles_lists (name, total) VALUES (?1, ?2)
                  ON CONFLICT (name) DO UPDATE SET total = excluded.total, asked_total = NULL,
-                 asked_first = NULL, asked_second = NULL, confirmed = 0",
+                 asked_missing = NULL, confirmed_at = NULL",
                 params![list.name(), total],
             )?;
             transaction.commit()
@@ -375,10 +407,12 @@ pub async fn claim(
     let claimed = store
         .call(move |db| {
             db.query_row(
-                "UPDATE roles_requests SET status = 'claimed', officer_id = ?2, decided_at = ?3
-                 WHERE id = ?1
-                 AND (status = 'open' OR (status = 'claimed' AND decided_at <= ?3 - ?4))
-                 RETURNING *",
+                &format!(
+                    "UPDATE roles_requests SET status = 'claimed', officer_id = ?2, decided_at = ?3
+                     WHERE id = ?1
+                     AND (status = 'open' OR (status = 'claimed' AND decided_at <= ?3 - ?4))
+                     {RETURNING}"
+                ),
                 params![id, stored(officer), now, CLAIM_SECONDS],
                 request,
             )
@@ -457,12 +491,14 @@ pub async fn next_unposted(store: &Store, now: i64) -> Result<Option<Request>, F
     let next = store
         .call(move |db| {
             db.query_row(
-                "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
-                    SELECT id FROM roles_requests
-                    WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
-                        tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
-                    ORDER BY id LIMIT 1
-                 ) RETURNING *",
+                &format!(
+                    "UPDATE roles_requests SET tries = tries + 1, tried_at = ?1 WHERE id = (
+                        SELECT id FROM roles_requests
+                        WHERE status = 'open' AND posted_at IS NULL AND (tried_at IS NULL OR ?1 >=
+                            tried_at + CASE tries WHEN 1 THEN 60 WHEN 2 THEN 600 ELSE 3600 END)
+                        ORDER BY id LIMIT 1
+                     ) {RETURNING}"
+                ),
                 [now],
                 request,
             )

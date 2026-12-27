@@ -1,7 +1,8 @@
 //! The officer dashboard's list of Launchpad builders and mentors.
 
-use crate::error::SendError;
+use crate::error::{Failure, SendError};
 use reqwest::StatusCode;
+use rustls::{SupportedCipherSuite, crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -32,6 +33,19 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
+    /// A keyed hash of `text`, for comparing it later without storing it. The key comes from the
+    /// token, which is not in the database, so nobody can find out from there what `text` was.
+    pub fn keyed_hash(&self, text: &str) -> Result<Vec<u8>, Failure> {
+        // rustls brings this key derivation along: HKDF with SHA-384.
+        let SupportedCipherSuite::Tls13(suite) = TLS13_AES_256_GCM_SHA384 else {
+            return Err(Failure("the hash function is missing"));
+        };
+        let token = self.token.expose_secret().as_bytes();
+        let hash = suite.hkdf_provider.extract_from_secret(None, token);
+        let hash = hash.expand_block(&[b"missing from a list: ", text.as_bytes()]);
+        Ok(hash.as_ref().to_vec())
+    }
+
     /// All of the list or an error, never a part of it: a missing person may lose a role.
     pub async fn launchpad(&self) -> Result<LaunchpadList, SendError> {
         let response = self

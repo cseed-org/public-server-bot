@@ -16,7 +16,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
     id::{
         Id,
-        marker::{GuildMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, UserMarker},
     },
 };
 
@@ -83,8 +83,13 @@ fn question(request: &Request) -> String {
                 .iter()
                 .find(|(code, _)| *code == request.reason);
             let reason = known.unwrap_or(&HELP_REASONS[0]).1;
+            let membership = if request.linked {
+                "This account is linked to a membership."
+            } else {
+                "This request does not prove a membership."
+            };
             format!(
-                "**Help request {}**\n<@{person}> {reason}.\nThe bot has not confirmed any membership for this person. Check who they are first. **Approve** gives them <@&{role}>.",
+                "**Help request {}**\n<@{person}> {reason}.\n{membership} Check who they are first. **Approve** gives them <@&{role}>.",
                 request.id
             )
         }
@@ -209,8 +214,9 @@ pub fn confirm_forget(person: Id<UserMarker>, on_launchpad: Option<bool>) -> Out
     let mut text = format!(
         "Delete what the bot stores about <@{person}>? This cannot be undone.\n\
          Their open requests are closed. Their limits, such as failed codes, start again.\n\
-         Their roles do not change. If they have the Member role, take it away in Discord as part \
-         of this: another Discord account can then use their membership."
+         Their roles do not change. If they have the Member role or a Launchpad role that they \
+         should no longer have, take it away in Discord as part of this. The bot will not ask about \
+         it again, and another Discord account can then use their membership."
     );
     text.push_str(match on_launchpad {
         Some(false) => "",
@@ -234,12 +240,18 @@ pub fn confirm_forget(person: Id<UserMarker>, on_launchpad: Option<bool>) -> Out
 }
 
 /// What was deleted, and what was not.
-pub fn forgotten(person: Id<UserMarker>, forgotten: &Forgotten) -> String {
+pub fn forgotten(
+    person: Id<UserMarker>,
+    forgotten: &Forgotten,
+    channel: Id<ChannelMarker>,
+) -> String {
     let mut message = format!(
         "Deleted {} stored records about <@{person}>. Their open requests are closed, and their \
          limits, such as failed codes, start again. Their roles did not change. If they have the \
-         Member role, take it away in Discord now: another account can use their membership.\n\
-         Not deleted: entries in this server's role log messages, and backups.",
+         Member role or a Launchpad role that they should no longer have, take it away in Discord \
+         now. The bot will not ask about it again, and another account can use their membership.\n\
+         Not deleted: role log messages and messages about second accounts in <#{channel}>, and \
+         backups.",
         forgotten.rows
     );
     if forgotten.marker {
@@ -248,9 +260,10 @@ pub fn forgotten(person: Id<UserMarker>, forgotten: &Forgotten) -> String {
         );
     }
     if !forgotten.unsure.is_empty() {
-        message.push_str(
-            "\nDiscord did not confirm every message about them. Search this channel for these \
-             requests, and delete by hand what still names them:",
+        let _ = write!(
+            message,
+            "\nDiscord did not confirm every message about them. Search <#{channel}> for these \
+             requests, and delete by hand what still names them:"
         );
         for request in forgotten.unsure.iter().take(LINKS) {
             let _ = write!(message, " {request}");

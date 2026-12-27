@@ -30,6 +30,7 @@ pub enum Service {
     Email,
     Database,
     Membership,
+    MembershipCheck,
     Dashboard,
     MemberRole,
     BuilderRole,
@@ -39,12 +40,13 @@ pub enum Service {
 }
 
 impl Service {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Discord,
         Self::People,
         Self::Email,
         Self::Database,
         Self::Membership,
+        Self::MembershipCheck,
         Self::Dashboard,
         Self::MemberRole,
         Self::BuilderRole,
@@ -61,6 +63,7 @@ impl Service {
             Self::Email => "Email",
             Self::Database => "The bot's database",
             Self::Membership => "The website's membership lookup",
+            Self::MembershipCheck => "The website's check for lapsed memberships",
             Self::Dashboard => "The officer dashboard",
             Self::MemberRole => "The Member role",
             Self::BuilderRole => "The Launchpad builder role",
@@ -159,7 +162,7 @@ impl MemberLookup for Watched<dyn MemberLookup> {
     fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async move {
             let result = self.inner.existing(ids).await;
-            self.signals.note(Service::Membership, &result);
+            self.signals.note(Service::MembershipCheck, &result);
             result
         })
     }

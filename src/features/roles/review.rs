@@ -24,9 +24,12 @@ use twilight_model::{
 /// The website accepts this many memberships in one question.
 const LOOKUP: usize = 100;
 
-const EMPTY: &str = "It is empty, which looks like a fault. No role was put up for review";
-const SHRUNK: &str = "Many people are suddenly missing from it, which may be a fault. No role was \
-                      put up for review. If the new list is right, press the button";
+const FAULT: &str = "It is empty or incomplete, which looks like a fault. No role was put up for \
+                     review";
+const EMPTY: &str = "It is empty. No role was put up for review. If that is right, for example \
+                     because the last cohort ended, press the button";
+const SHRUNK: &str = "People are missing from it, more than the bot accepts without asking. No role \
+                      was put up for review. If the new list is right, press the button";
 const UNSURE: Failure =
     Failure("the bot could not look them up on the list again. Try again in a few minutes");
 
@@ -181,7 +184,7 @@ impl Roles {
         let mut total = i64::MAX;
         for ids in ids.chunks(LOOKUP) {
             let answer = context.member_lookup.existing(ids).await;
-            self.signals.note(Service::Membership, &answer);
+            self.signals.note(Service::MembershipCheck, &answer);
             let Ok(answer) = answer else { return Ok(false) };
             existing.extend(answer.ids);
             total = total.min(answer.total.try_into().unwrap_or(i64::MAX));
@@ -196,7 +199,7 @@ impl Roles {
                 .collect(),
             known: linked.iter().map(|(person, _)| *person).collect(),
         };
-        // It cannot hold fewer people than were just found on it.
+        // The website always has members, and never fewer than were just found.
         let broken = total == 0 || total < count(role.on_list.len());
         self.review_list(context, List::Members, total, broken, vec![role])
             .await
@@ -223,9 +226,7 @@ impl Roles {
                 known: given.into_keys().collect(),
             });
         }
-        // Before the first cohort, an empty list is simply right.
-        let broken = list.is_empty() && roles.iter().any(|role| !role.known.is_empty());
-        self.review_list(context, List::Launchpad, count(list.len()), broken, roles)
+        self.review_list(context, List::Launchpad, count(list.len()), false, roles)
             .await
     }
 
@@ -242,7 +243,7 @@ impl Roles {
         let store = &context.store;
         let service = service(list);
         if broken {
-            self.list_trouble(service, EMPTY, None);
+            self.list_trouble(service, FAULT, None);
             return Ok(false);
         }
         let known = roles.iter().flat_map(|role| role.known.iter().copied());
@@ -251,12 +252,10 @@ impl Roles {
         };
         let before = state::last_total(store, list).await?.unwrap_or(total);
         let mut doubtful = sharp_drop(before, total);
-        let mut shape = Shape {
-            total,
-            gone: [0; 2],
-        };
+        let mut nobody_has_a_role = true;
         let mut gone = Vec::new();
-        for (listed, missing) in roles.into_iter().zip(&mut shape.gone) {
+        let all_roles: Vec<_> = roles.iter().map(|listed| listed.role).collect();
+        for listed in roles {
             let role = listed.role;
             let back = listed.known.intersection(&listed.on_list).copied();
             state::close_reviews(store, role, back.collect()).await?;
@@ -265,6 +264,7 @@ impl Roles {
                 member.is_some_and(|member| member.roles.contains(&role))
             };
             let holders: Vec<_> = listed.known.iter().filter(has_role).collect();
+            nobody_has_a_role &= holders.is_empty();
             let reviews = state::reviews(store, role).await?;
             let new = holders.iter().copied().filter(|person| {
                 !listed.on_list.contains(person) && !reviews.people.contains(person)
@@ -276,26 +276,37 @@ impl Roles {
                     reason: listed.reason,
                 })
                 .collect();
-            if new.is_empty() {
+            // An empty list also decides about those who are up for review without an officer's yes
+            // to a list.
+            if new.is_empty() && (total > 0 || reviews.unconfirmed == 0) {
                 continue;
             }
             // Those already up for review count too, so that a list that shrinks a little every
             // day does not get past this.
-            *missing = count(new.len()) + reviews.unconfirmed;
-            doubtful |= listed.on_list.is_empty() || too_many(*missing, count(holders.len()));
+            let missing = count(new.len()) + reviews.unconfirmed;
+            doubtful |= listed.on_list.is_empty() || too_many(missing, count(holders.len()));
             gone.extend(new);
         }
-        if doubtful && let Some(question) = state::question_list(store, list, shape).await? {
+        // Then the Launchpad list decides nothing. After the last cohort, it is simply empty.
+        doubtful &= !(list == List::Launchpad && nobody_has_a_role);
+        let now = context.clock.now();
+        let missing: BTreeSet<_> = gone.iter().map(|gone| (gone.role, gone.person)).collect();
+        let shape = Shape {
+            total,
+            missing: self.dashboard.keyed_hash(&format!("{missing:?}"))?,
+        };
+        if doubtful && let Some(question) = state::question_list(store, list, shape, now).await? {
             let question = Question {
                 accept: format!("accept:{}:{question}", list.name()),
                 people: count(gone.len()),
             };
-            self.list_trouble(service, SHRUNK, Some(question));
+            let text = if total == 0 { EMPTY } else { SHRUNK };
+            self.list_trouble(service, text, Some(question));
             return Ok(false);
         }
         self.signals.works(service);
-        let now = context.clock.now();
-        state::accept_list(store, list, total, gone, doubtful, now).await?;
+        let confirmed = if doubtful { all_roles } else { vec![] };
+        state::accept_list(store, list, total, gone, confirmed, now).await?;
         Ok(true)
     }
 
@@ -333,7 +344,8 @@ impl Roles {
             .kind(request.role)
             .ok_or(Failure("the bot's settings no longer include this role"))?;
         let list = self.dashboard.launchpad().await.map_err(|_| UNSURE)?;
-        if list.is_empty() {
+        // An empty list counts only if the last one that was taken as right was empty too.
+        if list.is_empty() && state::last_total(&context.store, List::Launchpad).await? != Some(0) {
             return Err(UNSURE);
         }
         Ok(list.contains(&(request.person, kind)))

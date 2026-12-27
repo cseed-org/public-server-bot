@@ -76,7 +76,9 @@ impl Roles {
                 self.decide(press, who, id, decision, context).await?;
             }
             Some(Action::Accept(list, question)) => {
-                let confirmed = state::confirm_list(&context.store, list, question).await?;
+                let confirmed =
+                    state::confirm_list(&context.store, list, question, context.clock.now())
+                        .await?;
                 reply(if confirmed {
                     messages::replace(&format!(
                         "<@{who}> confirmed the shorter list. The bot checks it again."
@@ -94,7 +96,7 @@ impl Roles {
             Some(Action::Forget(person)) => {
                 let forgotten = state::forget(&context.store, person).await?;
                 self.waiting().retain(|(waiting, _), _| *waiting != person);
-                let text = messages::forgotten(person, &forgotten);
+                let text = messages::forgotten(person, &forgotten, self.settings.channel);
                 reply(messages::replace(&text)).await?;
                 self.take_out_of_messages(press, text, context).await?;
             }
@@ -123,7 +125,7 @@ impl Roles {
             text.push_str(&messages::delete_by_hand(context.guild, &by_hand));
         }
         if left > by_hand.len() {
-            text.push_str("\n\nSome messages here still name them. The bot keeps trying.");
+            text.push_str("\n\nSome messages to officers still name them. The bot keeps trying.");
         }
         context
             .interactions

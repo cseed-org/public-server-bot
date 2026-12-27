@@ -426,11 +426,7 @@ async fn an_error_or_an_empty_list_reviews_nobody() {
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("The Launchpad list"), "{}", alert.text);
-    assert_eq!(
-        buttons(&alert),
-        [""; 0],
-        "an empty list cannot be confirmed"
-    );
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
 
     let rig = rig.restart(500, json!({})).await;
     rig.next_day().await;
@@ -1201,7 +1197,12 @@ async fn other_features_services_are_watched() {
     assert!(lookup.existing(&[]).await.is_err());
     assert!(lookup.display_name("m-1").await.is_err());
     alerts.report(&signals, &fakes.context).await;
-    assert_eq!(alerts.failing(), [Service::Email, Service::Membership]);
+    let failing = [
+        Service::Email,
+        Service::Membership,
+        Service::MembershipCheck,
+    ];
+    assert_eq!(alerts.failing(), failing);
     assert!(!format!("{:?}", fakes.world.effects()).contains("example.com"));
 }
 
@@ -1449,7 +1450,7 @@ fn messages_fit_discords_limits() {
         unsure: vec![i64::MAX; 30],
         marker: true,
     };
-    let forgotten = messages::forgotten(person, &forgotten);
+    let forgotten = messages::forgotten(person, &forgotten, person.cast());
     let trouble = Trouble {
         text: "synthetic",
         lasting: true,
@@ -1473,6 +1474,7 @@ fn messages_fit_discords_limits() {
             role,
             reason: "second-account".into(),
             created_at: 0,
+            linked: false,
         };
         all.push(messages::try_again(&request, &"x".repeat(200)));
     }
@@ -1953,8 +1955,7 @@ async fn a_help_reason_is_only_what_the_person_says() {
         rig.press(&press).await.unwrap();
         let text = rig.notices().pop().unwrap().text;
         assert!(text.contains(said), "{text}");
-        assert!(text.contains("has not confirmed any membership"), "{text}");
-        assert!(!text.contains("proved"), "{text}");
+        assert!(text.contains("does not prove a membership"), "{text}");
     }
 }
 
@@ -2042,7 +2043,11 @@ async fn an_officer_learns_that_a_deleted_persons_role_would_come_back() {
         let question = rig.last_edit();
         assert_eq!(buttons(&question), [format!("roles:forget:{PERSON}")]);
         assert!(question.text.contains("take it away in Discord"));
-        assert!(question.text.contains("can then use their membership"));
+        assert!(
+            question
+                .text
+                .contains("another Discord account can then use")
+        );
         question.text
     };
     let text = ask().await;
@@ -2053,7 +2058,7 @@ async fn an_officer_learns_that_a_deleted_persons_role_would_come_back() {
     assert!(text.contains("could not read the Launchpad list"), "{text}");
     rig.list(builders([7]));
     let text = ask().await;
-    assert!(!text.contains("Launchpad"), "{text}");
+    assert!(!text.contains("Launchpad list"), "{text}");
 }
 
 #[tokio::test]
@@ -2091,7 +2096,7 @@ async fn a_lost_answer_does_not_repeat_the_question() {
         .await
         .unwrap();
     let text = rig.last_response().1;
-    assert!(text.contains("Search this channel"), "{text}");
+    assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
     assert!(text.ends_with(": 1"), "{text}");
 }
 
@@ -2269,6 +2274,289 @@ async fn a_deleted_id_is_gone_from_the_raw_files() {
     assert!(files_with_it() > 0);
     rig.press(&officer(&format!("forget:{BIG}"))).await.unwrap();
     assert_eq!(files_with_it(), 0);
+}
+
+// From the follow-up review.
+
+#[tokio::test]
+async fn a_finished_cohort_can_be_settled() {
+    let rig = Rig::new(builders(1..=3)).await;
+    rig.give(1..=3, BUILDER).await;
+    rig.list(builders([]));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await, [""; 0], "not without an officer");
+    let alert = rig.notices().pop().unwrap();
+    assert!(alert.text.contains("It is empty"), "{}", alert.text);
+    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 3);
+    // The list is still empty, but an officer said that this is right.
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes()[3..], [(1, BUILDER, RoleAction::Remove)]);
+}
+
+#[tokio::test]
+async fn an_empty_launchpad_list_is_fine_once_nobody_has_the_role() {
+    for people in [3, 30] {
+        let rig = Rig::new(builders(1..=people)).await;
+        rig.give(1..=people, BUILDER).await;
+        // Officers took the roles away by hand.
+        for id in 1..=people {
+            rig.join(id, &[]);
+        }
+        rig.list(builders([]));
+        for _ in 0..5 {
+            rig.next_day().await;
+        }
+        assert_eq!(rig.notices_with("Problem: The Launchpad list"), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_membership_list_has_no_button() {
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=3).await;
+    rig.tick().await;
+    rig.fakes.world.memberships.lock().unwrap().clear();
+    rig.next_day().await;
+    let alert = rig.notices().pop().unwrap();
+    assert!(alert.text.contains("looks like a fault"), "{}", alert.text);
+    assert_eq!(buttons(&alert), [""; 0]);
+    assert_eq!(rig.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_help_request_says_whether_the_account_is_linked() {
+    const LINKED: &str = "This account is linked to a membership.";
+    const NO_PROOF: &str = "This request does not prove a membership.";
+    for (linked, said, unsaid) in [(true, LINKED, NO_PROOF), (false, NO_PROOF, LINKED)] {
+        let rig = Rig::new(builders([])).await;
+        // Someone else's link says nothing about this person.
+        rig.link(2, "m-2", true).await;
+        if linked {
+            rig.link(PERSON, "m-1", true).await;
+        }
+        rig.join(PERSON, &[]);
+        let ask = press_by(PERSON, &[], "help:asked");
+        rig.press(&ask).await.unwrap();
+        rig.press(&officer("no:1")).await.unwrap();
+        // Also once it is settled.
+        for text in [rig.notices().pop().unwrap().text, rig.last_edit().text] {
+            assert!(text.contains(said) && !text.contains(unsaid), "{text}");
+        }
+    }
+}
+
+/// The website answers everything except which memberships still exist.
+struct HalfDown(Arc<FakeWorld>);
+
+impl MemberLookup for HalfDown {
+    fn find<'a>(
+        &'a self,
+        email: &'a secrecy::SecretString,
+    ) -> Boxed<'a, Result<Option<String>, SendError>> {
+        self.0.find(email)
+    }
+
+    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
+        Box::pin(async { Err(SendError::Refused("synthetic")) })
+    }
+
+    fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        self.0.display_name(id)
+    }
+}
+
+#[tokio::test]
+async fn a_verification_does_not_solve_the_failing_daily_check() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.link_all(1..=5).await;
+    let lookup = Watched::<dyn MemberLookup> {
+        inner: Arc::new(HalfDown(rig.fakes.world.clone())),
+        signals: rig.roles.signals.clone(),
+    };
+    rig.fakes.context.member_lookup = Arc::new(lookup);
+    for _ in 0..23 {
+        rig.minutes(30).await;
+        let lookup = &rig.fakes.context.member_lookup;
+        lookup.find(&"someone@example.com".into()).await.unwrap();
+        rig.minutes(30).await;
+    }
+    assert_eq!(rig.notices_with("Problem: The website"), 1);
+    assert_eq!(rig.notices_with("Solved"), 0);
+}
+
+#[tokio::test]
+async fn a_deletion_names_what_stays() {
+    let rig = reviewed_builder().await;
+    let mut command = command_json(officers::FORGET);
+    command["data"]["options"] = json!([{"name": "person", "type": 6, "value": "1"}]);
+    let command = from(command, OFFICER, &[OFFICER_ROLE]);
+    rig.press(&command).await.unwrap();
+    let question = rig.last_edit().text;
+    rig.press(&officer("forget:1")).await.unwrap();
+    let answer = rig.last_response().1;
+    for text in [&question, &answer] {
+        let advice = "the Member role or a Launchpad role that they should no longer have";
+        assert!(text.contains(advice), "{text}");
+    }
+    assert!(
+        answer.contains("messages about second accounts"),
+        "{answer}"
+    );
+    assert!(answer.contains(&format!("<#{CHANNEL}>")), "{answer}");
+    assert!(!answer.contains("this channel"), "{answer}");
+}
+
+/// Twenty linked people, of whom 1 to 8 are missing. Officers were asked with question 1.
+async fn eight_missing() -> Rig {
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=20).await;
+    for id in 100..200 {
+        rig.membership(&format!("m-{id}"));
+    }
+    rig.tick().await;
+    for id in 1..=8 {
+        rig.lapse(&format!("m-{id}"));
+    }
+    rig.next_day().await;
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert!(
+        alert
+            .text
+            .contains("more than the bot accepts without asking")
+    );
+    rig
+}
+
+#[tokio::test]
+async fn a_confirmation_covers_only_the_people_it_was_about() {
+    let rig = eight_missing().await;
+    rig.press(&officer("accept:members:1")).await.unwrap();
+    // As many are missing, but others.
+    rig.membership("m-8");
+    rig.lapse("m-9");
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+}
+
+#[tokio::test]
+async fn a_button_stays_good_while_the_same_people_are_missing() {
+    let rig = eight_missing().await;
+    // New signups, and restarts.
+    for id in 300..303 {
+        rig.membership(&format!("m-{id}"));
+        rig.minutes(60).await;
+    }
+    let rig = rig.restart(200, builders([])).await;
+    rig.minutes(60).await;
+    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 8);
+
+    // Not if other people are missing by then, however many signed up.
+    let rig = eight_missing().await;
+    rig.membership("m-8");
+    rig.lapse("m-9");
+    rig.minutes(60).await;
+    rig.press(&officer("accept:members:1")).await.unwrap();
+    assert!(rig.last_response().1.contains("has changed since"));
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_confirmation_lasts_an_hour() {
+    let down = Some(SendError::Temporary("synthetic"));
+    // The website is down for some minutes after the press.
+    for (minutes, reviews) in [(30, 8), (59, 0), (90, 0)] {
+        let rig = eight_missing().await;
+        rig.press(&officer("accept:members:1")).await.unwrap();
+        rig.fakes.world.fail_with(down);
+        rig.minutes(minutes).await;
+        rig.fakes.world.fail_with(None);
+        rig.minutes(60).await;
+        assert_eq!(rig.requests().await.len(), reviews, "after {minutes}");
+        let asked: Vec<_> = rig.notices().iter().flat_map(buttons).collect();
+        let again = asked.contains(&"roles:accept:members:2".to_owned());
+        assert_eq!(again, reviews == 0, "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn people_an_officer_confirmed_do_not_count_against_later_ones() {
+    let rig = Rig::new(builders(1..=10)).await;
+    rig.give(1..=10, BUILDER).await;
+    rig.list(builders(1..=4));
+    rig.next_day().await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 6);
+    // One more leaves while the six are undecided. That needs no second question.
+    rig.list(builders(1..=3));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await.len(), 7);
+    assert_eq!(rig.notices_with("Problem: The Launchpad list"), 1);
+}
+
+#[tokio::test]
+async fn an_open_review_does_not_get_stuck_when_the_list_becomes_empty() {
+    let rig = Rig::new(builders(1..=2)).await;
+    rig.give(1..=2, BUILDER).await;
+    rig.list(builders([2]));
+    rig.next_day().await;
+    assert_eq!(rig.requests().await.len(), 1);
+    // Officers take the other role away by hand, and the cohort ends.
+    rig.join(2, &[]);
+    rig.list(builders([]));
+    rig.next_day().await;
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes().len(), 2, "not before an officer confirms");
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes()[2..], [(1, BUILDER, RoleAction::Remove)]);
+    // That settled it.
+    let asked = rig.notices_with("Problem: The Launchpad list");
+    for _ in 0..3 {
+        rig.next_day().await;
+    }
+    assert_eq!(rig.notices_with("Problem: The Launchpad list"), asked);
+}
+
+#[tokio::test]
+async fn a_yes_to_a_shorter_list_is_not_one_to_an_empty_list() {
+    let rig = Rig::new(builders(1..=10)).await;
+    rig.give(1..=10, BUILDER).await;
+    rig.list(builders(1..=4));
+    rig.next_day().await;
+    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.minutes(1).await;
+    assert_eq!(rig.requests().await.len(), 6);
+    rig.list(builders([]));
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes().len(), 10, "nobody loses a role");
+}
+
+#[tokio::test]
+async fn a_much_shorter_membership_list_is_questioned_whoever_has_the_role() {
+    let rig = Rig::new(builders([])).await;
+    rig.link(1, "m-1", true).await;
+    rig.join(1, &[]);
+    for id in 100..200 {
+        rig.membership(&format!("m-{id}"));
+    }
+    rig.tick().await;
+    for id in 100..200 {
+        rig.lapse(&format!("m-{id}"));
+    }
+    rig.next_day().await;
+    let alert = rig.notices().pop().unwrap();
+    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
 }
 
 // Registration.

@@ -45,6 +45,8 @@ const ROLE_CHECK_EVERY: i64 = 60 * 60;
 const DAY: i64 = 24 * 60 * 60;
 const REVIEW_EVERY: i64 = DAY;
 const REVIEW_RETRY: i64 = 60 * 60;
+/// Sooner after an officer confirmed a list, because that counts for an hour.
+const CONFIRMED_RETRY: i64 = 10 * 60;
 /// Questions to officers sent in one tick, so that a long list does not flood the channel.
 const POSTS: i64 = 5;
 /// Role changes in one message, which can hold 2000 characters.
@@ -311,11 +313,14 @@ impl Roles {
                 List::Members => self.review_members(context).await?,
                 List::Launchpad => self.review_launchpad(context).await?,
             };
-            let checked = if done {
-                now
+            let next = if done {
+                REVIEW_EVERY
+            } else if state::is_confirmed(&context.store, list, now).await? {
+                CONFIRMED_RETRY
             } else {
-                now - REVIEW_EVERY + REVIEW_RETRY
+                REVIEW_RETRY
             };
+            let checked = now - REVIEW_EVERY + next;
             state::set_numbers(&context.store, vec![(name, checked)]).await?;
         }
         Ok(())
