@@ -9,13 +9,12 @@ mod words;
 
 pub use limits::{ALL_PER_DAY, PER_DAY, PER_HOUR};
 
-use super::{Context, Feature, Incoming, Registry};
+use super::{Context, Feature, Incoming, Mention, Registry};
 use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
 use knowledge::{Entry, Knowledge, Lookup};
 use limits::Claim;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use twilight_model::{
-    channel::Message,
     gateway::Intents,
     id::{Id, marker::ChannelMarker},
 };
@@ -86,20 +85,20 @@ pub struct Mentions {
 }
 
 impl Mentions {
-    async fn answer(&self, message: &Message, context: &Context) -> Result<(), Failure> {
-        if !self.channels.contains(&message.channel_id) {
+    async fn answer(&self, mention: &Mention, context: &Context) -> Result<(), Failure> {
+        if !self.channels.contains(&mention.channel) {
             return Ok(());
         }
-        let reply = match limits::claim(&context.store, message, context.clock.now()).await? {
+        let reply = match limits::claim(&context.store, mention, context.clock.now()).await? {
             Claim::Ignore => return Ok(()),
             Claim::Refuse => &self.knowledge.too_many,
-            Claim::Answer => self.choose(message, context).await,
+            Claim::Answer => self.choose(mention, context).await,
         };
         let reply = Outgoing {
             text: reply.answer.clone(),
             components: Vec::new(),
         };
-        let (channel, reply_to) = (message.channel_id, Some(message.id));
+        let (channel, reply_to) = (mention.channel, Some(mention.message));
         let sent = context.outbound.post(channel, reply_to, &reply).await?;
         tracing::info!(?sent, "answered a mention");
         Ok(())
@@ -107,13 +106,13 @@ impl Mentions {
 
     /// Picks one of the officers' texts. The logs give its line in the file, and nothing about
     /// who asked or what they wrote.
-    async fn choose(&self, message: &Message, context: &Context) -> &Entry {
-        let mut found = self.knowledge.look_up(&message.content);
+    async fn choose(&self, mention: &Mention, context: &Context) -> &Entry {
+        let mut found = self.knowledge.look_up(&mention.text);
         if matches!(found, Lookup::NeedsTopic) && self.read_earlier {
-            let history = context.history.before(message.channel_id, message.id);
+            let history = context.history.before(mention.channel, mention.message);
             match history.await {
                 Ok(earlier) => {
-                    found = self.knowledge.look_up_after(&message.content, &earlier);
+                    found = self.knowledge.look_up_after(&mention.text, &earlier);
                 }
                 Err(error) => tracing::warn!("earlier messages could not be read: {error}"),
             }
@@ -150,7 +149,7 @@ impl Feature for Mentions {
     ) -> Boxed<'a, Result<(), Failure>> {
         Box::pin(async move {
             match incoming {
-                Incoming::Mention(message) => self.answer(&message, context).await,
+                Incoming::Mention(mention) => self.answer(&mention, context).await,
                 _ => Ok(()),
             }
         })

@@ -3,14 +3,13 @@
 use public_server_bot::{
     error::SendError,
     features::{
-        Feature as _, Incoming,
+        Feature as _, Incoming, Mention,
         mentions::{ALL_PER_DAY, Mentions, PER_DAY, PER_HOUR, knowledge::Knowledge},
     },
     outbound::Outgoing,
     store::Store,
-    testing::{BOT, CHANNEL, Effect, Fakes, PERSON, payloads::message},
+    testing::{BOT, CHANNEL, Effect, Fakes, PERSON, payloads},
 };
-use serde_json::json;
 use std::sync::Arc;
 use twilight_model::id::Id;
 
@@ -53,11 +52,17 @@ fn feature(read_earlier: bool) -> Mentions {
     }
 }
 
+fn mention_in(channel: u64, id: u64, person: u64, text: &str) -> Incoming {
+    Incoming::Mention(Arc::new(Mention {
+        message: Id::new(id),
+        channel: Id::new(channel),
+        author: Id::new(person),
+        text: format!("<@{BOT}> {text}"),
+    }))
+}
+
 fn mention(id: u64, person: u64, text: &str) -> Incoming {
-    let mut mention = message(&format!("<@{BOT}> {text}"), &[BOT]);
-    mention["id"] = json!(id.to_string());
-    mention["author"]["id"] = json!(person.to_string());
-    Incoming::Mention(Arc::new(serde_json::from_value(mention).unwrap()))
+    mention_in(CHANNEL, id, person, text)
 }
 
 /// The texts sent so far.
@@ -174,10 +179,8 @@ async fn a_draft_is_never_sent() {
 #[tokio::test]
 async fn other_channels_and_events_do_nothing() {
     let fakes = Fakes::new();
-    let mut elsewhere = message("<@100> when does alpha start?", &[BOT]);
-    elsewhere["channel_id"] = json!("301");
-    let elsewhere = Incoming::Mention(Arc::new(serde_json::from_value(elsewhere).unwrap()));
-    let button = public_server_bot::testing::payloads::button("mentions:x", true);
+    let elsewhere = mention_in(301, 500, PERSON, "when does alpha start?");
+    let button = payloads::button("mentions:x", true);
     for incoming in [elsewhere, Incoming::Interaction(Arc::new(button))] {
         feature(true)
             .handle(incoming, &fakes.context)

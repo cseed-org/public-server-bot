@@ -1,8 +1,10 @@
 //! How many mentions get an answer. The counts are in the database, so they survive restarts.
 
-use crate::store::{Store, StoreError};
+use crate::{
+    features::Mention,
+    store::{Store, StoreError},
+};
 use rusqlite::{Connection, OptionalExtension as _, params};
-use twilight_model::channel::Message;
 
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
@@ -23,9 +25,9 @@ pub(super) enum Claim {
 }
 
 /// Decides about a mention, and counts it before anything is sent.
-pub(super) async fn claim(store: &Store, message: &Message, now: i64) -> Result<Claim, StoreError> {
-    let message_id = message.id.get().cast_signed();
-    let person = message.author.id.get().cast_signed();
+pub(super) async fn claim(store: &Store, mention: &Mention, now: i64) -> Result<Claim, StoreError> {
+    let message_id = mention.message.get().cast_signed();
+    let person = mention.author.get().cast_signed();
     store
         .call(move |db| decide(db, message_id, person, now))
         .await
