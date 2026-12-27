@@ -2734,6 +2734,7 @@ async fn nothing_is_lost_while_notices_are_held_back() {
         SendError::Refused("synthetic").into()
     ))));
     let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+    channel.note_connection(true);
     let channel = Arc::new(channel);
     let outbound = rig.fakes.context.outbound.clone();
     rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
@@ -2969,8 +2970,10 @@ async fn nothing_is_deleted_from_a_damaged_database() {
     };
 
     let press = officer(&format!("forget:{PERSON}"));
-    rig.press(&press).await.unwrap_err();
-    assert_eq!(rig.last_edit().text, messages::FAILED);
+    let error = rig.press(&press).await.unwrap_err();
+    // Alerts to officers quote it.
+    assert_eq!(error.0, "the database is damaged and needs a repair");
+    assert_eq!(rig.last_edit().text, messages::NOT_DELETED);
     assert_eq!(left().await.unwrap(), 2);
     assert_eq!(store.problem().await, Some("its file is damaged"));
 
@@ -2992,6 +2995,7 @@ async fn the_summary_says_why_notices_are_held_back() {
     };
     let privacy = Arc::new(Privacy(Mutex::new(viewers(1))));
     let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+    channel.note_connection(true);
     let channel = Arc::new(channel);
     let outbound = rig.fakes.context.outbound.clone();
     rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
@@ -3033,7 +3037,7 @@ async fn the_summary_says_why_notices_are_held_back() {
 }
 
 #[tokio::test]
-async fn a_second_press_keeps_the_answer_to_the_first() {
+async fn another_press_never_replaces_the_first_answer() {
     let mut rig = Rig::new(builders([])).await;
     rig.join(PERSON, &[]);
     // Discord posts the question twice, and the bot knows only where the second one is.
@@ -3042,28 +3046,62 @@ async fn a_second_press_keeps_the_answer_to_the_first() {
     rig.press(&ask).await.unwrap();
     quirks.set(Fault::EditRefused);
     rig.minutes(10).await;
+    let press = officer(&format!("forget:{PERSON}"));
     let edits = || {
         let effects = rig.fakes.world.effects().into_iter();
         effects
-            .filter(|effect| matches!(effect, Effect::Edit(_)))
-            .count()
+            .filter_map(|effect| match effect {
+                Effect::Edit(message) => Some(message.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
-    let before = edits();
-    let press = officer(&format!("forget:{PERSON}"));
-    let (first, second) = tokio::join!(rig.press(&press), rig.press(&press));
-    first.and(second).unwrap();
     rig.press(&press).await.unwrap();
-    assert_eq!(edits() - before, 2, "the answer, and then the links");
-    let answer = rig.last_edit().text;
+    let replaces = InteractionResponseType::DeferredUpdateMessage;
+    assert_eq!(rig.last_response().0, replaces);
+    let answer = edits().pop().unwrap();
     for text in ["Search <#", "delete them by hand", "/channels/"] {
         assert!(answer.contains(text), "{answer}");
     }
 
-    // A new question gets an answer of its own.
+    // Every other press gets a private message of its own, whether it finds nothing, finds
+    // something new, or fails.
+    let own = InteractionResponseType::DeferredChannelMessageWithSource;
+    for expected in ["Deleted 0 ", "Search <#", messages::FAILED] {
+        if expected == "Search <#" {
+            quirks.set(Fault::AnswerLost);
+            let ask = press_by(PERSON, &[], "help:asked");
+            rig.press(&ask).await.unwrap();
+        }
+        let fails = expected == messages::FAILED;
+        if fails {
+            rig.sql(|db| db.execute_batch(CANNOT_SAVE)).await;
+        }
+        let before = edits().len();
+        assert_eq!(rig.press(&press).await.is_err(), fails);
+        let (kind, _, private) = rig.last_response();
+        assert_eq!((kind, private), (own, true), "{expected}");
+        let answers = edits().split_off(before);
+        assert!(answers[0].contains(expected), "{answers:?}");
+    }
+    rig.sql(|db| db.execute_batch("PRAGMA query_only = 0"))
+        .await;
+
+    // Two presses at once.
     let mut again = press;
     again.message.as_mut().unwrap().id = Id::new(501);
-    rig.press(&again).await.unwrap();
-    assert!(rig.last_edit().text.starts_with("Deleted 0 "));
+    let before = rig.fakes.world.effects().len();
+    let (first, second) = tokio::join!(rig.press(&again), rig.press(&again));
+    first.and(second).unwrap();
+    let effects = rig.fakes.world.effects().split_off(before);
+    let kinds: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Response(response) => Some(response.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [replaces, own]);
 }
 
 /// Discord gives up on a press after 3 seconds, and taking turns can take longer.
@@ -3112,6 +3150,7 @@ async fn holding_back_does_not_forget_earlier_tries() {
         let quirks = quirks(&mut rig, Fault::AnswerLost);
         let privacy = Arc::new(Privacy(Mutex::new(Ok(()))));
         let channel = OfficerChannel::new(Id::new(CHANNEL), Audience::default(), privacy.clone());
+        channel.note_connection(true);
         let channel = Arc::new(channel);
         let outbound = rig.fakes.context.outbound.clone();
         rig.fakes.context.outbound = outbound.with_officer_channel(channel.clone());
