@@ -9,7 +9,11 @@ use crate::{
 };
 use rusqlite::params;
 use secrecy::SecretString;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use twilight_model::{
     application::interaction::Interaction,
     channel::message::Component,
@@ -17,7 +21,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{RoleMarker, UserMarker},
+        marker::{MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -100,7 +104,17 @@ pub trait RoleChanges: Send + Sync {
 }
 
 pub trait OfficerNotices: Send + Sync {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
+    /// Returns the new message's ID.
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>>;
+    /// Replaces an earlier notice.
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>>;
 }
 
 /// Which memberships still exist.
@@ -248,8 +262,37 @@ impl Outbound {
     }
 
     pub async fn officer_notice(&self, message: &Outgoing) -> Result<Sent, SendError> {
-        self.send("an officer notice", || {
-            self.senders.officers.notify(message)
+        Ok(match self.officer_question(message).await? {
+            Some(_) => Sent::Yes,
+            None => Sent::Practice,
+        })
+    }
+
+    /// An officer notice that may have to be changed later. Returns its ID, or `None` in
+    /// practice mode.
+    pub async fn officer_question(
+        &self,
+        message: &Outgoing,
+    ) -> Result<Option<Id<MessageMarker>>, SendError> {
+        let id = OnceLock::new();
+        let _ = self
+            .send("an officer notice", || {
+                Box::pin(async {
+                    let _ = id.set(self.senders.officers.notify(message).await?);
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok(id.into_inner())
+    }
+
+    pub async fn edit_officer_notice(
+        &self,
+        notice: Id<MessageMarker>,
+        message: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        self.send("a change to an officer notice", || {
+            self.senders.officers.edit(notice, message)
         })
         .await
     }

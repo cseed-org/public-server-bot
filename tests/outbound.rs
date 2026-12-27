@@ -65,6 +65,11 @@ async fn practice_mode_changes_nothing_outside() {
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Practice));
+    assert_eq!(outbound.officer_question(&note()).await, Ok(None));
+    assert_eq!(
+        outbound.edit_officer_notice(Id::new(500), &note()).await,
+        Ok(Sent::Practice)
+    );
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Practice));
     // Reading is allowed, so officers hear about a wrong role before practice mode ends.
     assert_eq!(outbound.check_role(CHANGE.role).await, Ok(()));
@@ -121,11 +126,15 @@ async fn messages_go_out_without_pings() {
             json!({"id": "301", "type": 1}),
         ),
         ("POST /api/v10/channels/", 200, message("", &[])),
+        ("PATCH /api/v10/channels/", 200, message("", &[])),
     ])
     .await;
     let rest = rest(&server);
     rest.send(Id::new(PERSON), &note()).await.unwrap();
-    rest.notify(&note()).await.unwrap();
+    assert_eq!(rest.notify(&note()).await, Ok(Id::new(500)));
+    OfficerNotices::edit(&rest, Id::new(500), &note())
+        .await
+        .unwrap();
     let requests = server.requests();
     let lines: Vec<_> = requests
         .iter()
@@ -137,6 +146,7 @@ async fn messages_go_out_without_pings() {
             "POST /api/v10/users/@me/channels",
             "POST /api/v10/channels/301/messages",
             "POST /api/v10/channels/300/messages",
+            "PATCH /api/v10/channels/300/messages/500",
         ]
     );
     for request in &requests[1..] {
@@ -343,7 +353,7 @@ async fn interactions_are_answered() {
         data: None,
     };
     rest.respond(&press, &response).await.unwrap();
-    rest.edit(&press, &note()).await.unwrap();
+    InteractionReplies::edit(&rest, &press, &note()).await.unwrap();
     let requests = server.requests();
     assert!(requests[0].line.contains("/interactions/700/"));
     assert!(requests[1].line.contains("/webhooks/101/"));

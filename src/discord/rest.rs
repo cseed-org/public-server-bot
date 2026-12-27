@@ -19,7 +19,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -105,14 +105,22 @@ impl Rest {
             .map_err(|error| send_error(&error))
     }
 
-    async fn post(&self, to: Id<ChannelMarker>, message: &Outgoing) -> Result<(), SendError> {
-        self.client
+    async fn post(
+        &self,
+        to: Id<ChannelMarker>,
+        message: &Outgoing,
+    ) -> Result<Id<MessageMarker>, SendError> {
+        let sent = self
+            .client
             .create_message(to)
             .content(&message.text)
             .components(&message.components)
             .await
             .map_err(|error| send_error(&error))?;
-        Ok(())
+            .model()
+            .await
+            .map_err(|_| UNREADABLE)?;
+        Ok(sent.id)
     }
 
     /// The bot's own ID, which never changes.
@@ -216,18 +224,38 @@ impl DirectMessages for Rest {
                 .model()
                 .await
                 .map_err(|_| UNREADABLE)?;
-            self.post(channel.id, message).await
+            self.post(channel.id, message).await.map(drop)
         })
     }
 }
 
+const NO_CHANNEL: SendError = SendError::Refused("the officer channel is not set up");
+
 impl OfficerNotices for Rest {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
-            let channel = self
-                .officer_channel
-                .ok_or(SendError::Refused("the officer channel is not set up"))?;
+            let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
             self.post(channel, message).await
+        })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
+            self.client
+                .update_message(channel, notice)
+                .content(Some(&message.text))
+                .components(Some(&message.components))
+                .await
+                .map(drop)
+                .map_err(|error| send_error(&error))
         })
     }
 }

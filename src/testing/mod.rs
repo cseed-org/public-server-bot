@@ -36,7 +36,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
     id::{
         Id,
-        marker::{RoleMarker, UserMarker},
+        marker::{MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -97,6 +97,7 @@ pub enum Effect {
     },
     Role(RoleChange),
     OfficerNotice(Outgoing),
+    OfficerEdit(Id<MessageMarker>, Outgoing),
     Response(Box<InteractionResponse>),
     Edit(Outgoing),
 }
@@ -173,8 +174,22 @@ impl RoleChanges for FakeWorld {
 }
 
 impl OfficerNotices for FakeWorld {
-    fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
-        self.record(Effect::OfficerNotice(message.clone()))
+    fn notify<'a>(
+        &'a self,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
+        let sent = self.record(Effect::OfficerNotice(message.clone()));
+        // Its place among all effects, so that every message has its own ID.
+        let id = Id::new(self.effects.lock().unwrap().len().max(1) as u64);
+        Box::pin(async move { sent.await.map(|()| id) })
+    }
+
+    fn edit<'a>(
+        &'a self,
+        notice: Id<MessageMarker>,
+        message: &'a Outgoing,
+    ) -> Boxed<'a, Result<(), SendError>> {
+        self.record(Effect::OfficerEdit(notice, message.clone()))
     }
 }
 
