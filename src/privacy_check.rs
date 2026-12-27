@@ -124,13 +124,19 @@ fn may_always_read(message: &Message, bot: Id<UserMarker>) -> bool {
     message.author.id == bot || message.mentions.iter().any(|mention| mention.id == bot)
 }
 
-/// Everything that the Message Content setting covers. It does not cover stickers.
+/// Everything that the Message Content setting covers. It does not cover stickers. The text of
+/// these two notices is only the name of a thread or channel, which the bot may know.
 fn has_content(message: &Message) -> bool {
-    !message.content.is_empty()
-        || !message.embeds.is_empty()
-        || !message.attachments.is_empty()
-        || !message.components.is_empty()
-        || message.poll.is_some()
+    let name_only = matches!(
+        message.kind,
+        MessageType::ThreadCreated | MessageType::ChannelNameChange
+    );
+    !name_only
+        && (!message.content.is_empty()
+            || !message.embeds.is_empty()
+            || !message.attachments.is_empty()
+            || !message.components.is_empty()
+            || message.poll.is_some())
 }
 
 /// Whether the message, or one inside it, carries content that the bot may not read anyway.
