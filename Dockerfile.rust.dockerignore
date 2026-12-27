@@ -3,3 +3,4 @@
 !Cargo.lock
 !migrations
 !src
+!knowledge/cseed.md

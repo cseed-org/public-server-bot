@@ -1,0 +1,93 @@
+# Written before the buttons were built, by an agent that had not seen the answers. Do not tune the bot on these.
+
+= What is cseed?
+hey just got added to this server by a friend, what is this club about exactly
+
+= What programs does cseed have?
+so whats all the stuff you guys run during the year?
+
+= How do I join cseed?
+hii i wanna be a member, where do i sign up
+
+= Who can join cseed?
+im a bio major at bothell and have never coded, am i still allowed in the club
+is this only for cs ppl
+
+= What is buildspace?
+everyone keeps mentioning buildspace, can someone explain
+
+= When does buildspace run?
+is there gonna be a buildspace in winter quarter or do i have to wait
+which quarters is buildspace offered
+
+= How do I apply to buildspace?
+where's the buildspace application? cant find it anywhere
+
+= Who can apply to buildspace?
+can freshmen get into buildspace or is it more for upperclassmen
+
+= Do I need an idea for buildspace?
+i really want to do buildspace but i have no clue what i'd make, is that a problem
+
+= Can I do buildspace alone or in a group?
+me and my roommate want to work on the same thing for buildspace, is that ok?
+
+= Do I have to come to every buildspace session?
+what happens if i miss a week of buildspace bc of midterms
+
+= How long is buildspace?
+how many weeks is the buildspace commitment
+
+= How competitive is buildspace?
+do most people who apply to buildspace get in? kinda nervous lol
+
+= What do buildspace mentors do?
+if i get stuck on a bug during buildspace is there somebody who can help me
+
+= What can I build in buildspace?
+does a buildspace project have to be an app or could i do like hardware or a game
+
+= What is buildHER?
+whats buildher
+
+= Who is buildHER for?
+hi! im nonbinary, would i be welcome at buildHER?
+
+= What is launchpad?
+saw launchpad on a poster in the hub, what do you actually do in it
+
+= When does launchpad run?
+when do launchpad apps open
+
+= What are saturdays?
+wait what is the saturdays thing, is it a class or just hanging out
+
+= When are saturdays?
+what time should i show up on saturday
+how late does saturdays go til
+
+= Where are saturdays?
+whats the adress for the saturday build session
+
+= How do I sign up for saturdays?
+do i need to rsvp for saturdays or can i just walk in with my laptop
+
+= Where can I follow cseed?
+do yall have an insta
+
+= I never got the confirmation email
+filled out the form like an hour ago and nothing showed up in my inbox??
+
+= none
+i submitted my buildspace application last week, did i get accepted
+is there free parking near foundations
+can i get course credit for doing buildspace
+will there be food this saturday
+how much does the club spend on events every year
+when does the husky robotics team have tryouts
+anyone know a good place to study on campus thats open late
+is cse 332 harder than 331
+how do i center a div
+what do i do if my laptop charger died, does the library lend them out
+good morning everyone hope finals went ok
+lol thanks bot ur the best

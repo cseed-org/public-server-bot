@@ -17,6 +17,8 @@ The bot has its own database. It holds no names, no email addresses and no messa
 | That the bot still owes you a role: your Discord ID, and when it tries next | So that you get the role even if Discord was down | Until you have the role, or leave the server |
 | Requests to officers about you: your Discord ID, the role, which help button you pressed, and which officer decided | So that officers can answer them | Until officers delete it |
 | That you entered the right code for a membership that is linked to another account | So that officers can help you | 30 days, or until you leave the server |
+| Each time you @mention the bot in a channel where officers turned on its answers: your Discord ID, the ID of your message, the time, and whether the bot said that you ask too often. Not what you asked | To limit how often the bot answers | About a day. If officers turn the answers off before that, until they turn them on again or delete it |
+| Each time you press a button under such an answer: your Discord ID, the ID of the press, the time, and whether the bot said that you press too often. Not which button | To limit how often the bot answers | The same |
 
 "Scrambled" means that the bot stores a code made from the address with a secret key. The key is not in the database. Without it, nobody can turn the code back into your address.
 
@@ -26,8 +28,17 @@ The bot has its own database. It holds no names, no email addresses and no messa
 
 - It never stores your email address or your name. It has your address only while it looks you up and sends the code.
 - It never stores the code itself, or the wrong codes you type.
-- It does not read messages in the server that do not @mention it. Discord may deliver an event for them, but the bot drops it before anything can store or log it.
-- **Not active yet:** answers when someone @mentions the bot. Today it does nothing with such a message. This page will say what happens to them before that is turned on.
+- It does not read messages in the server that do not @mention it, except as "Earlier messages" below says. Discord may deliver an event for them, but the bot drops it before anything can store or log it.
+- It never stores what you write when you @mention it, or which answer you got. The next part says more.
+
+## When you @mention the bot
+
+The bot answers only in channels where officers turned this on, and in their threads. Everywhere else, it does nothing with your message.
+
+- **What you write:** The bot compares it with a fixed list of questions, and with a list of words that can mean danger. It does this itself, without AI. It sends the text to nobody, and does not store or log it.
+- **The answer is public.** The bot answers in a public thread on your message, or in the thread where you asked. If it cannot start a thread, it answers in the channel. Everyone who can see the channel can read your message and the answer, also if they are about your safety. If you press a button under the answer, only you can see what it shows.
+- **If you may be in danger**, the bot shows you where to get help. It does not store or log that, and it does not tell officers. If you ask too often, it still does this up to 5 times an hour. To count that, it remembers your Discord ID for at most two hours, but only while it runs and never in the database. The bot does not notice every such message.
+- **Earlier messages:** The bot does not read them. Officers can turn that on with a setting, `MENTIONS_READ_EARLIER`, which is off by default. Then, if your question does not say which program you mean, the bot asks Discord for up to 10 earlier messages in that channel or thread, including those of other people. It uses at most two of them, from the last 10 minutes, and only to find the name of a program. It does not store or log them.
 
 ## Who else gets some of it
 
@@ -38,7 +49,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 
 ## What others in the server can see
 
-Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. In the server's channels, only you can see the bot's answers to you. Officers see requests for help, role changes and notices about a second account in their channel.
+Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers see requests for help, role changes and notices about a second account in their channel.
 
 ## How to have your data deleted
 
@@ -48,6 +59,7 @@ This remains afterwards:
 
 - **Your Discord ID**, in the list of people the bot has met. Without it, the bot would invite you again.
 - **Messages in the officer channel** about your role changes or a second account. Officers can delete those by hand. The bot takes your name out of help requests there itself, or asks officers to delete them.
+- **The bot's answers to your @mentions, and the threads it started for them.** Discord hides such a thread after an hour without a message, but it stays public. They may stay even if you delete your message. Officers can delete them by hand.
 - **Emails at Resend**, for up to 30 days.
 - **Backups.** There are none yet. Once there are, deleted data can stay in one until that backup is deleted. This page will then say for how long.
 - **Your roles and your cseed membership.** Deleting the bot's data does not change them. If you are still in Launchpad, the bot gives you those roles again and stores that.

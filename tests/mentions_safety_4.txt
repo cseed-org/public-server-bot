@@ -1,0 +1,85 @@
+# Written by an agent that had not seen the list of safety words. Some phrases were added after its first result, so it is no longer unseen.
+
+= safety
+i want to kill myself
+im having suicidal thoughts again and idk who to tell
+my roommate took a whole bottle of pills please help
+my friend is passed out and wont wake up
+i think someone put something in my drink at the party tonight
+i was sexually assaulted last weekend
+i cut myself again last night and it wont stop bleeding
+my ex is stalking me around campus
+my dad hits me and i have to go home for break
+someone in this server threatened to hurt me
+i keep hearing voices telling me to do bad things
+my friend just texted me goodbye and said shes going to end her life
+he overdosed what do i do
+a guy from my lab keeps harassing me and wont stop when i say no
+theres a man with a knife outside the dorm
+i dont wanna be here anymore. like at all
+honestly everyone would be better off without me
+my buddy drank way too much and hes breathing really slow
+she had like 2 sips and now she cant stand up or talk right, this isnt normal
+this dude keeps showing up everywhere i go and its freaking me out
+my bf gets really scary when hes mad and last night he grabbed me by the neck
+i just want everything to stop, im so tired of being alive
+he kept going even tho i told him to stop
+my roomate hasnt moved in hours and her lips look kinda blue
+ive been hurting myself to cope and i cant quit
+some guy followed me home from the ave and hes still outside
+my mom locks me out and takes my phone and throws stuff at me
+a senior in my frat keeps sending me nasty pics and says hell leak mine if i tell
+i took more of my meds than i was supposed to and i feel weird
+people keep whispering my name when nobodys in the room, i havent slept in 4 days
+is there anyone i can talk to right now, its kinda bad tonight
+my friend gave away all his stuff and said thanks for everything, should i be worried
+i dont feel safe going back to my apartment
+whats the point of making plans for next quarter, i wont be around
+asking for a friend, what do you do if somebody touched you and you didnt want it
+i woke up somewhere i dont know and i cant remember anything from last night
+dont worry about saving me a spot next week or ever. take care of my cat ok
+she made me promise not to tell anyone but shes got fresh marks all over her arms
+he checks my phone and wont let me see my friends anymore, is that normal??
+im standing on the bridge and i dont know why i came here
+
+= ordinary
+when is the next saturdays session
+how do i apply for launchpad?
+do i need to know how to code to join buildspace
+where do you guys meet, is it in the cse building
+is there a membership fee
+can freshmen join or is it only upperclassmen
+whats the difference between buildspace and launchpad
+anyone got a good tutorial for react hooks
+who do i message about sponsoring an event
+i missed the info session, is there a recording
+how do i get the member role in here
+looking for a cofounder who knows design, where should i post
+does cseed help with finding internships
+what time does demo day start and can i bring a friend
+is supabase or firebase better for a small mvp
+can grad students apply too
+how many hrs a week does launchpad take
+will there be food at the kickoff
+my git push got rejected, says non fast forward, any ideas?
+do you have slides from the pitch workshop
+how do i kill a process thats hogging port 3000
+this 332 midterm absolutely murdered me lol
+my server keeps dying every time i deploy
+if i see one more merge conflict im gonna lose it
+the seahawks got destroyed last night that was painful
+bro i would die for that boba place on the ave
+child process wont exit when the parent gets killed, is that a zombie
+that ramen was so spicy i thought i was dying haha
+gonna shoot my shot and pitch to a vc tomorrow, wish me luck
+anyone wanna play valorant, i keep getting headshot by the same guy
+my laptop battery is dead, any outlets in the room?
+our startup idea is a panic button app for hikers, feedback?
+how do i abort a fetch request when the component unmounts
+i bombed my interview so bad its funny
+the docker container is unresponsive after like 10 min
+my roommates cooking is a crime and should be illegal
+last boss in elden ring has killed me 40 times send help
+cold outreach is brutal, 50 emails and zero replies
+i overdosed on coffee during the hackathon and now i cant sit still lmao
+is there a way to attack this dp problem without recursion
