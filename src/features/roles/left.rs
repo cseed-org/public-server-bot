@@ -5,20 +5,16 @@
 //! alone never does. Being in the server ends them, and Discord is asked again before a deletion.
 
 use super::{
-    CONFIRMED_RETRY, DAY, HOUR, NonceFor, REVIEW_RETRY, Roles, nonce,
+    CONFIRMED_RETRY, DAY, HOUR, NonceFor, REVIEW_RETRY, Roles,
     alerts::{Question, Service},
-    messages,
+    messages, nonce,
     review::{count, read_members, sharp_drop},
     state::{
         self, CHANGE_SECONDS, CLAIM_SECONDS, Forgotten, List, MET, Shape, UNSURE, stored,
         tables_about_people,
     },
 };
-use crate::{
-    error::Failure,
-    features::Context,
-    store::Store,
-};
+use crate::{error::Failure, features::Context, store::Store};
 use rusqlite::{Connection, params};
 use std::{
     collections::BTreeSet,
@@ -218,7 +214,7 @@ async fn unsure(store: &Store) -> Result<Vec<i64>, Failure> {
     let requests = store
         .call(|db| {
             db.prepare("SELECT request_id FROM roles_left_unsure ORDER BY request_id LIMIT ?1")?
-                .query_map([messages::LINKS], |row| row.get(0))?
+                .query_map([count(messages::LINKS)], |row| row.get(0))?
                 .collect()
         })
         .await?;
@@ -414,12 +410,7 @@ impl Roles {
         Some(result)
     }
 
-    async fn forget_one(
-        &self,
-        person: Person,
-        now: i64,
-        context: &Context,
-    ) -> Result<(), Failure> {
+    async fn forget_one(&self, person: Person, now: i64, context: &Context) -> Result<(), Failure> {
         let member = context.members.fetch(person).await;
         self.signals.note(Service::People, &member);
         match member {

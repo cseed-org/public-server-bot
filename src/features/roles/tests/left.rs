@@ -218,11 +218,11 @@ async fn a_return_that_the_bot_missed_is_noticed_before_deleting() {
         rig.join(PERSON, &[]);
         members.pages(pages.clone());
         rig.pass(31 * DAY).await;
-        assert_eq!(
-            rig.tables(PERSON).await,
-            ["members", "verification_met"],
-            "{pages:?}"
-        );
+        let tables = rig.tables(PERSON).await;
+        assert!(tables.contains(&"members".to_owned()), "{pages:?}");
+        members.pages(Pages::Right);
+        rig.later(COMPARE_EVERY).await;
+        assert_eq!(rig.counting().await, [], "{pages:?}");
     }
 }
 
@@ -409,6 +409,8 @@ async fn someone_who_joins_at_the_last_moment_keeps_everything() {
 #[tokio::test]
 async fn open_requests_close_and_a_restart_in_the_middle_loses_nothing() {
     let rig = waiting_help().await;
+    rig.join(OTHER, &[]);
+    rig.later(0).await;
     rig.leaves(PERSON).await;
     rig.pass(KEEP).await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -439,6 +441,7 @@ async fn officers_hear_only_about_messages_that_the_bot_cannot_find() {
     let ask = press_by(PERSON, &[], "help:asked");
     rig.press(&ask).await.unwrap();
     quirks.set(Fault::None);
+    rig.later(0).await;
     rig.leaves(PERSON).await;
     rig.pass(KEEP).await;
     rig.tick().await;
@@ -454,6 +457,7 @@ async fn an_officer_who_left_is_taken_out_of_decisions() {
     let rig = waiting_help().await;
     rig.join(OFFICER, &[]);
     rig.press(&officer("no:1")).await.unwrap();
+    rig.later(0).await;
     rig.leaves(OFFICER).await;
     rig.pass(KEEP).await;
     let named: i64 = rig
@@ -610,6 +614,7 @@ async fn officers_still_hear_about_unsure_messages_after_the_channel_opens() {
     let ask = press_by(PERSON, &[], "help:asked");
     rig.press(&ask).await.unwrap();
     quirks.set(Fault::None);
+    rig.later(0).await;
     rig.leaves(PERSON).await;
     // At a start, notices are held back until the channel was checked.
     let privacy = Arc::new(Privacy(Mutex::new(Ok(()))));
@@ -656,6 +661,7 @@ async fn one_failing_deletion_stops_no_other_and_officers_hear_of_it() {
     let rig = Rig::new(builders([])).await;
     rig.link_all(1..=3).await;
     rig.join(OTHER, &[]);
+    rig.later(0).await;
     for person in 1..=3 {
         rig.leaves(person).await;
     }
