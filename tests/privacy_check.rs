@@ -5,12 +5,12 @@ use public_server_bot::{
         gateway::FakeGateway,
         http::FakeHttp,
         payloads::{application, message, user},
-        until,
     },
 };
 use serde_json::{Value, json};
 use std::future::pending;
 use std::{collections::HashMap, io::Write as _};
+use tokio::sync::Notify;
 use tracing::Level;
 use twilight_model::id::Id;
 
@@ -44,6 +44,7 @@ async fn report(live: &[Value], history: &[Value]) -> Report {
     ])
     .await;
     let check = check(&server, &http);
+    let all_read = Notify::new();
     let discord = async {
         let (mut connection, identify) = server.accept_ready().await;
         // GUILDS and GUILD_MESSAGES, without MESSAGE_CONTENT.
@@ -52,14 +53,11 @@ async fn report(live: &[Value], history: &[Value]) -> Report {
             let event = event.clone();
             connection.dispatch(sequence, "MESSAGE_CREATE", event).await;
         }
-        // Sent last, and unreadable, so it is skipped with a warning.
-        connection
-            .dispatch(100, "MESSAGE_CREATE", json!({"content": PRIVATE}))
-            .await;
+        connection.synced(1 + live.len() as u64).await;
+        all_read.notify_one();
         connection.closed().await
     };
-    let watched = until(|| logs.text().contains("could not be read"));
-    let (report, closed) = tokio::join!(privacy_check::run(&check, watched), discord);
+    let (report, closed) = tokio::join!(privacy_check::run(&check, all_read.notified()), discord);
     assert_eq!(closed, Some(1000));
     let report = report.unwrap();
     let text = format!("{report} {}", logs.text());
@@ -91,6 +89,7 @@ async fn hidden_text_is_proven_by_the_history() {
         report,
         Report {
             setting_on: true,
+            unreadable: 0,
             compared: 2,
             history: 1,
             live: tally(1, 0),
@@ -296,4 +295,83 @@ async fn stickers_prove_nothing() {
     assert!(text.contains("\nlive_content_received: no"), "{text}");
     let alone = report(&[with_sticker("")], &[with_sticker("")]).await;
     assert!(alone.to_string().ends_with("conclusive: false"));
+}
+
+/// An ordinary message whose text was hidden, live and in the history. Alone, it proves a "no".
+fn hidden() -> (Value, Value) {
+    let live = with(message("", &[]), 9, &[]);
+    (live, with(message(PRIVATE, &[]), 9, &[]))
+}
+
+#[tokio::test]
+async fn an_unreadable_event_makes_a_no_inconclusive() {
+    let (live, past) = hidden();
+    let unreadable = json!({"content": PRIVATE});
+    let text = report(&[live, unreadable.clone()], &[past])
+        .await
+        .to_string();
+    assert!(text.contains("\nunreadable_live_events: 1\n"), "{text}");
+    assert!(text.ends_with("conclusive: false"), "{text}");
+
+    // Text that arrived is still proof.
+    let seen = with(message(PRIVATE, &[]), 1, &[]);
+    let text = report(&[seen, unreadable], &[]).await.to_string();
+    assert!(text.contains("\nlive_content_received: yes"), "{text}");
+    assert!(text.ends_with("conclusive: true"), "{text}");
+}
+
+#[tokio::test]
+async fn unusual_ways_for_text_to_arrive_are_noticed() {
+    let (live, past) = hidden();
+    let snapshots = json!([{"message": message(PRIVATE, &[])}]);
+    let forward = with(message("", &[]), 1, &[("message_snapshots", snapshots)]);
+    let reference = json!({"message_id": "1", "channel_id": "300"});
+    let reply_to_forward = [
+        ("type", json!(19)),
+        ("message_reference", reference.clone()),
+        ("referenced_message", forward.clone()),
+    ];
+    let thread_starter = [
+        ("type", json!(21)),
+        ("message_reference", reference),
+        ("referenced_message", message(PRIVATE, &[])),
+    ];
+    for unusual in [
+        with(message("", &[]), 2, &reply_to_forward),
+        with(message("", &[]), 2, &thread_starter),
+        // A slash command's answer, and AutoMod's notice.
+        with(message(PRIVATE, &[]), 2, &[("type", json!(20))]),
+        with(message(PRIVATE, &[]), 2, &[("type", json!(24))]),
+    ] {
+        let report = report(
+            &[live.clone(), unusual.clone()],
+            std::slice::from_ref(&past),
+        )
+        .await;
+        let text = report.to_string();
+        assert!(
+            text.contains("\nlive_content_received: yes"),
+            "{unusual}: {text}"
+        );
+    }
+    // Also when the reply mentions the bot.
+    let mut mention = with(message(&format!("<@{BOT}>"), &[BOT]), 2, &reply_to_forward);
+    let text = report(&[mention.clone()], &[]).await.to_string();
+    assert!(text.contains("\nnested_content_received: yes"), "{text}");
+    mention["referenced_message"] = Value::Null;
+    let text = report(&[mention], &[forward]).await.to_string();
+    assert!(text.contains("\nnested_content_received: no"), "{text}");
+}
+
+/// Its text may have been added later.
+#[tokio::test]
+async fn an_edited_message_proves_nothing() {
+    let (live, past) = hidden();
+    let edited = [(
+        "edited_timestamp",
+        json!("2026-01-02T00:00:00.000000+00:00"),
+    )];
+    let text = report(&[live], &[with(past, 9, &edited)]).await.to_string();
+    assert!(text.contains("\nlive_content_received: unknown"), "{text}");
+    assert!(text.ends_with("conclusive: false"), "{text}");
 }
