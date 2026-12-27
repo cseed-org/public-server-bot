@@ -27,8 +27,8 @@ CREATE TABLE verification_requests (
     id TEXT PRIMARY KEY,
     at INTEGER NOT NULL,
     discord_id INTEGER NOT NULL,
-    address_hash BLOB NOT NULL,
-    mailed INTEGER NOT NULL DEFAULT 0
+    -- NULL if the lookup failed, because then it does not count for the address.
+    address_hash BLOB
 ) STRICT;
 
 CREATE INDEX verification_requests_by_time ON verification_requests (at);

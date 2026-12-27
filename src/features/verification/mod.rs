@@ -86,6 +86,13 @@ const SETTINGS: [&str; 11] = [
 
 type Role = Id<RoleMarker>;
 
+/// Whether every message that needs the link can show it as one.
+fn is_page(url: &str) -> bool {
+    let host = url.strip_prefix("https://");
+    host.is_some_and(|rest| rest.contains('.') && !rest.starts_with('.'))
+        && !url.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
+}
+
 struct Settings {
     member_role: Role,
     officer_role: Role,
@@ -107,8 +114,11 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     let messages = reader.text("VERIFICATION_MESSAGES_FILE");
     let privacy_url = reader.text("VERIFICATION_PRIVACY_URL");
     let privacy_url = privacy_url.as_deref().unwrap_or(PRIVACY_URL);
-    if !privacy_url.starts_with("https://") {
-        reader.problem("VERIFICATION_PRIVACY_URL", "must start with https://");
+    if !is_page(privacy_url) {
+        reader.problem(
+            "VERIFICATION_PRIVACY_URL",
+            "must be the address of a page, with https://",
+        );
     }
     let texts = Texts::load(messages.as_deref(), privacy_url)
         .map_err(|problem| reader.problem("VERIFICATION_MESSAGES_FILE", problem));

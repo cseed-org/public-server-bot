@@ -53,13 +53,6 @@ impl Keys {
             .to_vec()
     }
 
-    /// A number for each day that nobody else can work out, and that a restart does not change.
-    pub(super) fn number_of_day(&self, day: i64) -> u8 {
-        // An address has an @, so this can never be the hash of one.
-        let hash = hmac::sign(&self.addresses, format!("day {day}").as_bytes());
-        hash.as_ref().first().copied().unwrap_or_default()
-    }
-
     /// Compares in constant time.
     pub(super) fn matches(&self, binding: &Binding<'_>, code: &str, hash: &[u8]) -> bool {
         hmac::verify(&self.codes, &binding.message(code), hash).is_ok()

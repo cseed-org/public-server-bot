@@ -23,7 +23,8 @@ const CODE_TRIES: i64 = 5;
 /// The least time between two requests.
 const COOLDOWN: i64 = 60;
 const PERSON_PER_DAY: i64 = 3;
-const ADDRESS_PER_DAY: i64 = 3;
+/// More than one person can ask for, so that nobody alone can use up the owner's day.
+const ADDRESS_PER_DAY: i64 = PERSON_PER_DAY + 1;
 const ADDRESS_PER_MONTH: i64 = 6;
 /// How many of those one person can use up. Otherwise one person could keep the owner of an
 /// address from verifying.
@@ -34,24 +35,17 @@ const ADDRESS_PER_MONTH_EACH: i64 = 3;
 const FAILURES: i64 = 20;
 /// How many of an address's wrong codes count for each person, for the same reason as above.
 const FAILURES_EACH: i64 = FAILURES / 3;
-/// Emails a day. Resend's free 100 are shared with the website's sign-up.
-pub(super) const MAILS_PER_DAY: i64 = 40;
-/// How many of those Discord accounts younger than 30 days can use up. It is different each day,
-/// because only members' addresses count: someone who knew the limit could fill up all but one,
-/// and then see whether an address uses up the last.
-const LEAST_MAILS_FOR_NEW_ACCOUNTS: i64 = 15;
-const MOST_MAILS_FOR_NEW_ACCOUNTS: i64 = MAILS_PER_DAY / 2;
+/// Accepted requests a day, from everyone together. Each counts the same. So there can never be
+/// more emails than this; Resend's free 100 are shared with the website's sign-up.
+pub(super) const REQUESTS_PER_DAY: i64 = 40;
+/// Accounts younger than 30 days are refused once this many were accepted, from anyone.
+pub(super) const REQUESTS_FOR_NEW_ACCOUNTS: i64 = REQUESTS_PER_DAY / 2;
 /// How long someone who presses again after verifying is told that they are done.
 const JUST_GIVEN: i64 = 10 * 60;
 /// Wrong codes in a day, from everyone, that officers should know about.
 pub(super) const FAILURES_ALERT: i64 = 50;
 
 pub(super) type Person = Id<UserMarker>;
-
-pub(super) fn mails_for_new_accounts(keys: &Keys, now: i64) -> i64 {
-    let choices = MOST_MAILS_FOR_NEW_ACCOUNTS - LEAST_MAILS_FOR_NEW_ACCOUNTS + 1;
-    LEAST_MAILS_FOR_NEW_ACCOUNTS + i64::from(keys.number_of_day(now / DAY)) % choices
-}
 
 pub(super) const fn sql(person: Person) -> i64 {
     person.get().cast_signed()
@@ -85,8 +79,8 @@ fn count(db: &Connection, sql: &str, values: impl rusqlite::Params) -> rusqlite:
     db.query_row(sql, values, |row| row.get(0))
 }
 
-fn mailed(db: &Connection, now: i64) -> rusqlite::Result<i64> {
-    let sql = "SELECT count(*) FROM verification_requests WHERE mailed = 1 AND at > ?1";
+fn requests_today(db: &Connection, now: i64) -> rusqlite::Result<i64> {
+    let sql = "SELECT count(*) FROM verification_requests WHERE at > ?1";
     count(db, sql, [now - DAY])
 }
 
@@ -107,15 +101,16 @@ fn locked(db: &Connection, person: Person, address_hash: &[u8]) -> rusqlite::Res
     Ok((person >= FAILURES, address >= FAILURES))
 }
 
-/// Records a request, unless a limit refuses it.
+/// Records a request, unless a limit refuses it, and returns which one of the day it is. From here
+/// on it counts, whatever happens to it.
 pub(super) fn begin(
     db: &mut Connection,
     request: &Request,
-    mail_limit: i64,
+    day_limit: i64,
     now: i64,
-) -> rusqlite::Result<Result<(), Refusal>> {
+) -> rusqlite::Result<Result<i64, Refusal>> {
     let tx = db.transaction()?;
-    if let Some(refusal) = refusal(&tx, request, mail_limit, now)? {
+    if let Some(refusal) = refusal(&tx, request, day_limit, now)? {
         return Ok(Err(refusal));
     }
     tx.execute(
@@ -134,14 +129,15 @@ pub(super) fn begin(
             now + CODE_LIFE
         ],
     )?;
+    let number = requests_today(&tx, now)?;
     tx.commit()?;
-    Ok(Ok(()))
+    Ok(Ok(number))
 }
 
 fn refusal(
     tx: &Transaction<'_>,
     request: &Request,
-    mail_limit: i64,
+    day_limit: i64,
     now: i64,
 ) -> rusqlite::Result<Option<Refusal>> {
     let (person_locked, address_locked) = locked(tx, request.person, &request.address_hash)?;
@@ -164,12 +160,9 @@ fn refusal(
         || count(tx, by_address, params![address, now - DAY])? >= ADDRESS_PER_DAY
         || count(tx, by_address, params![address, now - MONTH])? >= ADDRESS_PER_MONTH
     {
-        // One person can use up a whole day alone.
-        let people = "SELECT count(DISTINCT discord_id) FROM verification_requests
-             WHERE address_hash = ?1 AND at > ?2";
-        let shared = address_locked || count(tx, people, params![address, now - MONTH])? > 1;
-        Refusal::AddressLimit { shared }
-    } else if mailed(tx, now)? >= mail_limit {
+        // One person's share is less than each of these.
+        Refusal::AddressLimit { shared: true }
+    } else if requests_today(tx, now)? >= day_limit {
         Refusal::Capacity
     } else {
         return Ok(None);
@@ -177,38 +170,16 @@ fn refusal(
     Ok(Some(refusal))
 }
 
-/// What to do once the lookup has ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mailing {
-    /// Send the code. This is the day's email with this number.
-    Send(i64),
-    /// The address belongs to nobody, or the person left or asked again meanwhile.
-    Nothing,
-    /// Others used up the day's emails during the lookup. The previous code still works.
-    Full,
-}
-
 /// Puts the new code in place of the person's previous one. An unknown address goes through the
-/// same steps with `membership` as `None`.
+/// same steps with `membership` as `None`. Returns whether to send the code: not if the address
+/// belongs to nobody, or if the person left or asked again meanwhile.
 pub(super) fn ready(
     db: &mut Connection,
     request: &str,
     membership: Option<&str>,
-    mail_limit: i64,
     now: i64,
-) -> rusqlite::Result<Mailing> {
+) -> rusqlite::Result<bool> {
     let tx = db.transaction()?;
-    let mailed = mailed(&tx, now)?;
-    if mailed >= mail_limit {
-        // The same for every address. A code that is not sent must never work.
-        let deleted = tx.execute("DELETE FROM verification_codes WHERE id = ?1", [request])?;
-        tx.commit()?;
-        return Ok(if deleted == 0 {
-            Mailing::Nothing
-        } else {
-            Mailing::Full
-        });
-    }
     let updated = tx.execute(
         "UPDATE verification_codes SET ready = 1, membership_id = ?2, expires_at = ?3
          WHERE id = ?1",
@@ -219,46 +190,34 @@ pub(super) fn ready(
          AND discord_id = (SELECT discord_id FROM verification_codes WHERE id = ?1)",
         [request],
     )?;
-    let mailing = if updated == 0 {
-        Mailing::Nothing
-    } else if membership.is_some() {
-        tx.execute(
-            "UPDATE verification_requests SET mailed = 1 WHERE id = ?1",
-            [request],
-        )?;
-        Mailing::Send(mailed + 1)
-    } else {
-        Mailing::Nothing
-    };
     tx.commit()?;
-    Ok(mailing)
+    Ok(updated > 0 && membership.is_some())
 }
 
-/// Takes back that an email was sent. The request still counts for the person and the address:
-/// taking that back would show that the address belongs to a member.
-pub(super) fn not_mailed(db: &Connection, request: &str) -> rusqlite::Result<()> {
-    let sql = "UPDATE verification_requests SET mailed = 0 WHERE id = ?1";
-    db.execute(sql, [request]).map(drop)
+/// Deletes the codes whose lookup had not ended when the bot stopped. Their requests still count.
+pub(super) fn forget_unfinished(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM verification_codes WHERE ready = 0", [])
+        .map(drop)
 }
 
-/// Forgets requests whose lookup had not ended when the bot stopped, so that they count towards
-/// no limit.
-pub(super) fn forget_unfinished(db: &mut Connection) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
-    tx.execute(
-        "DELETE FROM verification_requests
-         WHERE id IN (SELECT id FROM verification_codes WHERE ready = 0)",
-        [],
-    )?;
-    tx.execute("DELETE FROM verification_codes WHERE ready = 0", [])?;
-    tx.commit()
-}
-
-/// Forgets a request that the lookup could not answer, so that it counts towards no limit.
+/// Forgets a request before its lookup, because the person could not be told about it. Later than
+/// that, use [`lookup_failed`].
 pub(super) fn cancel(db: &mut Connection, request: &str) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     tx.execute("DELETE FROM verification_codes WHERE id = ?1", [request])?;
     tx.execute("DELETE FROM verification_requests WHERE id = ?1", [request])?;
+    tx.commit()
+}
+
+/// Ends a request that the lookup could not answer. It still counts for the day and the person,
+/// but not for the address: a short outage must not use up its owner's month.
+pub(super) fn lookup_failed(db: &mut Connection, request: &str) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM verification_codes WHERE id = ?1", [request])?;
+    tx.execute(
+        "UPDATE verification_requests SET address_hash = NULL WHERE id = ?1",
+        [request],
+    )?;
     tx.commit()
 }
 

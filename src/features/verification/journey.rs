@@ -3,7 +3,10 @@
 use super::{
     Verification,
     address::Address,
-    codes::{self, Entry, MAILS_PER_DAY, Mailing, Person, ROLE_REASON, Refusal, Request},
+    codes::{
+        self, Entry, Person, REQUESTS_FOR_NEW_ACCOUNTS, REQUESTS_PER_DAY, ROLE_REASON, Refusal,
+        Request,
+    },
     deliveries::Place,
     keys::{self, Binding},
     people, ui,
@@ -19,7 +22,8 @@ use twilight_model::{application::interaction::Interaction, guild::Member};
 
 /// Discord counts account age from its own start, in the top bits of an ID.
 const DISCORD_START_MS: i64 = 1_420_070_400_000;
-const OLD_ACCOUNT: i64 = 30 * 24 * 60 * 60;
+const DAY: i64 = 24 * 60 * 60;
+const OLD_ACCOUNT: i64 = 30 * DAY;
 
 /// The same alert is not sent again for this long.
 const ALERT_PERIOD: i64 = 6 * 60 * 60;
@@ -27,13 +31,13 @@ const ALERT_PERIOD: i64 = 6 * 60 * 60;
 /// Discord's limit for a nickname.
 const LONGEST_NICKNAME: usize = 32;
 
-/// Whether an account may use the whole of the day's emails, or only the first part.
-fn mail_limit(who: Person, now: i64, keys: &keys::Keys) -> i64 {
+/// Up to how many of the day's requests this account may still ask.
+fn day_limit(who: Person, now: i64) -> i64 {
     let created = (who.get() >> 22).cast_signed() + DISCORD_START_MS;
     if now - created / 1000 >= OLD_ACCOUNT {
-        MAILS_PER_DAY
+        REQUESTS_PER_DAY
     } else {
-        codes::mails_for_new_accounts(keys, now)
+        REQUESTS_FOR_NEW_ACCOUNTS
     }
 }
 
@@ -69,12 +73,13 @@ struct Started {
     address: Address,
     code: String,
     request: String,
-    mail_limit: i64,
+    /// Which of the day's requests this is.
+    number: i64,
 }
 
 impl Verification {
     /// The email form. The answer is complete before the lookup starts, so neither its words nor
-    /// its timing can tell whether the address belongs to a member. [`Self::deliver`] does the rest.
+    /// its timing can tell whether the address belongs to a member. [`Self::look_up`] does the rest.
     pub(super) async fn email_sent(
         &self,
         from: &Interaction,
@@ -97,19 +102,21 @@ impl Verification {
             cancel(started.request, context).await?;
             return answered;
         }
+        let number = started.number;
         place.send(Delivery {
             from: Box::new(from.clone()),
             started,
         });
+        self.alert_requests(number, context).await;
         Ok(())
     }
 
-    /// Looks up the address and emails the code.
-    pub(super) async fn deliver(
+    /// Looks up the address and makes its code usable. Returns the email to send, if any.
+    pub(super) async fn look_up(
         &self,
         delivery: Delivery,
         context: &Context,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Mail>, Failure> {
         let Delivery { from, started } = delivery;
         let from = &*from;
         let membership = match context.member_lookup.find(started.address.secret()).await {
@@ -117,13 +124,17 @@ impl Verification {
             Err(error) => {
                 let text = "Nobody can verify: the membership lookup is failing";
                 self.alert("lookup", text, Some(error), context).await;
-                cancel(started.request, context).await?;
+                let request = started.request;
+                context
+                    .store
+                    .call(move |db| codes::lookup_failed(db, &request))
+                    .await?;
                 // This would have failed for any address, so saying it gives nothing away.
                 context.interactions.edit(from, &self.trouble()).await?;
                 return Err(error.into());
             }
         };
-        self.send_code(from, started, membership, context).await
+        self.prepare(from, started, membership, context).await
     }
 
     /// Everything that is decided before the lookup.
@@ -144,12 +155,12 @@ impl Verification {
         }
         let now = context.clock.now();
         // The same for every address. Never add a refusal here that depends on what the mail
-        // service did: only members' addresses reach it.
+        // service did.
         let Some(place) = self.0.deliveries.place() else {
             tracing::error!("too many requests for codes are waiting; one was refused");
             return Ok((self.trouble(), None));
         };
-        let mail_limit = mail_limit(who, now, &self.0.keys);
+        let day_limit = day_limit(who, now);
         let code = keys::new_code()?;
         let request = keys::new_request()?;
         let address_hash = self.0.keys.address_hash(&address);
@@ -166,20 +177,23 @@ impl Verification {
         };
         let begun = context
             .store
-            .call(move |db| codes::begin(db, &record, mail_limit, now))
+            .call(move |db| codes::begin(db, &record, day_limit, now))
             .await?;
-        if let Err(refusal) = begun {
-            if refusal == (Refusal::AddressLimit { shared: true }) {
-                self.alert_shared_address(context).await;
+        let number = match begun {
+            Ok(number) => number,
+            Err(refusal) => {
+                if refusal == (Refusal::AddressLimit { shared: true }) {
+                    self.alert_shared_address(context).await;
+                }
+                return Ok((self.refusal(refusal), None));
             }
-            return Ok((self.refusal(refusal), None));
-        }
+        };
         let choices = [ui::ENTER, ui::RESEND, ui::HELP_LAPSED, ui::HELP];
         let started = Started {
             address,
             code,
             request,
-            mail_limit,
+            number,
         };
         Ok((
             ui::message(&texts.code_sent, &choices),
@@ -202,70 +216,61 @@ impl Verification {
         }
     }
 
-    /// Emails the code to a member. For any other address it only makes the made-up code usable.
-    /// Nothing from here on is shown to the person.
-    async fn send_code(
+    async fn prepare(
         &self,
         from: &Interaction,
         started: Started,
         membership: Option<String>,
         context: &Context,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Mail>, Failure> {
         let now = context.clock.now();
-        let (request, limit) = (started.request.clone(), started.mail_limit);
-        let mailing = context
+        let request = started.request.clone();
+        let send = context
             .store
-            .call(move |db| codes::ready(db, &request, membership.as_deref(), limit, now))
+            .call(move |db| codes::ready(db, &request, membership.as_deref(), now))
             .await?;
-        let number = match mailing {
-            Mailing::Nothing => return Ok(()),
-            Mailing::Full => {
-                // A new account's limit is lower, and reaching it is normal.
-                if limit >= MAILS_PER_DAY {
-                    self.alert_full(context).await;
-                }
-                return Ok(());
-            }
-            Mailing::Send(number) => number,
-        };
+        if !send {
+            return Ok(None);
+        }
         let username = from.author().map_or("", |user| user.name.as_str());
         let (subject, text) = self.0.texts.email(username, &started.code);
-        let mail = Mail {
+        Ok(Some(Mail {
             to: started.address.secret().clone(),
             subject,
             text: SecretString::from(text),
             idempotency_key: format!("verification-{}", started.request),
-        };
-        let sent = context.outbound.mail(&mail).await;
-        // Only then the mail service certainly has not taken it.
-        let not_mailed = matches!(sent, Err(SendError::Refused(_)) | Ok(Sent::Practice));
-        if not_mailed {
-            let request = started.request;
-            context
-                .store
-                .call(move |db| codes::not_mailed(db, &request))
-                .await?;
-        } else if number == MAILS_PER_DAY / 2 {
-            let text = "Half of today's 40 verification emails are used. The rest are kept for \
-                        Discord accounts older than 30 days";
-            self.alert("half", text, None, context).await;
-        } else if number >= MAILS_PER_DAY {
-            self.alert_full(context).await;
-        }
-        match sent {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                let text = "A verification email could not be sent";
-                self.alert("mail", text, Some(error), context).await;
-                Err(error.into())
-            }
-        }
+        }))
     }
 
-    async fn alert_full(&self, context: &Context) {
-        let text =
-            "All of today's 40 verification emails are used. People can still press Get help";
-        self.alert("full", text, None, context).await;
+    /// No answer to a person may wait for this, or depend on how it ends.
+    pub(super) async fn send_code(&self, mail: Mail, context: &Context) -> Result<(), Failure> {
+        if let Err(error) = context.outbound.mail(&mail).await {
+            let text = "A verification email could not be sent";
+            self.alert("mail", text, Some(error), context).await;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Tells officers once a day when the day's requests are used up, for new accounts or for all.
+    async fn alert_requests(&self, number: i64, context: &Context) {
+        let (name, text) = if number >= REQUESTS_PER_DAY {
+            let text = format!(
+                "All of today's {REQUESTS_PER_DAY} requests for codes are used. People can still \
+                 press Get help"
+            );
+            ("full", text)
+        } else if number >= REQUESTS_FOR_NEW_ACCOUNTS {
+            let text = format!(
+                "Discord accounts younger than 30 days can get no more codes today: {number} of \
+                 today's {REQUESTS_PER_DAY} requests for codes are used. The rest are kept for \
+                 older accounts"
+            );
+            ("new_accounts", text)
+        } else {
+            return;
+        };
+        self.alert_every(DAY, name, &text, None, context).await;
     }
 
     /// It does not say which address, not even to the officers.
@@ -504,12 +509,24 @@ impl Verification {
         error: Option<SendError>,
         context: &Context,
     ) {
+        self.alert_every(ALERT_PERIOD, name, text, error, context)
+            .await;
+    }
+
+    async fn alert_every(
+        &self,
+        period: i64,
+        name: &'static str,
+        text: &str,
+        error: Option<SendError>,
+        context: &Context,
+    ) {
         let now = context.clock.now();
         let mark = format!("alert:{name}");
         let told = mark.clone();
         let new = context
             .store
-            .call(move |db| people::mark(db, &told, ALERT_PERIOD, now))
+            .call(move |db| people::mark(db, &told, period, now))
             .await;
         // Without the database, telling them twice is better than not at all.
         if !new.unwrap_or(true) {
@@ -536,25 +553,13 @@ mod tests {
     use twilight_model::id::Id;
 
     #[test]
-    fn young_accounts_get_a_part_of_the_emails_that_changes_daily() {
-        let keys = |key: &str| keys::Keys::new(&"codes".into(), &key.into());
+    fn accounts_are_new_for_thirty_days() {
         // Discord's own example ID, made on 2016-04-30.
         let made = 1_462_015_105;
         let who = Id::new(175_928_847_299_117_063);
-        assert_eq!(mail_limit(who, made + OLD_ACCOUNT + 60, &keys("a")), 40);
-        let limits = |keys: &keys::Keys| -> Vec<i64> {
-            (0..29)
-                .map(|day| mail_limit(who, made + day * 24 * 60 * 60, keys))
-                .collect()
-        };
-        let these = limits(&keys("a"));
-        for limit in 15..=20 {
-            assert!(these.contains(&limit), "{these:?}");
-        }
-        assert!(these.iter().all(|limit| (15..=20).contains(limit)));
-        // A restart changes nothing, and nobody can work it out without the key.
-        assert_eq!(these, limits(&keys("a")));
-        assert_ne!(these, limits(&keys("b")));
+        assert_eq!(day_limit(who, made), 20);
+        assert_eq!(day_limit(who, made + OLD_ACCOUNT - 60), 20);
+        assert_eq!(day_limit(who, made + OLD_ACCOUNT + 60), 40);
     }
 
     #[test]
