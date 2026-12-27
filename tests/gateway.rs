@@ -431,7 +431,7 @@ async fn a_mention_leaves_out_other_peoples_messages() {
     let _bot = Bot::start(&server.url, vec![feature]);
     let (mut connection, _) = within(server.accept_ready()).await;
 
-    let text = format!("<@{BOT}> what about this?");
+    let text = format!("<@{BOT}> what about <@{PERSON}>?<@!{BOT}>");
     let mut reply = message(&text, &[BOT]);
     reply["type"] = json!(19);
     reply["referenced_message"] = message(PRIVATE, &[]);
@@ -443,7 +443,8 @@ async fn a_mention_leaves_out_other_peoples_messages() {
         message: Id::new(500),
         channel: Id::new(CHANNEL),
         author: Id::new(PERSON),
-        text,
+        // Only the bot's own name is left out.
+        text: format!("what about <@{PERSON}>?"),
     };
     assert_eq!(*mentions.lock().unwrap(), std::slice::from_ref(&expected));
     assert!(!format!("{expected:?}").contains("what about"));

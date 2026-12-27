@@ -152,7 +152,8 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
         store,
         clock,
         interactions: discord.clone(),
-        members: discord,
+        members: discord.clone(),
+        history: discord,
         member_lookup: registry
             .member_lookup
             .clone()
