@@ -9,7 +9,9 @@ use crate::{
     clock::Clock,
     config::Reader,
     error::Failure,
-    outbound::{InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers},
+    outbound::{
+        ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
+    },
     store::{Migrations, Store},
 };
 use std::{fmt, sync::Arc};
@@ -73,6 +75,8 @@ pub struct Context {
     /// Private answers to the person who pressed a button or sent a form.
     pub interactions: Arc<dyn InteractionReplies>,
     pub members: Arc<dyn ServerMembers>,
+    /// What was said before a direct @mention. See the rules on the trait.
+    pub history: Arc<dyn ChannelHistory>,
     pub member_lookup: Arc<dyn MemberLookup>,
 }
 

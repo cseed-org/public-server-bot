@@ -23,6 +23,8 @@ use twilight_model::{
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// The most earlier messages the bot ever reads.
+pub const HISTORY_LIMIT: u16 = 10;
 
 /// Picks the TLS implementation. Call once before any connection; later calls do nothing.
 pub fn install_tls() {
@@ -110,6 +112,18 @@ pub trait RoleChanges: Send + Sync {
 
 pub trait OfficerNotices: Send + Sync {
     fn notify<'a>(&'a self, message: &'a Outgoing) -> Boxed<'a, Result<(), SendError>>;
+}
+
+/// Reads what people wrote in a channel. Call it only after a direct @mention, for the messages
+/// before that mention.
+pub trait ChannelHistory: Send + Sync {
+    /// The text of the last [`HISTORY_LIMIT`] messages before this one, newest first, without
+    /// those from bots. Never log, store or repeat it.
+    fn before(
+        &self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+    ) -> Boxed<'_, Result<Vec<SecretString>, SendError>>;
 }
 
 /// The website's membership service.

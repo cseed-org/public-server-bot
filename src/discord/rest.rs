@@ -5,15 +5,16 @@ use crate::{
     error::SendError,
     features::OFFICER_PERMISSIONS,
     outbound::{
-        ChannelMessages, DirectMessages, InteractionReplies, OfficerNotices, Outgoing,
-        REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers,
+        ChannelHistory, ChannelMessages, DirectMessages, HISTORY_LIMIT, InteractionReplies,
+        OfficerNotices, Outgoing, REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges,
+        ServerMembers,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
     application::{command::Command, interaction::Interaction},
-    channel::message::AllowedMentions,
+    channel::message::{AllowedMentions, MessageType},
     guild::{Member, Permissions},
     http::interaction::InteractionResponse,
     id::{
@@ -195,6 +196,37 @@ impl ChannelMessages for Rest {
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(self.create(channel, reply_to, message))
+    }
+}
+
+impl ChannelHistory for Rest {
+    fn before(
+        &self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+    ) -> Boxed<'_, Result<Vec<SecretString>, SendError>> {
+        Box::pin(async move {
+            let messages = self
+                .client
+                .channel_messages(channel)
+                .before(message)
+                .limit(HISTORY_LIMIT)
+                .await
+                .map_err(|error| send_error(&error))?
+                .models()
+                .await
+                .map_err(|_| UNREADABLE)?;
+            Ok(messages
+                .into_iter()
+                .take(HISTORY_LIMIT.into())
+                .filter(|message| {
+                    !message.author.bot
+                        && message.webhook_id.is_none()
+                        && matches!(message.kind, MessageType::Regular | MessageType::Reply)
+                })
+                .map(|message| message.content.into())
+                .collect())
+        })
     }
 }
 

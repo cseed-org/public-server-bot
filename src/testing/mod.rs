@@ -13,8 +13,9 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        ChannelMessages, DirectMessages, InteractionReplies, Mail, MailSender, MemberLookup,
-        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        ChannelHistory, ChannelMessages, DirectMessages, HISTORY_LIMIT, InteractionReplies, Mail,
+        MailSender, MemberLookup, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges,
+        Senders, ServerMembers,
     },
     store::Store,
 };
@@ -107,6 +108,10 @@ pub struct FakeWorld {
     pub memberships: Mutex<BTreeMap<String, String>>,
     /// The people in the server.
     pub members: Mutex<BTreeMap<Id<UserMarker>, Member>>,
+    /// What people wrote before any message, newest first.
+    pub earlier: Mutex<Vec<String>>,
+    /// Every request for earlier messages: the channel, and the message they come before.
+    pub history_requests: Mutex<Vec<(Id<ChannelMarker>, Id<MessageMarker>)>>,
 }
 
 impl FakeWorld {
@@ -159,6 +164,22 @@ impl ChannelMessages for FakeWorld {
             reply_to,
             message: message.clone(),
         })
+    }
+}
+
+impl ChannelHistory for FakeWorld {
+    fn before(
+        &self,
+        channel: Id<ChannelMarker>,
+        message: Id<MessageMarker>,
+    ) -> Boxed<'_, Result<Vec<SecretString>, SendError>> {
+        self.history_requests
+            .lock()
+            .unwrap()
+            .push((channel, message));
+        let earlier = self.earlier.lock().unwrap();
+        let texts = earlier.iter().take(HISTORY_LIMIT.into());
+        self.answer(texts.map(|text| text.as_str().into()).collect())
     }
 }
 
@@ -269,6 +290,7 @@ impl Fakes {
             clock: clock.clone(),
             interactions: world.clone(),
             members: world.clone(),
+            history: world.clone(),
             member_lookup: world.clone(),
         };
         Self {

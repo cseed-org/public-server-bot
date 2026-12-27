@@ -3,8 +3,8 @@ use public_server_bot::{
     error::SendError,
     features::officer_command,
     outbound::{
-        ChannelMessages, DirectMessages, InteractionReplies, Mail, OfficerNotices, Outgoing,
-        RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
+        ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, Mail, OfficerNotices,
+        Outgoing, RoleAction, RoleChange, RoleChanges, Sent, ServerMembers,
     },
     testing::{
         CHANNEL, Effect, Fakes, GUILD, PERSON, TOKEN,
@@ -12,6 +12,7 @@ use public_server_bot::{
         payloads::{application, button, member_json, message, role},
     },
 };
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseType},
@@ -349,4 +350,35 @@ async fn slash_commands_are_for_officers_by_default() {
     let failing = FakeHttp::start(vec![]).await;
     let result = rest(&failing).set_commands(vec![]).await;
     assert!(matches!(result, Err(SendError::Refused(_))));
+}
+
+#[tokio::test]
+async fn at_most_ten_earlier_messages_are_read_and_bots_are_skipped() {
+    let said = |id: u64| {
+        let mut said = message(&format!("text {id}"), &[]);
+        said["id"] = json!(id.to_string());
+        said
+    };
+    // More than were asked for, newest first.
+    let mut messages: Vec<_> = (0..15).map(|index| said(490 - index)).collect();
+    messages[1]["author"]["bot"] = json!(true);
+    messages[2]["webhook_id"] = json!("600");
+    messages[3]["type"] = json!(6);
+    let server = FakeHttp::start(vec![("GET", 200, json!(messages))]).await;
+    let earlier = rest(&server).before(Id::new(CHANNEL), Id::new(500)).await;
+    let texts: Vec<_> = earlier.unwrap();
+    let texts: Vec<_> = texts.iter().map(ExposeSecret::expose_secret).collect();
+    let expected = [490, 486, 485, 484, 483, 482, 481].map(|id| format!("text {id}"));
+    assert_eq!(texts, expected);
+
+    let [request] = server.requests().try_into().unwrap();
+    let (path, query) = request.line.split_once('?').unwrap();
+    assert_eq!(path, "GET /api/v10/channels/300/messages");
+    let mut query: Vec<_> = query.split('&').collect();
+    query.sort_unstable();
+    assert_eq!(query, ["before=500", "limit=10"]);
+
+    let broken = FakeHttp::start(vec![("GET", 200, json!([{"content": "text"}]))]).await;
+    let error = rest(&broken).before(Id::new(CHANNEL), Id::new(500)).await;
+    assert!(matches!(error, Err(SendError::Temporary(_))));
 }
