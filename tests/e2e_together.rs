@@ -329,7 +329,18 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     app.event("INTERACTION_CREATE", form("email", EMAIL)).await;
     told(&app, "already verified").await;
     app.stop().await;
-    assert_eq!(services.resend.requests().len(), 2);
+    // One email for each code. A repeat with the same key is the same email.
+    let emails = services.resend.matching("POST /emails");
+    let key = |email: &Request| {
+        let mut headers = email.headers.lines();
+        let key = headers.find_map(|header| header.strip_prefix("idempotency-key: "));
+        key.map(str::to_owned)
+    };
+    let keys: BTreeSet<_> = emails.iter().map(key).collect();
+    let requests = services.resend.requests();
+    let lines: Vec<_> = requests.iter().map(|request| &request.line).collect();
+    assert!(!keys.contains(&None), "an email without a key: {lines:?}");
+    assert_eq!(keys.len(), 2, "{keys:?} in {lines:?}");
     // The link did not move.
     assert!(app.tables_about(OTHER).contains(&"members".to_owned()));
     assert!(!app.tables_about(PERSON).contains(&"members".to_owned()));
