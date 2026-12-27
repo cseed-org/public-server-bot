@@ -164,5 +164,9 @@ async fn the_privacy_check_finds_leaks() {
         .store
         .call(move |db| db.execute(row, (person, PRIVATE)));
     save.await.unwrap();
-    assert!(leaks("").iter().any(|leak| leak.contains("bot.sqlite3")));
+    // The database is still open, so the text is only in the write-ahead log.
+    let found = leaks("");
+    let place = |name: &str| found.contains(&format!("\"private-words\" is in {name}"));
+    assert!(place("bot.sqlite3-wal"), "{found:?}");
+    assert!(!place("bot.sqlite3"), "{found:?}");
 }
