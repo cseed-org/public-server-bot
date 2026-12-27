@@ -55,6 +55,8 @@ impl Unsaved {
 }
 
 const DAMAGED: &str = "its file is damaged";
+/// Trying again later does not help.
+pub const NEEDS_REPAIR: Failure = Failure("the database is damaged and needs a repair");
 
 /// Why this error means that nothing can be saved, unlike a mistake in one query.
 fn cannot_save(error: &rusqlite::Error) -> Option<&'static str> {
@@ -132,8 +134,11 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 impl From<StoreError> for Failure {
-    fn from(_: StoreError) -> Self {
-        Self("the database could not be used")
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Sqlite(error) if cannot_save(&error) == Some(DAMAGED) => NEEDS_REPAIR,
+            _ => Self("the database could not be used"),
+        }
     }
 }
 
