@@ -28,6 +28,9 @@ use twilight_model::{
 pub const OFFICERS_ONLY: &str = "Only officers can do this.";
 pub const FAILED: &str = "Something went wrong. Please try again in a few minutes.";
 
+pub const NOT_DELETED: &str = "The bot's database is damaged and needs a repair. Nothing was \
+     deleted. After the repair, run `/roles-forget` again.";
+
 /// Why someone needs an officer: the code in the button's `custom_id`, and what officers read.
 /// Any other code counts as the first one. Anyone can press any button, so each is only what the
 /// person says.

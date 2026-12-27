@@ -201,9 +201,10 @@ struct Roles {
     waiting: Mutex<Waiting>,
     /// Held while deleted people are taken out of messages, so that officers hear only once about
     /// what they have to delete by hand.
-    ///
-    /// Holds the officers' questions that have their answer. The IDs are of messages, not people.
-    deletions: tokio::sync::Mutex<BTreeSet<Id<MessageMarker>>>,
+    deletions: tokio::sync::Mutex<()>,
+    /// Questions to officers whether to delete someone's data that were answered with a press. The
+    /// IDs are of messages, not people.
+    pressed: Mutex<BTreeSet<Id<MessageMarker>>>,
 }
 
 /// Launchpad roles that the bot does not try to give again before this time: Discord refused, or
@@ -286,6 +287,7 @@ impl Roles {
             last_runs: Mutex::default(),
             waiting: Mutex::default(),
             deletions: tokio::sync::Mutex::default(),
+            pressed: Mutex::default(),
         }
     }
 
