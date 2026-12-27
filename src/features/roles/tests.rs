@@ -855,7 +855,7 @@ async fn an_officer_can_delete_a_person_from_every_table() {
     rig.press(&officer(&format!("forget:{PERSON}")))
         .await
         .unwrap();
-    let answer = rig.last_response().1;
+    let answer = rig.last_edit().text;
     for expected in [
         "Deleted 5 stored records",
         "limits, such as failed codes, start again",
@@ -2150,7 +2150,7 @@ async fn a_lost_answer_does_not_repeat_the_question() {
     rig.press(&officer(&format!("forget:{PERSON}")))
         .await
         .unwrap();
-    let text = rig.last_response().1;
+    let text = rig.last_edit().text;
     assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
     assert!(text.ends_with(": 1"), "{text}");
 }
@@ -2471,7 +2471,7 @@ async fn a_deletion_names_what_stays() {
     rig.press(&command).await.unwrap();
     let question = rig.last_edit().text;
     rig.press(&officer("forget:1")).await.unwrap();
-    let answer = rig.last_response().1;
+    let answer = rig.last_edit().text;
     for text in [&question, &answer] {
         let advice = "the Member role or a Launchpad role that they should no longer have";
         assert!(text.contains(advice), "{text}");
@@ -2842,11 +2842,14 @@ async fn a_full_disk_is_never_taken_for_success() {
     state::clear_log(&store).await;
     disk.fill();
     state::next_unposted(&store, now).await.unwrap_err();
-    for action in ["yes:1", "no:1", "accept:launchpad:1", "forget:400"] {
+    for action in ["yes:1", "no:1", "accept:launchpad:1"] {
         rig.press(&officer(action)).await.unwrap_err();
         let (_, text, private) = rig.last_response();
         assert_eq!((text.as_str(), private), (messages::FAILED, true));
     }
+    // This press was answered before, so the question that only the officer sees changes.
+    rig.press(&officer("forget:400")).await.unwrap_err();
+    assert_eq!(rig.last_edit().text, messages::FAILED);
     let full = Some("the disk is full");
     assert_eq!(store.problem().await, full);
     disk.free();
@@ -2900,6 +2903,44 @@ async fn officers_hear_once_about_messages_to_delete_by_hand() {
     assert_eq!(rig.notices_with("by hand"), 0);
 }
 
+/// Discord gives up on a press after 3 seconds, and taking turns can take longer.
+#[tokio::test]
+async fn a_deletion_answers_before_it_waits_for_its_turn() {
+    let rig = Rig::new(builders([])).await;
+    rig.link(PERSON, "m-1", true).await;
+    let before = rig.rows_about(PERSON).await;
+    let press = officer(&format!("forget:{PERSON}"));
+    let turn = rig.roles.deletions.lock().await;
+    let answered = async {
+        let answers = || rig.fakes.world.effects().len();
+        let answered = async {
+            while answers() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(2), answered).await;
+        assert_eq!(rig.rows_about(PERSON).await, before);
+        drop(turn);
+        answered.is_ok()
+    };
+    let (pressed, answered) = tokio::join!(rig.press(&press), answered);
+    pressed.unwrap();
+    assert!(answered);
+    assert_eq!(
+        rig.last_response().0,
+        InteractionResponseType::DeferredUpdateMessage
+    );
+    assert!(rig.last_edit().text.starts_with("Deleted "));
+    assert_eq!(rig.rows_about(PERSON).await, 0);
+
+    // If Discord did not take that answer, it told the officer that the press failed.
+    rig.link(PERSON, "m-1", true).await;
+    let refused = SendError::Refused("synthetic");
+    rig.fakes.world.fail_with(Some(refused));
+    rig.press(&press).await.unwrap_err();
+    assert!(rig.rows_about(PERSON).await > 0);
+}
+
 #[tokio::test]
 async fn holding_back_does_not_forget_earlier_tries() {
     for posted_again in [false, true] {
@@ -2936,7 +2977,7 @@ async fn holding_back_does_not_forget_earlier_tries() {
         }
         let forget = officer(&format!("forget:{PERSON}"));
         rig.press(&forget).await.unwrap();
-        let text = rig.last_response().1;
+        let text = rig.last_edit().text;
         assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
         assert!(text.ends_with(": 1"), "{text}");
     }

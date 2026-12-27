@@ -263,7 +263,7 @@ async fn deletion_takes_the_person_out_of_the_database_and_the_question() {
         edited.body
     );
     app.stop().await;
-    let answers = app.discord.matching("/callback");
+    let answers = app.discord.matching("PATCH /api/v10/webhooks/");
     let answer = &answers.last().unwrap().body;
     assert!(answer.contains("roles did not change"), "{answer}");
     app.assert_private(&[NAME]);
@@ -282,8 +282,8 @@ async fn an_officer_learns_which_message_to_delete_by_hand() {
     app.saved(POSTED).await;
     let forget = officer_presses(&format!("forget:{PERSON}"));
     app.event("INTERACTION_CREATE", forget).await;
-    // The first change answers the person who asked for help.
-    let told = app.discord.wait_for("PATCH /api/v10/webhooks/", 2).await;
+    // The first two answer the person who asked for help, and say that the data is deleted.
+    let told = app.discord.wait_for("PATCH /api/v10/webhooks/", 3).await;
     let link = format!("https://discord.com/channels/{GUILD}/{CHANNEL}/500");
     assert!(told.body.contains(&link), "{}", told.body);
     app.restart().await;

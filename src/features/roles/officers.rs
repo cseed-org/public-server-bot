@@ -107,12 +107,23 @@ impl Roles {
                 alerts.answered(service(list), &context.store).await?;
             }
             Some(Action::Forget(person)) => {
+                // Discord waits only 3 seconds for this, and the turn can take longer. If it fails,
+                // the officer was told that the press failed, so nothing may be deleted.
+                reply(messages::replace_later()).await?;
                 let _turn = self.deletions.lock().await;
                 let forgotten = state::forget(&context.store, person).await;
-                let forgotten = told(press, forgotten, context).await?;
+                let forgotten = match forgotten {
+                    Ok(forgotten) => forgotten,
+                    Err(error) => {
+                        let answer = messages::text(messages::FAILED);
+                        context.interactions.edit(press, &answer).await?;
+                        return Err(error);
+                    }
+                };
                 self.waiting().retain(|(waiting, _), _| *waiting != person);
                 let text = messages::forgotten(person, &forgotten, self.settings.channel);
-                reply(messages::replace(&text)).await?;
+                let answer = messages::text(text.as_str());
+                context.interactions.edit(press, &answer).await?;
                 self.take_out_of_messages(press, text, context).await?;
             }
             Some(Action::Help(_)) => {}
