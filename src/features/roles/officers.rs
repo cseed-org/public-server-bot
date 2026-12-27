@@ -107,7 +107,7 @@ impl Roles {
 
     /// The last part of a deletion. The database is done, so a failure here only adds to `text`,
     /// the answer that the officer already has.
-    async fn take_out_of_messages(
+    pub(super) async fn take_out_of_messages(
         &self,
         press: &Interaction,
         mut text: String,

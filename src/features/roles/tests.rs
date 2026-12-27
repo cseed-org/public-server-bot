@@ -1190,7 +1190,7 @@ fn custom_id_text() -> impl Strategy<Value = String> {
         "9223372036854775808",
     ];
     let piece = prop_oneof![
-        4 => prop::sample::select(&known[..]).prop_map(str::to_owned),
+        4 => prop::sample::select(known.to_vec()).prop_map(str::to_owned),
         1 => any::<String>(),
     ];
     prop::collection::vec(piece, 0..7).prop_map(|pieces| pieces.concat())
@@ -1236,7 +1236,7 @@ fn the_edges_of_a_sharp_drop_and_of_custom_ids() {
 async fn role_decisions_hold_for_random_servers() {
     let mut numbers = Numbers(3);
     for _ in 0..25 {
-        let mut random_list = |numbers: &mut Numbers| -> BTreeSet<(u64, bool)> {
+        let random_list = |numbers: &mut Numbers| -> BTreeSet<(u64, bool)> {
             (0..numbers.below(12))
                 .map(|_| (1 + numbers.below(8), numbers.below(2) == 0))
                 .collect()
