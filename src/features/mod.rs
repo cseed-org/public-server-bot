@@ -68,10 +68,10 @@ pub struct Registry {
     pub thread_alert: Option<ThreadAlert>,
     /// Where officer notices go. Without one, a notice fails with a clear error.
     pub officer_channel: Option<Id<ChannelMarker>>,
-    /// The officer dashboard. If it is set up, owners can change settings there.
-    pub dashboard: Option<Dashboard>,
     /// Who may see that channel. Notices are held back while anyone else can.
     pub officer_audience: Audience,
+    /// The officer dashboard. If it is set up, owners can change settings there.
+    pub dashboard: Option<Dashboard>,
 }
 
 impl fmt::Debug for Registry {

@@ -187,7 +187,8 @@ impl Chosen {
         Arc::new(move |name| {
             let own = files(name);
             // Verification stays off if the files do not set it up.
-            let off = name.starts_with("VERIFICATION_") && own.as_ref().is_none_or(String::is_empty);
+            let off =
+                name.starts_with("VERIFICATION_") && own.as_ref().is_none_or(String::is_empty);
             if off {
                 return own;
             }
@@ -402,13 +403,20 @@ impl Follower {
         if revision == self.told_revision {
             return false;
         }
-        if let Err(error) = context.outbound.officer_notice(&notice(revision, refusal)).await {
+        if let Err(error) = context
+            .outbound
+            .officer_notice(&notice(revision, refusal))
+            .await
+        {
             tracing::warn!("officers could not be told about the refused settings yet: {error}");
             return true;
         }
         self.told_revision = revision;
         let save = self.store.call(move |db| {
-            db.execute("UPDATE settings_dashboard SET told_revision = ?1", [revision])
+            db.execute(
+                "UPDATE settings_dashboard SET told_revision = ?1",
+                [revision],
+            )
         });
         if let Err(error) = save.await {
             tracing::error!("that officers were told about the settings was not saved: {error}");

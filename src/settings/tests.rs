@@ -44,7 +44,10 @@ struct Rig {
 }
 
 fn private_channel(id: u64) -> Value {
-    channel(id, &[overwrite(GUILD, 0, VIEW), overwrite(OFFICER, VIEW, 0)])
+    channel(
+        id,
+        &[overwrite(GUILD, 0, VIEW), overwrite(OFFICER, VIEW, 0)],
+    )
 }
 
 async fn discord() -> FakeHttp {
@@ -71,7 +74,11 @@ async fn discord() -> FakeHttp {
             200,
             private_channel(NEW_CHANNEL),
         ),
-        ("channels/10000000000000006", 200, channel(OPEN_CHANNEL, &[])),
+        (
+            "channels/10000000000000006",
+            200,
+            channel(OPEN_CHANNEL, &[]),
+        ),
     ])
     .await
 }
@@ -150,7 +157,13 @@ fn practice(follower: &Follower) -> bool {
 }
 
 fn officer_channel(follower: &Follower) -> u64 {
-    follower.settings().unwrap().1.officer_channel.unwrap().get()
+    follower
+        .settings()
+        .unwrap()
+        .1
+        .officer_channel
+        .unwrap()
+        .get()
 }
 
 fn refused_field(follower: &Follower) -> &'static str {
@@ -281,7 +294,10 @@ async fn a_bad_field_refuses_the_whole_revision_and_is_named() {
         ("officerChannelId", json!("99999999999999999999")),
         ("officerChannelViewerIds", json!(id(NEW_MEMBER))),
         ("mentionChannelIds", json!([id(NEW_CHANNEL), "x"])),
-        ("mentionChannelIds", json!([format!("{NEW_CHANNEL},{long}")])),
+        (
+            "mentionChannelIds",
+            json!([format!("{NEW_CHANNEL},{long}")]),
+        ),
         // The same checks as for the files.
         ("officerChannelViewerIds", json!([id(NEW_MEMBER)])),
         // Discord.
@@ -318,7 +334,8 @@ async fn silence_from_discord_decides_nothing() {
         rig.discord.answer((down, 503, json!({})));
         assert!(!follower.check().await, "{down}");
         assert_eq!(follower.refused, None, "{down}");
-        rig.discord.answer(("channels/300", 200, private_channel(300)));
+        rig.discord
+            .answer(("channels/300", 200, private_channel(300)));
         let roles = [GUILD, MEMBER, BUILDER, MENTOR, OFFICER, NEW_MEMBER];
         let mut roles: Vec<_> = roles.iter().map(|id| role(*id, 0)).collect();
         let mut bot = role(BOT_ROLE, MANAGE_ROLES);

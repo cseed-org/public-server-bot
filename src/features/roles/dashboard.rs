@@ -41,9 +41,7 @@ const fn explain(problem: NoAnswer) -> SendError {
             "the dashboard's token for the bot lacks the scope bot:launchpad-roles, or the officer \
              who created it may no longer give it",
         ),
-        NoAnswer::SignIn => {
-            SendError::Refused("Cloudflare Access refused the bot's credentials")
-        }
+        NoAnswer::SignIn => SendError::Refused("Cloudflare Access refused the bot's credentials"),
         NoAnswer::Failed => SendError::Temporary("the dashboard reported an error"),
         NoAnswer::Unreadable => UNREADABLE,
     }

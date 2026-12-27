@@ -161,7 +161,10 @@ impl<'a> Reader<'a> {
         if let (Some(one), Some(two)) = (read(name), read(other))
             && one != two
         {
-            self.problem(name, "must be the same role as the one for the roles feature");
+            self.problem(
+                name,
+                "must be the same role as the one for the roles feature",
+            );
         }
     }
 
