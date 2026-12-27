@@ -14,8 +14,9 @@ const QUEUE: usize = 256;
 const HANDLERS: usize = 16;
 /// Ends a handler that hangs, so it cannot hold its place forever.
 const HANDLER_LIMIT: Duration = Duration::from_secs(120);
-/// How long running handlers get to finish when the bot stops.
-const FINISH_LIMIT: Duration = Duration::from_secs(8);
+/// When the bot stops, how long running handlers get to finish, and after them the features. Both
+/// and `CLOSE_TIMEOUT` must fit in the `stop_grace_period` in compose.rust.yaml.
+pub(super) const FINISH_LIMIT: Duration = Duration::from_secs(8);
 
 pub(super) struct Dispatcher {
     /// Discord gives up on a button press after 3 seconds, so presses never wait behind other
@@ -23,6 +24,8 @@ pub(super) struct Dispatcher {
     interactions: Lane,
     events: Lane,
     tasks: JoinSet<()>,
+    features: Vec<Arc<dyn Feature>>,
+    context: Arc<Context>,
 }
 
 struct Lane {
@@ -58,8 +61,10 @@ impl Dispatcher {
         let context = Arc::new(context);
         Self {
             interactions: Lane::start(features.clone(), context.clone()),
-            events: Lane::start(features, context),
+            events: Lane::start(features.clone(), context.clone()),
             tasks,
+            features,
+            context,
         }
     }
 
@@ -87,6 +92,14 @@ impl Dispatcher {
             self.interactions.finish(deadline),
             self.events.finish(deadline)
         );
+        let mut finishing = JoinSet::new();
+        for feature in &self.features {
+            finishing.spawn(feature.finish(&self.context));
+        }
+        let finished = async { while finishing.join_next().await.is_some() {} };
+        if time::timeout(FINISH_LIMIT, finished).await.is_err() {
+            tracing::warn!("stopping before every feature had finished");
+        }
     }
 }
 

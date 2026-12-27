@@ -1,0 +1,122 @@
+What the bot says about verification. Each text starts after a line with its name.
+In a text, {words in braces} are filled in by the bot. Discord allows 2000 characters.
+
+=== invite ===
+Hi, and welcome to the cseed server! 👋
+
+If you're a cseed member, press **Verify** to get the Member role. I'll email a code to your school address, and it takes about a minute.
+
+Not now? **Remind me** sends one reminder in 3 days. Otherwise, I won't message you again.
+
+What I store: {privacy_link}
+
+=== reminder ===
+Hi again! Here's the reminder you asked for. If you're a cseed member, press **Verify** to get the Member role.
+
+This is the only reminder I'll send.
+
+=== channel ===
+**Are you a cseed member?**
+Press **Verify** to get the Member role. I'll email a code to your school address. Only you can see my replies.
+
+Not a member yet? You can join at cseed.co.
+
+What I store: {privacy_link}
+
+=== code_sent ===
+If that address belongs to a cseed member, a 6-digit code is on its way to it. The code works once and lasts 10 minutes.
+
+When you have it, press **Enter code**. If nothing arrives, check your spam folder and that you used the address you joined cseed with.
+
+Lost access to your school address? Press **Can't use that address**. For anything else, press **Get help**. Either way, an officer will sort it out.
+
+=== bad_address ===
+That doesn't look like a school address. Please use the one you joined cseed with, ending in @uw.edu or @cs.washington.edu.
+
+=== cooldown ===
+You asked for a code less than a minute ago. Please wait a moment and try again. If you still have tries left, your last code works.
+
+=== person_limit ===
+You've asked for 3 codes today, which is the most I can send you in a day. If you still have tries left, the last one works until 10 minutes after it was sent. You can try again tomorrow, or press **Get help**.
+
+=== address_limit ===
+Too many codes have been requested for that address lately, so I can't send another one. Press **Get help** and an officer will sort it out.
+
+=== locked ===
+There have been too many wrong codes, so I can't check any more for you. Press **Get help** and an officer will sort it out.
+
+=== capacity ===
+I can't send you a code today. Please try again tomorrow, or press **Get help**.
+
+=== wrong_code ===
+That code isn't right. Tries left: {left}. Please check it and press **Enter code** again. Only the newest code works.
+
+=== out_of_tries ===
+That code isn't right, and it was the last try. Wait a minute, then press **Resend code**.
+
+=== no_code ===
+There's no code waiting for you. Codes last 10 minutes and work once. Press **Resend code** to get another one.
+
+=== verified ===
+You're verified, and you now have the Member role. 🎉
+
+=== role_delayed ===
+You're verified! Discord is being slow, so your Member role will arrive in a little while. You don't need to do anything.
+
+=== welcome ===
+**Welcome to cseed!** A few ways to get started:
+• Say hi and tell people what you're building.
+• See what's coming up at luma.com/uwcseed.
+• Questions? @mention an officer or write to questions@cseed.co.
+
+Want your name here to match your cseed membership? Press **Use my cseed name**. It's optional.
+
+=== already_verified ===
+You're already verified, so there's nothing left to do.
+
+=== other_account ===
+Your code is right, but that membership can't be linked to this Discord account, because one of them is already linked. Press **Get help** and an officer will sort it out.
+
+=== not_in_server ===
+I can't find you in the cseed server. Please join it first, then try again.
+
+=== screening ===
+Please finish joining the server first, by accepting its rules. Then try again.
+
+=== trouble ===
+Sorry, something isn't working on my side. Please try again in a few minutes. If it keeps happening, message an officer or write to questions@cseed.co.
+
+=== reminder_set ===
+Okay! I'll remind you once, in 3 days.
+
+=== reminder_used ===
+I've already sent your one reminder. You can still press **Verify** whenever you like.
+
+=== declined ===
+No problem, I won't message you again. If you change your mind, the **Verify** button still works.
+
+=== nickname_set ===
+Done! Your nickname here is now your cseed name.
+
+=== nickname_unknown ===
+I don't have a name for you that I can use. You can set a nickname yourself in the server menu.
+
+=== nickname_failed ===
+Sorry, I couldn't change your nickname. You can set it yourself in the server menu.
+
+=== email ===
+Your cseed Discord code
+
+Hi,
+
+Discord user "{username}" asked to link this address to their account in the cseed Discord server.
+
+If that's you, enter this code in Discord:
+
+{code}
+
+It works once and lasts 10 minutes.
+
+If that isn't your username, don't share this code with anyone. cseed officers will never ask you for it. If you already shared it, write to questions@cseed.co.
+
+The cseed team

@@ -140,8 +140,10 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
     let clock = registry.services.clock.clone();
     let senders = Senders {
         direct_messages: discord.clone(),
+        channels: discord.clone(),
         mail: registry.mail.clone().unwrap_or_else(|| Arc::new(NotSetUp)),
         roles: discord.clone(),
+        nicknames: discord.clone(),
         officers: discord.clone(),
     };
     Context {
