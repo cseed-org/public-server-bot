@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::{
-    app,
     error::SendError,
     features::custom_id,
     outbound::{Existing, Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
@@ -1666,12 +1665,7 @@ fn bad_settings_are_named() {
 
 #[tokio::test]
 async fn no_address_or_code_is_logged_or_stored() {
-    let logs = Logs::default();
-    let logging = |logs| tracing::Dispatch::new(app::logging(tracing::Level::DEBUG, logs));
-    // With only one collector, `tracing` turns a log line off for good if another test's thread,
-    // which collects nothing, reaches it first. This check would then miss what the line says.
-    let _second = logging(Logs::default());
-    let _guard = tracing::dispatcher::set_default(&logging(logs.clone()));
+    let (logs, _guard) = Logs::collect(tracing::Level::DEBUG);
     let mut bot = Bot::new();
     bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
     bot.email(PERSON, "nobody@example.com").await;

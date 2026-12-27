@@ -61,8 +61,7 @@ impl TestApp {
     /// Starts the bot and waits until it is healthy. Use it in a `#[tokio::test]` as it is: the
     /// logs are collected only on the test's own thread.
     pub async fn start(setup: Setup) -> Self {
-        let logs = Logs::default();
-        let logging = tracing::subscriber::set_default(app::logging(Level::DEBUG, logs.clone()));
+        let (logs, logging) = Logs::collect(Level::DEBUG);
         let mut routes = setup.discord.clone();
         routes.extend([
             ("GET /api/v10/applications/@me", 200, application(0)),
@@ -167,6 +166,19 @@ impl TestApp {
         assert_eq!(within(running.connection.closed()).await, Some(1000));
         let code = within(running.task).await.unwrap();
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+    }
+
+    /// Closes the connection with a code that Discord uses to refuse the bot for good. Checks that
+    /// the bot stays up but unhealthy, and stops only when told to, as a failure.
+    pub async fn assert_stays_up_when_refused(mut self, code: u16) {
+        let mut running = self.running.take().unwrap();
+        running.connection.close(code).await;
+        until(|| self.logs().contains("Discord refused the connection")).await;
+        assert!(!running.task.is_finished(), "a restart uses up a sign-in");
+        assert!(!health::is_healthy(&self.dir.path().join("health")));
+        running.stop.send(()).unwrap();
+        let code = within(running.task).await.unwrap();
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
     }
 
     /// Stops the bot and starts it again a minute later, with the same database.

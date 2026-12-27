@@ -1,5 +1,4 @@
 use public_server_bot::{
-    app::logging,
     privacy_check::{self, Check, Report, Tally},
     testing::{
         BOT, CHANNEL, GUILD, Logs, TOKEN,
@@ -9,7 +8,7 @@ use public_server_bot::{
         until,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::future::pending;
 use std::{collections::HashMap, io::Write as _};
 use tracing::Level;
@@ -27,23 +26,21 @@ fn check(server: &FakeGateway, http: &FakeHttp) -> Check {
     }
 }
 
-#[tokio::test]
-async fn reports_counts_and_never_text() {
-    let logs = Logs::default();
-    let _guard = tracing::subscriber::set_default(logging(Level::DEBUG, logs.clone()));
-    let mention = format!("<@{BOT}> {PRIVATE}");
+fn with(mut message: Value, id: u64, changes: &[(&str, Value)]) -> Value {
+    message["id"] = json!(id.to_string());
+    for (field, value) in changes {
+        message[*field] = value.clone();
+    }
+    message
+}
+
+/// Runs the check with these live messages and this history, and returns the report.
+async fn report(live: &[Value], history: &[Value]) -> Report {
+    let (logs, _guard) = Logs::collect(Level::DEBUG);
     let server = FakeGateway::start().await;
     let http = FakeHttp::start(vec![
         ("/applications/@me", 200, application(1 << 19)),
-        (
-            "/channels/300/messages?limit=10",
-            200,
-            json!([
-                message(PRIVATE, &[]),
-                message("", &[]),
-                message(&mention, &[BOT])
-            ]),
-        ),
+        ("/channels/300/messages?limit=10", 200, json!(history)),
     ])
     .await;
     let check = check(&server, &http);
@@ -51,65 +48,133 @@ async fn reports_counts_and_never_text() {
         let (mut connection, identify) = server.accept_ready().await;
         // GUILDS and GUILD_MESSAGES, without MESSAGE_CONTENT.
         assert_eq!(identify["d"]["intents"], 1 | 1 << 9);
-        let mut elsewhere = message(PRIVATE, &[]);
-        elsewhere["channel_id"] = json!("301");
-        let mut own = message(PRIVATE, &[]);
-        own["author"] = user(BOT, true);
-        let events = [message("", &[]), message(&mention, &[BOT]), elsewhere, own];
-        for (sequence, event) in (2..).zip(events) {
+        for (sequence, event) in (2..).zip(live) {
+            let event = event.clone();
             connection.dispatch(sequence, "MESSAGE_CREATE", event).await;
         }
         // Sent last, and unreadable, so it is skipped with a warning.
         connection
-            .dispatch(6, "MESSAGE_CREATE", json!({"content": PRIVATE}))
+            .dispatch(100, "MESSAGE_CREATE", json!({"content": PRIVATE}))
             .await;
         connection.closed().await
     };
     let watched = until(|| logs.text().contains("could not be read"));
     let (report, closed) = tokio::join!(privacy_check::run(&check, watched), discord);
-    let report = report.unwrap();
     assert_eq!(closed, Some(1000));
+    let report = report.unwrap();
+    let text = format!("{report} {}", logs.text());
+    assert!(!text.contains(PRIVATE), "{text}");
+    report
+}
+
+#[tokio::test]
+async fn hidden_text_is_proven_by_the_history() {
+    let mention = format!("<@{BOT}> {PRIVATE}");
+    let live = [
+        with(message("", &[]), 1, &[]),
+        with(message(&mention, &[BOT]), 2, &[]),
+        with(message(PRIVATE, &[]), 3, &[("channel_id", json!("301"))]),
+        with(message(PRIVATE, &[]), 4, &[("author", user(BOT, true))]),
+        with(message("", &[]), 5, &[]),
+    ];
+    let history = [
+        with(message(PRIVATE, &[]), 1, &[]),
+        with(message(&mention, &[BOT]), 2, &[]),
+        // Not seen live, so it is not compared.
+        with(message(PRIVATE, &[]), 6, &[]),
+        // Without content, so it proves nothing.
+        with(message("", &[]), 5, &[]),
+    ];
+    let report = report(&live, &history).await;
+    let tally = |messages, received| Tally { messages, received };
     assert_eq!(
         report,
         Report {
             setting_on: true,
-            live: Tally {
-                messages: 1,
-                with_content: 0
-            },
-            history: Tally {
-                messages: 2,
-                with_content: 1
-            },
+            compared: 2,
+            live: tally(1, 0),
+            nested: tally(0, 0),
         }
     );
-    assert!(report.is_conclusive());
     let text = report.to_string();
-    assert!(text.contains("live_content_received: no"), "{text}");
-    assert!(text.contains("history_content_received: yes"), "{text}");
-    assert!(!text.contains(PRIVATE), "{text}");
-    assert!(!logs.text().contains(PRIVATE), "{}", logs.text());
+    for line in [
+        "history_content_received: yes",
+        "live_content_received: no",
+        "nested_content_received: unknown",
+        "conclusive: true",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let off = Report {
+        setting_on: false,
+        ..report
+    };
+    assert!(off.to_string().ends_with("conclusive: false"));
 }
 
-#[test]
-fn a_check_that_saw_nothing_is_inconclusive() {
-    let seen = Tally {
-        messages: 1,
-        with_content: 0,
-    };
-    let nothing = Tally::default();
-    for (setting_on, live, history) in [
-        (false, seen, seen),
-        (true, nothing, seen),
-        (true, seen, nothing),
+#[tokio::test]
+async fn text_that_arrives_live_is_reported() {
+    let seen = [with(message(PRIVATE, &[]), 1, &[])];
+    let text = report(&seen, &seen).await.to_string();
+    assert!(text.contains("\nlive_content_received: yes"), "{text}");
+    assert!(text.ends_with("conclusive: true"), "{text}");
+
+    let sticker = json!([{"id": "9", "name": "synthetic", "format_type": 1}]);
+    let sticker = [with(message("", &[]), 1, &[("sticker_items", sticker)])];
+    let text = report(&sticker, &sticker).await.to_string();
+    assert!(text.contains("\nlive_content_received: yes"), "{text}");
+}
+
+#[tokio::test]
+async fn without_proof_that_text_exists_the_check_is_inconclusive() {
+    let empty = with(message("", &[]), 1, &[]);
+    // Someone joined.
+    let notice = with(message("", &[]), 1, &[("type", json!(7))]);
+    let filled = with(message(PRIVATE, &[]), 1, &[]);
+    for (live, history) in [
+        (vec![], vec![filled.clone()]),
+        (vec![empty.clone()], vec![]),
+        (vec![empty.clone()], vec![empty]),
+        (vec![notice.clone()], vec![notice.clone()]),
+        // Even if the history held text for it.
+        (vec![notice], vec![filled]),
     ] {
-        let report = Report {
-            setting_on,
-            live,
-            history,
-        };
-        assert!(!report.is_conclusive());
-        assert!(report.to_string().ends_with("conclusive: false"));
+        let text = report(&live, &history).await.to_string();
+        assert!(text.contains("\nlive_content_received: unknown"), "{text}");
+        assert!(text.ends_with("conclusive: false"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn text_nested_in_a_mention_is_reported() {
+    let original = with(message(PRIVATE, &[]), 1, &[]);
+    let hidden = with(message("", &[]), 1, &[]);
+    let own = with(original.clone(), 1, &[("author", user(BOT, true))]);
+    let reply = |nested: Value| {
+        let changes = [
+            ("type", json!(19)),
+            (
+                "message_reference",
+                json!({"message_id": "1", "channel_id": "300"}),
+            ),
+            ("referenced_message", nested),
+        ];
+        with(message(&format!("<@{BOT}>"), &[BOT]), 2, &changes)
+    };
+    let snapshot = json!([{"message": message(PRIVATE, &[])}]);
+    let forward = with(reply(Value::Null), 2, &[("message_snapshots", snapshot)]);
+    let history = std::slice::from_ref(&original);
+    for (live, verdict) in [
+        (reply(original.clone()), "yes"),
+        (forward, "yes"),
+        (reply(hidden), "no"),
+        (reply(Value::Null), "no"),
+        // The bot may always read its own messages.
+        (reply(own), "unknown"),
+    ] {
+        let text = report(&[live], history).await.to_string();
+        let line = format!("\nnested_content_received: {verdict}\n");
+        assert!(text.contains(&line), "{verdict}: {text}");
     }
 }
 

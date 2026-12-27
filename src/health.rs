@@ -58,6 +58,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_long_ago_is_not_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("health");
+        // In 2020.
+        fs::write(&path, "1600000000").unwrap();
+        assert!(!is_healthy(&path));
+        assert!(now() > 1_700_000_000);
+    }
+
+    #[test]
     fn an_unwritable_path_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(record(dir.path(), true).is_err());

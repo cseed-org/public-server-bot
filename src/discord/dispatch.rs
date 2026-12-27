@@ -5,12 +5,12 @@ use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
-    time,
+    time::{self, Instant},
 };
 
-/// Events waiting for a handler. When it is full, new ones are dropped.
+/// Events waiting for a handler, in each lane. When it is full, new ones are dropped.
 const QUEUE: usize = 256;
-/// Handlers running at the same time.
+/// Handlers running at the same time, in each lane.
 const HANDLERS: usize = 16;
 /// Ends a handler that hangs, so it cannot hold its place forever.
 const HANDLER_LIMIT: Duration = Duration::from_secs(120);
@@ -18,9 +18,33 @@ const HANDLER_LIMIT: Duration = Duration::from_secs(120);
 const FINISH_LIMIT: Duration = Duration::from_secs(8);
 
 pub(super) struct Dispatcher {
+    /// Discord gives up on a button press after 3 seconds, so presses never wait behind other
+    /// events: each kind has its own queue and places.
+    interactions: Lane,
+    events: Lane,
+    tasks: JoinSet<()>,
+}
+
+struct Lane {
     queue: mpsc::Sender<Incoming>,
     worker: JoinHandle<()>,
-    tasks: JoinSet<()>,
+}
+
+impl Lane {
+    fn start(features: Vec<Arc<dyn Feature>>, context: Arc<Context>) -> Self {
+        let (queue, events) = mpsc::channel(QUEUE);
+        let worker = tokio::spawn(work(events, features, context));
+        Self { queue, worker }
+    }
+
+    /// Handles what is already waiting, until `deadline`.
+    async fn finish(mut self, deadline: Instant) {
+        drop(self.queue);
+        if time::timeout_at(deadline, &mut self.worker).await.is_err() {
+            tracing::warn!("stopping before every event was handled");
+            self.worker.abort();
+        }
+    }
 }
 
 impl Dispatcher {
@@ -31,17 +55,20 @@ impl Dispatcher {
                 tasks.spawn(task);
             }
         }
-        let (queue, events) = mpsc::channel(QUEUE);
-        let worker = tokio::spawn(work(events, features, Arc::new(context)));
+        let context = Arc::new(context);
         Self {
-            queue,
-            worker,
+            interactions: Lane::start(features.clone(), context.clone()),
+            events: Lane::start(features, context),
             tasks,
         }
     }
 
     pub(super) fn dispatch(&self, incoming: Incoming) {
-        if self.queue.try_send(incoming).is_err() {
+        let lane = match incoming {
+            Incoming::Interaction(_) => &self.interactions,
+            _ => &self.events,
+        };
+        if lane.queue.try_send(incoming).is_err() {
             tracing::error!("too many events are waiting; one was dropped");
         }
     }
@@ -55,11 +82,11 @@ impl Dispatcher {
 
     pub(super) async fn finish(mut self) {
         self.tasks.shutdown().await;
-        drop(self.queue);
-        if time::timeout(FINISH_LIMIT, &mut self.worker).await.is_err() {
-            tracing::warn!("stopping before every event was handled");
-            self.worker.abort();
-        }
+        let deadline = Instant::now() + FINISH_LIMIT;
+        tokio::join!(
+            self.interactions.finish(deadline),
+            self.events.finish(deadline)
+        );
     }
 }
 
