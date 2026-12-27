@@ -72,6 +72,7 @@ Set everything up in `bot.env` and `secrets/` first. If the roles feature is set
 - Such a role stays blocked. Create a new role in Discord and use that one. Roles that were only used in practice mode are not blocked, so check the roles before you turn practice mode off for the first time.
 - If you take the roles feature out of `bot.env` afterwards, the bot stays in practice mode and unhealthy.
 - For another server, use a new database.
+- Before you use a restored or a new database, set `PRACTICE_MODE=true` in `bot.env`, and check that the dashboard answers. An older copy may not know that practice mode was turned on, and the bot no longer recognises roles that it used after that copy.
 
 ## Privacy check
 
