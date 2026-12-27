@@ -7,7 +7,7 @@ use crate::{
     error::{Failure, SendError},
     store::Store,
 };
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use secrecy::SecretString;
 use std::{
     fmt,
@@ -481,7 +481,39 @@ impl Outbound {
 
     /// Changes a role and records it in `role_log`, before and after.
     pub async fn change_role(&self, change: RoleChange) -> Result<Sent, SendError> {
-        let id = self.log_role_change(change).await?;
+        let at = self.clock.now();
+        let id = self
+            .store
+            .call(move |db| log_role_change(db, change, at))
+            .await
+            .map_err(Failure::from)?;
+        self.logged_role_change(change, id).await
+    }
+
+    /// The same, but only if the change is still `due` when its log entry is written, in one
+    /// transaction. Otherwise nothing happens, and it returns `None`.
+    pub async fn change_role_if(
+        &self,
+        change: RoleChange,
+        due: fn(&Connection, Id<UserMarker>) -> rusqlite::Result<bool>,
+    ) -> Result<Option<Sent>, SendError> {
+        let at = self.clock.now();
+        let logged = self.store.call(move |db| {
+            let tx = db.transaction()?;
+            if !due(&tx, change.member)? {
+                return Ok(None);
+            }
+            let id = log_role_change(&tx, change, at)?;
+            tx.commit()?;
+            Ok(Some(id))
+        });
+        match logged.await.map_err(Failure::from)? {
+            Some(id) => self.logged_role_change(change, id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn logged_role_change(&self, change: RoleChange, id: i64) -> Result<Sent, SendError> {
         self.rehearse(change).await;
         let result = self
             .send("a role change", || self.senders.roles.change(change))
@@ -491,10 +523,12 @@ impl Outbound {
             Ok(Sent::Practice) => "practice",
             Err(_) => "failed",
         };
-        let update = "UPDATE role_log SET status = ?1 WHERE id = ?2";
+        // The entry may have been deleted meanwhile, and its ID used again for someone else.
+        let update = "UPDATE role_log SET status = ?1 WHERE id = ?2 AND discord_id = ?3";
+        let member = change.member.get().cast_signed();
         let logged = self
             .store
-            .call(move |db| db.execute(update, params![status, id]))
+            .call(move |db| db.execute(update, params![status, id, member]))
             .await;
         if let Err(error) = logged {
             // The change itself is over, so report that and not this.
@@ -502,32 +536,25 @@ impl Outbound {
         }
         result
     }
+}
 
-    async fn log_role_change(&self, change: RoleChange) -> Result<i64, Failure> {
-        let at = self.clock.now();
-        let action = match change.action {
-            RoleAction::Add => "add",
-            RoleAction::Remove => "remove",
-        };
-        let id = self
-            .store
-            .call(move |db| {
-                db.execute(
-                    "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'started')",
-                    params![
-                        at,
-                        change.member.get().cast_signed(),
-                        change.role.get().cast_signed(),
-                        action,
-                        change.reason
-                    ],
-                )?;
-                Ok(db.last_insert_rowid())
-            })
-            .await?;
-        Ok(id)
-    }
+fn log_role_change(db: &Connection, change: RoleChange, at: i64) -> rusqlite::Result<i64> {
+    let action = match change.action {
+        RoleAction::Add => "add",
+        RoleAction::Remove => "remove",
+    };
+    db.execute(
+        "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'started')",
+        params![
+            at,
+            change.member.get().cast_signed(),
+            change.role.get().cast_signed(),
+            action,
+            change.reason
+        ],
+    )?;
+    Ok(db.last_insert_rowid())
 }
 
 #[cfg(test)]
