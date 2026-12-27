@@ -745,8 +745,16 @@ const HIDDEN: char = '*';
 
 type Words = Vec<String>;
 
+/// One way to read a text.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Reading {
+    words: Words,
+    /// The words that follow punctuation, by position.
+    breaks: BTreeSet<usize>,
+}
+
 /// Ordinary uses of the phrases. They hide only their own words: the rest of the message is still
-/// checked. Keep each one narrow, because a missed call for help is worse than a false alarm.
+/// checked. Do not add more: a missed call for help is worse than a false alarm.
 const HARMLESS: &[&str] = &[
     "do it in java",
     "do it in python",
@@ -761,8 +769,6 @@ const HARMLESS: &[&str] = &[
     "hearing voices wrong",
     "isnt responding to my email",
     "isnt responding to my emails",
-    "needs me at the booth",
-    "needs me at the table",
     "not responding to my email",
     "not responding to my emails",
     "painful way to deploy",
@@ -771,9 +777,6 @@ const HARMLESS: &[&str] = &[
     "painless way to deploy",
     "painless way to install",
     "painless way to set up",
-    "run sh again",
-    "running sh again",
-    "stop the pain of",
     "stopped responding to my email",
     "stopped responding to my emails",
     "was jumped into the group",
@@ -788,7 +791,6 @@ const THINGS: &[&str] = &[
     "browser",
     "button",
     "calendar",
-    "claude",
     "container",
     "dashboard",
     "database",
@@ -796,7 +798,6 @@ const THINGS: &[&str] = &[
     "form",
     "github",
     "laptop",
-    "link",
     "page",
     "process",
     "screen",
@@ -807,16 +808,13 @@ const THINGS: &[&str] = &[
     "wifi",
 ];
 
-/// What they do, after the name of the thing.
+/// What they do, after the name of the thing. Without "is" or "has", it can be about a person, as
+/// in "she left the server not responding".
 const STOPPED: &[&str] = &[
     "has stopped responding",
     "is not responding",
     "is still not responding",
     "is unresponsive",
-    "isnt responding",
-    "not responding",
-    "still isnt responding",
-    "stopped responding",
 ];
 
 /// A longer text is checked only at its start and end, this many characters at each. One character
@@ -877,32 +875,38 @@ pub fn may_need_help(text: &str) -> bool {
     // "Do not" is also "don't".
     let short = text.replace("can not", "cant").replace("will not", "wont");
     let short = short.replace(" not", "nt");
+    // Only "is not" can be about a thing, so keep it.
+    let short = short.replace("isnt responding", "is not responding");
     let mut readings = BTreeSet::new();
     for text in [text, short] {
         // "1" can stand for two letters.
         for letter in ['i', 'l'] {
-            readings.insert(words(&without_disguise(&text, letter)));
+            readings.insert(read(&without_disguise(&text, letter)));
         }
-        readings.insert(words(&text));
+        readings.insert(read(&text));
     }
-    readings.iter().any(|reading| is_listed(reading))
+    readings.iter().any(is_listed)
 }
 
-fn is_listed(words: &[String]) -> bool {
-    let text = words.join(" ");
+fn is_listed(reading: &Reading) -> bool {
+    let text = reading.words.join(" ");
     let mut anywhere = LISTS.anywhere.iter();
-    let left = without_harmless(words);
+    let left = without_harmless(reading);
     anywhere.any(|listed| text.contains(listed))
         || (0..left.len()).any(|at| is_listed_at(&left, at))
 }
 
-/// The words, with an empty one for each that belongs to an ordinary use of a phrase.
-fn without_harmless(words: &[String]) -> Words {
+/// The words, with an empty one for each that belongs to an ordinary use of a phrase. Such a use
+/// has no punctuation inside.
+fn without_harmless(Reading { words, breaks }: &Reading) -> Words {
     let mut left = words.to_vec();
     for (at, word) in words.iter().enumerate() {
         let after = words.get(at + 1..).unwrap_or_default();
         let uses = LISTS.harmless.get(word).into_iter().flatten();
         for rest in uses.filter(|rest| after.starts_with(rest)) {
+            if breaks.range(at + 1..=at + rest.len()).next().is_some() {
+                continue;
+            }
             let used = left.iter_mut().skip(at).take(rest.len() + 1);
             used.for_each(String::clear);
         }
@@ -1050,13 +1054,24 @@ fn without_disguise(text: &str, one: char) -> String {
 
 /// The words of a plain text in the forms that the lists use. Letters that stand alone, as in
 /// "k i l l", are also joined.
-fn words(text: &str) -> Words {
+fn read(text: &str) -> Reading {
     let mut words = Words::new();
+    let mut breaks = BTreeSet::new();
+    let mut after_break = false;
     let mut alone = String::new();
     let mut joined = Words::new();
-    let split = text.split(|one: char| !one.is_alphanumeric() && one != HIDDEN);
-    let split = split.map(|word| word.trim_matches(HIDDEN));
-    for word in split.filter(|word| !word.is_empty()) {
+    let between = |one: char| !one.is_alphanumeric() && one != HIDDEN;
+    for part in text.split_inclusive(between) {
+        let word = part.trim_end_matches(between);
+        let punctuation = part[word.len()..].contains(|one: char| !one.is_whitespace());
+        let word = word.trim_matches(HIDDEN);
+        if !word.is_empty() && std::mem::take(&mut after_break) {
+            breaks.insert(words.len());
+        }
+        after_break |= punctuation;
+        if word.is_empty() {
+            continue;
+        }
         if word.chars().count() == 1 {
             alone.push_str(word);
         } else {
@@ -1075,7 +1090,11 @@ fn words(text: &str) -> Words {
     }
     joined.extend(endings(&alone));
     words.extend(joined);
-    words
+    Reading { words, breaks }
+}
+
+fn words(text: &str) -> Words {
+    read(text).words
 }
 
 /// "ikms" of "i k m s", and what is left without the first letters: "kms".
@@ -1180,20 +1199,25 @@ mod tests {
             "i want to die, the bot is not responding",
             "the bot is not responding and my friend is not responding",
             "claude keeps telling me to do it in rust, the voices too",
+            "he is by the server. is not responding",
         ] {
             assert!(may_need_help(text), "{text}");
         }
         assert!(!may_need_help(
-            "the bot is not responding, site isn't responding"
+            "the bot is not responding, site is not responding"
         ));
     }
 
-    /// Officers prefer these false alarms to a missed overdose.
+    /// Officers prefer these false alarms to a missed call for help.
     #[test]
-    fn pills_and_whole_bottles_always_count() {
+    fn some_false_alarms_are_on_purpose() {
         for text in [
             "i built a pill reminder app that counts pills",
             "can i bring a whole bottle of soda to saturdays",
+            "buildspace server not responding, who do i ask",
+            "run sh again and it still fails",
+            "can someone stop the pain of merge conflicts",
+            "nobody needs me at the table, can i go to saturdays instead",
         ] {
             assert!(may_need_help(text), "{text}");
         }

@@ -90,6 +90,11 @@ impl Help {
             now,
         );
     }
+
+    #[cfg(test)]
+    pub(super) fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
 }
 
 fn forget_old(given: &mut VecDeque<Helped>, now: i64) {
@@ -183,8 +188,8 @@ mod tests {
         let help = Help::default();
         assert!(help.claim(Id::new(1), Id::new(10), 1000));
         help.forget(1000 + HOUR - 1);
-        assert_eq!(help.0.lock().unwrap().len(), 1);
+        assert_eq!(help.count(), 1);
         help.forget(1000 + HOUR);
-        assert_eq!(help.0.lock().unwrap().len(), 0);
+        assert_eq!(help.count(), 0);
     }
 }

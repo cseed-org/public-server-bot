@@ -59,7 +59,7 @@ This remains afterwards:
 
 - **Your Discord ID**, in the list of people the bot has met. Without it, the bot would invite you again.
 - **Messages in the officer channel** about your role changes or a second account. Officers can delete those by hand. The bot takes your name out of help requests there itself, or asks officers to delete them.
-- **Threads with the bot's answers to your @mentions.** Discord hides them after an hour without a message, but they stay public. They may stay even if you delete your message. Officers can delete them by hand.
+- **The bot's answers to your @mentions, and the threads it started for them.** Discord hides such a thread after an hour without a message, but it stays public. They may stay even if you delete your message. Officers can delete them by hand.
 - **Emails at Resend**, for up to 30 days.
 - **Backups.** There are none yet. Once there are, deleted data can stay in one until that backup is deleted. This page will then say for how long.
 - **Your roles and your cseed membership.** Deleting the bot's data does not change them. If you are still in Launchpad, the bot gives you those roles again and stores that.

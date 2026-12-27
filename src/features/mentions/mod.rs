@@ -523,6 +523,7 @@ impl Feature for Mentions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Fakes;
 
     const ANSWERS_HERE: &str = "\
 ## No clear answer
@@ -563,6 +564,29 @@ Alpha.
 
     fn approved() -> String {
         knowledge::approve(ANSWERS_HERE)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hourly_job_forgets_whom_the_bot_pointed_to_help() {
+        let fakes = Fakes::new();
+        let knowledge = Knowledge::parse(&approved()).unwrap();
+        let mentions = Mentions::new(BTreeSet::new(), false, knowledge);
+        let now = fakes.context.clock.now();
+        assert!(mentions.help.claim(Id::new(1), Id::new(2), now));
+        let job = tokio::spawn(mentions.tasks(&fakes.context).remove(0));
+        // Paused time jumps ahead. The database does not, so wait for the job's part in it.
+        let next_hour = async || {
+            tokio::time::sleep(HOURLY).await;
+            fakes.context.store.call(|_| Ok(())).await.unwrap();
+        };
+        next_hour().await;
+        assert_eq!(mentions.help.count(), 1);
+        fakes.clock.advance(60 * 60);
+        next_hour().await;
+        next_hour().await;
+        assert_eq!(mentions.help.count(), 0);
+        assert!(!job.is_finished());
+        job.abort();
     }
 
     /// Returns the problems, and the intents of the registered feature.
