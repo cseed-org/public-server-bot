@@ -703,6 +703,7 @@ async fn another_server_does_not_change_the_health() {
 /// A backup can keep the database busy for long. Discord waits 3 seconds for an answer to a press.
 #[tokio::test]
 async fn a_busy_database_does_not_hold_up_events() {
+    let (logs, _guard) = Logs::collect(Level::INFO);
     let server = FakeGateway::start().await;
     let (features, seen, _) = recorders();
     let bot = Bot::with_times(&server.url, features, Duration::from_secs(300), SOON);
@@ -730,6 +731,16 @@ async fn a_busy_database_does_not_hold_up_events() {
         let handled = tokio::time::timeout(Duration::from_secs(3), handled).await;
         assert!(handled.is_ok(), "the press was handled too late");
     }
+    // However long it lasts, it stays a problem.
+    tokio::time::sleep(SOON * 10).await;
+    let text = logs.text();
+    let last = text.lines().rfind(|line| line.contains("the database "));
+    let last = last.unwrap_or_default();
+    assert!(
+        last.ends_with("does not work: it does not answer"),
+        "{text}"
+    );
+    assert!(!health::is_healthy(&bot.health_file()));
 
     release.send(()).unwrap();
     job.await.unwrap().unwrap();

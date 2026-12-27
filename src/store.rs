@@ -370,6 +370,18 @@ mod tests {
         set.await.unwrap();
     }
 
+    #[test]
+    fn a_failing_disk_means_that_nothing_can_be_saved() {
+        let reason = |code| {
+            let error = rusqlite::ffi::Error::new(code);
+            cannot_save(&rusqlite::Error::SqliteFailure(error, None))
+        };
+        for code in [rusqlite::ffi::SQLITE_IOERR, rusqlite::ffi::SQLITE_CANTOPEN] {
+            assert_eq!(reason(code), Some("the disk could not be read or written"));
+        }
+        assert_eq!(reason(rusqlite::ffi::SQLITE_CONSTRAINT), None);
+    }
+
     #[tokio::test]
     async fn a_database_that_cannot_save_is_a_problem_until_it_can() {
         for (breaks, repairs, reason) in [
