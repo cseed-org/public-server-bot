@@ -1954,7 +1954,9 @@ async fn the_owner_of_an_address_can_ask_three_times_a_month() {
     let bot = Bot::new();
     let mut got = 0;
     for _ in 0..25 {
-        got += i32::from(mailed(&bot.email(PERSON, EMAIL).await).is_some());
+        let seen = bot.email(PERSON, EMAIL).await;
+        got += i32::from(mailed(&seen).is_some());
+        assert_eq!(notices(&seen), [""; 0], "it was one person, not several");
         bot.fakes.clock.advance(DAY);
     }
     assert_eq!(got, 3);
