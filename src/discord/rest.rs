@@ -196,9 +196,11 @@ impl Rest {
             "allowed_mentions": AllowedMentions::default(),
         });
         if let Some(reply_to) = reply_to {
-            // If that message is gone by now, this is posted without the reference.
+            // If that message is gone by now, this is posted without the reference. With a marker,
+            // it is an answer to that message only, so it is not posted at all.
+            let only_as_reply = marker.is_some();
             body["message_reference"] =
-                json!({"message_id": reply_to, "fail_if_not_exists": false});
+                json!({"message_id": reply_to, "fail_if_not_exists": only_as_reply});
         }
         if let Some(marker) = marker {
             body["nonce"] = marker.into();
@@ -261,15 +263,17 @@ impl Rest {
 
     async fn check_channel(&self, channel: Id<ChannelMarker>) -> Result<(), SendError> {
         let channel = self.channel(channel).await?;
-        match channel["type"].as_u64() {
-            Some(TEXT_CHANNEL | ANNOUNCEMENT_CHANNEL) => {}
+        // Every post in a forum is a thread that a member started. The bot only replies there.
+        let forum = match channel["type"].as_u64() {
+            Some(TEXT_CHANNEL | ANNOUNCEMENT_CHANNEL) => false,
+            Some(FORUM | MEDIA_CHANNEL) => true,
             Some(kind) if THREADS.contains(&kind) => {
                 return Err(SendError::Refused(
                     "MENTIONS_CHANNEL_IDS names a thread; it needs the channel instead",
                 ));
             }
             _ => return Err(NO_THREADS),
-        }
+        };
         let roles = self.roles().await?;
         let bot = self
             .fetch(self.own_id().await?)
@@ -278,7 +282,7 @@ impl Rest {
         let allowed = allowed(&channel, &roles, &bot, self.guild);
         let lacks = |permission: Permissions| allowed & u128::from(permission.bits()) == 0;
         let problem = match (
-            lacks(Permissions::CREATE_PUBLIC_THREADS),
+            !forum && lacks(Permissions::CREATE_PUBLIC_THREADS),
             lacks(Permissions::SEND_MESSAGES_IN_THREADS),
         ) {
             _ if lacks(Permissions::VIEW_CHANNEL) => return Err(CANNOT_SEE),
@@ -292,7 +296,7 @@ impl Rest {
                 "the bot lacks Read Message History in a channel where it answers"
             }
             // For the reply in the channel when a thread cannot be made.
-            _ if lacks(Permissions::SEND_MESSAGES) => {
+            _ if !forum && lacks(Permissions::SEND_MESSAGES) => {
                 "the bot lacks Send Messages in a channel where it answers"
             }
             _ => return Ok(()),
@@ -361,6 +365,8 @@ impl Rest {
 
 const TEXT_CHANNEL: u64 = 0;
 const ANNOUNCEMENT_CHANNEL: u64 = 5;
+const FORUM: u64 = 15;
+const MEDIA_CHANNEL: u64 = 16;
 /// In an announcement channel, public and private.
 const THREADS: std::ops::RangeInclusive<u64> = 10..=12;
 
@@ -480,7 +486,7 @@ impl ChannelMessages for Rest {
             let opened = self
                 .client
                 .create_thread_from_message(channel, message, name)
-                .auto_archive_duration(AutoArchiveDuration::Day)
+                .auto_archive_duration(AutoArchiveDuration::Hour)
                 .await;
             // A thread has the same ID as the message it was started from.
             let thread = message.cast();

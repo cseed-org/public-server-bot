@@ -796,8 +796,6 @@ async fn without_a_thread_the_reply_goes_into_the_channel() {
         // Something else, such as too many threads.
         (refused, None, Some(refused)),
         (refused, Some(SendError::Temporary("x")), Some(refused)),
-        // Nobody's fault.
-        (MESSAGE_GONE, None, None),
     ] {
         let fakes = Fakes::new();
         let (feature, alerts) = feature_with_alerts();
@@ -816,6 +814,23 @@ async fn without_a_thread_the_reply_goes_into_the_channel() {
         let told: Vec<_> = told.into_iter().map(Err).collect();
         assert_eq!(*alerts.lock().unwrap(), told);
     }
+}
+
+/// The person took it back, so the reply must not show up in the channel.
+#[tokio::test]
+async fn a_deleted_mention_gets_no_reply() {
+    let fakes = Fakes::new();
+    let (feature, alerts) = feature_with_alerts();
+    *fakes.world.no_threads.lock().unwrap() = Some(MESSAGE_GONE);
+    say_nothing(&feature, &fakes, "I don't feel safe").await;
+    say_nothing(&feature, &fakes, "when does alpha start?").await;
+    assert_eq!(*alerts.lock().unwrap(), []);
+}
+
+async fn say_nothing(feature: &Mentions, fakes: &Fakes, text: &str) {
+    let mention = mention(500 + text.len() as u64, PERSON, text);
+    feature.handle(mention, &fakes.context).await.unwrap();
+    assert_eq!(fakes.world.effects(), []);
 }
 
 #[tokio::test]
@@ -853,9 +868,10 @@ async fn lost_answers_never_give_two_threads_or_two_replies() {
     for (lost_threads, lost_messages, place, works) in [
         (1, 0, 500, true),
         (2, 2, 500, true),
-        // Whether the thread exists is unknown, so the reply goes into the channel.
-        (3, 0, CHANNEL, true),
-        (3, 2, CHANNEL, true),
+        // Whether the thread exists is unknown, so the bot tries to write there.
+        (3, 0, 500, true),
+        (3, 2, 500, true),
+        (3, 3, 500, false),
         // The reply may be there, so the bot does not add another one anywhere.
         (0, 3, 500, false),
     ] {

@@ -4,11 +4,11 @@ When someone @mentions the bot in an allowed channel, it starts a thread from th
 
 ## Threads
 
-- **In a channel**, every reply goes into a new public thread, buttons included. Nothing is posted in the channel itself. All threads have the same name, "Thread name" in `knowledge/cseed.md`, because the name shows in the channel list and could otherwise give away a question about safety. Discord hides a thread after 24 hours without a message, and anyone can still open it.
+- **In a channel**, every reply goes into a new public thread, buttons included. Nothing is posted in the channel itself. All threads have the same name, "Thread name" in `knowledge/cseed.md`, because the name shows in the channel list and could otherwise give away a question about safety. Discord hides a thread after one hour without a message, so that threads do not pile up. **It stays public:** everyone who can see the channel can still open it. It probably also stays if the person deletes their message.
 - **In a thread**, the bot replies in that thread, whoever started it. The thread counts as allowed if its channel is in `MENTIONS_CHANNEL_IDS`. The bot asks Discord which channel that is. If it cannot find out, it stays silent and logs it.
 - **Follow-up questions** must @mention the bot again. It never gets the text of other messages, in threads either.
-- **If a thread cannot be started**, the bot replies in the channel. Officers are told through the alerts of the roles feature, with the name of the missing permission: at once, then once a day while it lasts, and again when it is solved. Without the roles feature, it is only in the log. If the message was deleted, nobody is told.
-- **If Discord's answer is lost**, the bot tries again. This cannot make a second thread or a second reply. If it stays unclear whether the reply arrived, the bot does not send another one.
+- **If a thread cannot be started**, the bot replies in the channel. Officers are told through the alerts of the roles feature, with the name of the missing permission: at once, then once a day while it lasts, and again when it is solved. Without the roles feature, it is only in the log. If the person deleted their message, the bot says nothing and tells nobody.
+- **If Discord's answer is lost**, the bot tries again. This cannot make a second thread or a second reply. If it stays unclear whether the thread was opened, the bot tries to write there before it uses the channel. If it stays unclear whether the reply arrived, the bot does not send another one.
 
 ## Permissions
 
@@ -22,7 +22,9 @@ The bot's role needs these in each allowed channel:
 | Read Message History | Replying to a message, and reading earlier ones |
 | Send Messages | Replying in the channel when a thread cannot be started |
 
-At the start and every hour, the bot checks them, with the channel's own settings included, and tells officers the first problem it finds. It also reports a channel of a type that has no such threads, such as a forum or a voice channel, and a thread's ID in `MENTIONS_CHANNEL_IDS`.
+At the start and every hour, the bot checks them, with the channel's own settings included, and tells officers the first problem it finds. It also reports a voice channel or another type without such threads, and a thread's ID in `MENTIONS_CHANNEL_IDS`.
+
+A forum can be in `MENTIONS_CHANNEL_IDS` too. The bot answers in the post where it was mentioned, so it needs only View Channel, Send Messages in Threads and Read Message History there.
 
 ## Settings
 
@@ -64,7 +66,7 @@ If a message has a word or phrase that can mean self-harm, danger or harassment 
 
 For this list only, the bot also reads words that are written in disguise, such as "k1ll", "k i l l", "k*ll", special letters and hidden characters. The list has a few phrases in Spanish, Chinese, Vietnamese and Korean. The file says which come from official pages. Someone who speaks the language should check the others.
 
-**The list cannot notice everyone.** It noticed 35 of 40 messages that were written by someone who had not seen it. It also notices harmless ones, such as "kill my process", so the text must fit both. Officers should still read the channel.
+**The list cannot notice everyone.** It noticed 36 of 40 messages that were written by someone who had not seen it, and only 10 of 20 less direct ones from a reviewer. So every reply without a clear answer names 911 and 988. In a very long message, only the start and the end are checked. It also notices harmless ones, such as "kill my process", so the text must fit both. Officers should still read the channel.
 
 ### Evaluation
 

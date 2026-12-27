@@ -41,6 +41,8 @@ Note: Sent with up to three buttons when no wording fits. Each button is an appr
 Answer:
 I'm not sure which of these you mean. Press one to see the answer. Only you will see it. If none fits, please ask an officer in this server, or email questions@cseed.co.
 
+If you are in danger, call 911. In a crisis, call or text 988.
+
 ## Someone may need help
 
 Status: draft
@@ -197,7 +199,7 @@ Membership is for University of Washington students at Seattle, Bothell and Taco
 ## I never got the confirmation email
 
 Status: draft
-Note: This is about the website's email, not the code that this bot sends. If the join page changes, check the limits: three emails a day, and 24 hours for the link.
+Note: DO NOT APPROVE before the bot's verification is live, because only that has the **Get help** button. This is about the website's email, not the code that this bot sends. If the join page changes, check the limits: three emails a day, and 24 hours for the link.
 
 - [I didn't get the | I haven't gotten the | I never received the | I didn't receive the | never got the | didn't get the | where is the | where is my] confirmation email
 - I didn't get an email after I joined

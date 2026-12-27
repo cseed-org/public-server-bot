@@ -645,7 +645,7 @@ async fn a_thread_is_started_from_a_message_or_found_again() {
     let line = "POST /api/v10/channels/300/messages/500/threads";
     assert_eq!(request.line, line);
     let body: Value = serde_json::from_str(&request.body).unwrap();
-    assert_eq!(body, json!({"name": "name", "auto_archive_duration": 1440}));
+    assert_eq!(body, json!({"name": "name", "auto_archive_duration": 60}));
 
     server.answer(("/threads", 400, error(160_004)));
     assert_eq!(open().await, Ok(Id::new(500)));
@@ -794,12 +794,25 @@ async fn the_check_of_a_channel_names_the_missing_permission() {
         (5, ""),
         (11, "names a thread"),
         (2, "no such threads"),
-        (15, "no such"),
+        (13, "no such"),
+        (15, ""),
+        (16, ""),
     ] {
         let channel = json!({"type": kind, "permission_overwrites": []});
         let reason = check(all, none, channel).await;
         assert_eq!(reason.is_empty(), expected.is_empty(), "{kind}");
         assert!(reason.contains(expected), "{kind}: {reason}");
+    }
+    // Members start the threads of a forum, so the bot needs less there.
+    let forum = || json!({"type": 15, "permission_overwrites": []});
+    assert_eq!(check(VIEW | HISTORY | IN_THREADS, none, forum()).await, "");
+    for (missing, expected) in [
+        (VIEW, "lacks View Channel"),
+        (HISTORY, "lacks Read Message History"),
+        (IN_THREADS, "lacks Send Messages in Threads in"),
+    ] {
+        let reason = check(all - missing, none, forum()).await;
+        assert!(reason.contains(expected), "{expected}: {reason}");
     }
     server.answer(("GET /api/v10/channels/300", 403, error(50_001)));
     let hidden = rest.check_access(Id::new(CHANNEL)).await.unwrap_err();

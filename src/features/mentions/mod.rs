@@ -20,7 +20,7 @@ use crate::{
     Boxed,
     config::Reader,
     error::{Failure, SendError},
-    outbound::{MESSAGE_GONE, Outgoing, Sent},
+    outbound::{MESSAGE_GONE, Outgoing},
 };
 use knowledge::{Entry, Knowledge, Lookup};
 use limits::{Claim, Help};
@@ -278,70 +278,84 @@ impl Mentions {
         };
         let now = context.clock.now();
         let claim = limits::claim(&context.store, mention, now).await?;
+        // Only here, because a long text takes a while.
+        let at_risk = claim != Claim::Repeated && may_need_help(&mention.text);
         // The limits never keep someone from being pointed to help.
-        let help = || {
-            may_need_help(&mention.text)
-                && self.help.claim(mention.author, mention.message.cast(), now)
-        };
+        let help = || at_risk && self.help.claim(mention.author, mention.message.cast(), now);
         let reply = match claim {
-            Claim::Answer => self.choose(mention, context).await,
-            Claim::Refuse | Claim::Ignore if help() => self.choose(mention, context).await,
+            Claim::Answer => self.choose(mention, at_risk, context).await,
+            Claim::Refuse | Claim::Ignore if help() => self.choose(mention, at_risk, context).await,
             Claim::Refuse => message(&self.knowledge.too_many, &[]),
             Claim::Ignore | Claim::Repeated => {
                 tracing::info!("{HANDLED}");
                 return Ok(());
             }
         };
-        let _sent = if mention.channel == parent {
-            self.reply_in_new_thread(mention, &reply, context).await?
+        if mention.channel == parent {
+            self.reply_in_new_thread(mention, &reply, context).await?;
         } else {
             self.reply_in_same_thread(mention, parent, &reply, context)
-                .await?
-        };
+                .await?;
+        }
         tracing::info!("{HANDLED}");
         Ok(())
     }
 
     /// Starts a thread from the mention and answers there. If that is refused, answers in the
-    /// channel.
+    /// channel. If the person deleted the mention, says nothing.
     async fn reply_in_new_thread(
         &self,
         mention: &Mention,
         reply: &Outgoing,
         context: &Context,
-    ) -> Result<Sent, SendError> {
+    ) -> Result<(), SendError> {
         let outbound = &context.outbound;
         let (channel, message) = (mention.channel, mention.message);
         let name = &self.knowledge.thread_name.answer;
         // The same for every try, so that no try can add a second reply.
         let marker = message.get();
-        match insist(|| outbound.open_thread(channel, message, name)).await {
-            Ok(Some(thread)) => {
-                self.threads.blocked.store(false, Ordering::Relaxed);
-                match insist(|| outbound.post_once(thread, None, reply, marker)).await {
-                    Ok(sent) => return Ok(sent),
-                    // It may be there after all, and a second reply is worse than none.
-                    Err(error @ SendError::Temporary(_)) => return Err(error),
-                    Err(error) => match outbound.check_channel(channel).await {
-                        Err(problem @ SendError::Refused(_)) => self.no_thread(channel, problem),
-                        _ => self.no_thread(channel, error),
-                    },
-                }
+        let opened = insist(|| outbound.open_thread(channel, message, name)).await;
+        let thread = match opened {
+            Ok(thread) => thread,
+            Err(MESSAGE_GONE) => {
+                tracing::info!("a mention was deleted before the reply");
+                return Ok(());
             }
-            // Practice mode. The line below logs the reply too.
-            Ok(None) => {}
-            Err(MESSAGE_GONE) => tracing::info!("the mention was deleted, so it has no thread"),
-            Err(error @ SendError::Temporary(_)) => self.no_thread(channel, error),
-            Err(error) => match outbound.check_channel(channel).await {
-                // This names the missing permission.
-                Err(problem @ SendError::Refused(_)) => self.no_thread(channel, problem),
-                _ => {
-                    self.threads.blocked.store(true, Ordering::Relaxed);
-                    self.no_thread(channel, error);
+            // Discord may have opened it, with the same ID as the message.
+            Err(SendError::Temporary(_)) => Some(message.cast()),
+            Err(error) => {
+                match outbound.check_channel(channel).await {
+                    // This names the missing permission.
+                    Err(problem @ SendError::Refused(_)) => self.no_thread(channel, problem),
+                    _ => {
+                        self.threads.blocked.store(true, Ordering::Relaxed);
+                        self.no_thread(channel, error);
+                    }
                 }
-            },
+                None
+            }
+        };
+        // In practice mode there is no thread. The last line logs the reply too.
+        if let Some(thread) = thread {
+            match insist(|| outbound.post_once(thread, None, reply, marker)).await {
+                Ok(_) => {
+                    self.threads.blocked.store(false, Ordering::Relaxed);
+                    return Ok(());
+                }
+                // It may be there after all, and a second reply is worse than none.
+                Err(error @ SendError::Temporary(_)) => return Err(error),
+                Err(_) if opened.is_err() => {
+                    tracing::warn!(%channel, "a thread was not opened: Discord did not answer");
+                }
+                Err(error) => match outbound.check_channel(channel).await {
+                    Err(problem @ SendError::Refused(_)) => self.no_thread(channel, problem),
+                    _ => self.no_thread(channel, error),
+                },
+            }
         }
-        insist(|| outbound.post_once(channel, Some(message), reply, marker)).await
+        insist(|| outbound.post_once(channel, Some(message), reply, marker))
+            .await
+            .map(|_| ())
     }
 
     fn no_thread(&self, channel: Id<ChannelMarker>, error: SendError) {
@@ -356,7 +370,7 @@ impl Mentions {
         parent: Id<ChannelMarker>,
         reply: &Outgoing,
         context: &Context,
-    ) -> Result<Sent, SendError> {
+    ) -> Result<(), SendError> {
         let outbound = &context.outbound;
         let (thread, message) = (mention.channel, mention.message);
         let sent = insist(|| outbound.post_once(thread, Some(message), reply, message.get())).await;
@@ -366,15 +380,14 @@ impl Mentions {
         {
             self.no_thread(parent, problem);
         }
-        sent
+        sent.map(|_| ())
     }
 
     /// Picks one of the officers' texts. Never log which: with the time and the stored rows, that
     /// would say something about a person.
-    async fn choose(&self, mention: &Mention, context: &Context) -> Outgoing {
+    async fn choose(&self, mention: &Mention, at_risk: bool, context: &Context) -> Outgoing {
         let mut found = self.knowledge.look_up(&mention.text);
-        if matches!(found, Lookup::NeedsTopic) && self.read_earlier && !may_need_help(&mention.text)
-        {
+        if matches!(found, Lookup::NeedsTopic) && self.read_earlier && !at_risk {
             let history = context.history.before(mention.channel, mention.message);
             match history.await {
                 Ok(earlier) => {
@@ -389,7 +402,7 @@ impl Mentions {
             }
         }
         let Lookup::Clear(entry) = found else {
-            return self.offer(&mention.text);
+            return self.offer(&mention.text, at_risk);
         };
         if entry.approved {
             message(entry, &[])
@@ -399,10 +412,10 @@ impl Mentions {
     }
 
     /// The closest questions as buttons, or only the way to help for someone who may need it.
-    fn offer(&self, question: &str) -> Outgoing {
+    fn offer(&self, question: &str, at_risk: bool) -> Outgoing {
         let knowledge = &self.knowledge;
-        let offers = knowledge.offers(question);
-        let text = if may_need_help(question) {
+        let offers = knowledge.offers(question, at_risk);
+        let text = if at_risk {
             &knowledge.help_reply
         } else {
             &knowledge.closest_reply

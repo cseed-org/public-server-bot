@@ -450,7 +450,7 @@ async fn a_conversation_stays_in_its_thread() {
         opened.line,
         "POST /api/v10/channels/300/messages/600/threads"
     );
-    let name = json!({"name": "Bot answers", "auto_archive_duration": 1440});
+    let name = json!({"name": "Bot answers", "auto_archive_duration": 60});
     assert_eq!(body(&opened), name);
 
     let mut press = press(&app, 700);
@@ -547,8 +547,42 @@ async fn without_the_permission_the_bot_replies_in_the_channel() {
     app.stop().await;
     let [post] = posts(&app).try_into().unwrap();
     assert_eq!(places(&app), ["300"]);
-    assert_eq!(post["message_reference"]["message_id"], "600");
+    let reference = json!({"message_id": "600", "fail_if_not_exists": true});
+    assert_eq!(post["message_reference"], reference);
     assert_ne!(post["allowed_mentions"]["replied_user"], true);
     assert!(app.logs().contains("could not go into a thread"));
     app.assert_private(&[PRIVATE, "when does"]);
+}
+
+/// Whether Discord opened the thread is unknown, so the bot looks there before it uses the channel.
+#[tokio::test]
+async fn after_an_outage_the_reply_goes_into_the_thread_if_there_is_one() {
+    for (status, expected) in [(200, vec!["600"]), (404, vec!["600", "300"])] {
+        let mut app = TestApp::start(setup(false)).await;
+        let lost = ("/messages/600/threads", 502, json!({}));
+        app.discord.answer(lost);
+        let thread = (
+            "POST /api/v10/channels/600/messages",
+            status,
+            message("", &[]),
+        );
+        app.discord.answer(thread);
+        app.event("MESSAGE_CREATE", mention(600, "when does alpha start?"))
+            .await;
+        app.stop().await;
+        assert_eq!(app.discord.matching("/threads").len(), 3);
+        assert_eq!(places(&app), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_mention_gets_no_reply_anywhere() {
+    let mut app = TestApp::start(setup(false)).await;
+    let gone = json!({"code": 10_008, "message": "synthetic"});
+    app.discord.answer(("/messages/600/threads", 404, gone));
+    app.event("MESSAGE_CREATE", mention(600, "when does alpha start?"))
+        .await;
+    app.stop().await;
+    assert_eq!(app.discord.matching("/threads").len(), 1);
+    assert!(posts(&app).is_empty());
 }

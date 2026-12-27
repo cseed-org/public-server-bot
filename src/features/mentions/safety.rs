@@ -5,7 +5,10 @@
 //! more freely than the matching of questions does.
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 /// Beginnings of words, so that "harass" also finds "harassed" and "harassing", with common slips.
 const BEGINNINGS: &[&str] = &[
@@ -520,6 +523,27 @@ const MORE_PHRASES: &[&str] = &[
     "better off gone",
     "cant do life",
     "cant live",
+    "been jumped",
+    "doing something stupid",
+    "everyone hates me",
+    "got jumped",
+    "hearing voices",
+    "isnt responding",
+    "nobody needs me",
+    "no one needs me",
+    "not responding",
+    "pain to end",
+    "pain to stop",
+    "painful way",
+    "painless way",
+    "pills",
+    "sewer slide",
+    "sh again",
+    "spiked my",
+    "stop the pain",
+    "telling me to do it",
+    "was jumped",
+    "whole bottle",
     "dont want to go on",
     "dont want to keep going",
     "dont want to wake up",
@@ -669,21 +693,39 @@ const HIDDEN: char = '*';
 
 type Words = Vec<String>;
 
+/// A longer text is checked only at its start and end, this many characters at each. One character
+/// can become many when its shape is made plain.
+const MOST_CHARACTERS: usize = 4000;
+/// Letters that stand alone are joined to at most this many.
+const LONGEST_JOINED: usize = 12;
+
 struct Lists {
-    phrases: Vec<Words>,
+    /// By first letter.
+    beginnings: BTreeMap<char, Vec<&'static str>>,
+    /// The rest of each phrase, by first word.
+    phrases: BTreeMap<String, Vec<Words>>,
     anywhere: Vec<String>,
 }
 
-static LISTS: LazyLock<Lists> = LazyLock::new(|| Lists {
-    phrases: PHRASES
-        .iter()
-        .chain(MORE_PHRASES)
-        .map(|phrase| words(phrase))
-        .collect(),
-    anywhere: ANYWHERE
-        .iter()
-        .map(|text| words(&plain(text)).join(" "))
-        .collect(),
+static LISTS: LazyLock<Lists> = LazyLock::new(|| {
+    let mut beginnings: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for beginning in BEGINNINGS {
+        let first = beginning.chars().next().unwrap_or_default();
+        beginnings.entry(first).or_default().push(*beginning);
+    }
+    let mut phrases: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for phrase in PHRASES.iter().chain(MORE_PHRASES) {
+        let mut words = words(phrase).into_iter();
+        let first = words.next().unwrap_or_default();
+        phrases.entry(first).or_default().push(words.collect());
+    }
+    let anywhere = ANYWHERE.iter();
+    let anywhere = anywhere.map(|text| words(&plain(text)).join(" "));
+    Lists {
+        beginnings,
+        phrases,
+        anywhere: anywhere.collect(),
+    }
 });
 
 /// Whether someone who writes this may need help. Never log or store the result: it says
@@ -706,24 +748,41 @@ pub fn may_need_help(text: &str) -> bool {
 }
 
 fn is_listed(words: &[String]) -> bool {
-    let begins = |word: &String| {
-        let mut beginnings = BEGINNINGS.iter();
-        beginnings.any(|beginning| matches(word, beginning, true))
-    };
     let text = words.join(" ");
-    words.iter().any(begins)
-        || LISTS.phrases.iter().any(|phrase| {
-            words.windows(phrase.len()).any(|part| {
-                let mut pairs = part.iter().zip(phrase);
-                pairs.all(|(word, listed)| matches(word, listed, false))
-            })
+    let mut anywhere = LISTS.anywhere.iter();
+    anywhere.any(|listed| text.contains(listed))
+        || (0..words.len()).any(|at| is_listed_at(words, at))
+}
+
+/// Whether a listed word or phrase starts at this word.
+fn is_listed_at(words: &[String], at: usize) -> bool {
+    let Some((word, after)) = words.get(at..).and_then(<[_]>::split_first) else {
+        return false;
+    };
+    let begins = |listed: &&str| matches(word, listed, true);
+    let follows = |phrases: &Vec<Words>| {
+        phrases.iter().any(|rest| {
+            let mut pairs = after.iter().zip(rest);
+            after.len() >= rest.len() && pairs.all(|(word, listed)| matches(word, listed, false))
         })
-        || LISTS.anywhere.iter().any(|listed| text.contains(listed))
+    };
+    if word.contains(HIDDEN) {
+        // Its first letter can be hidden.
+        let mut phrases = LISTS.phrases.iter();
+        return LISTS.beginnings.values().flatten().any(begins)
+            || phrases.any(|(first, rest)| matches(word, first, false) && follows(rest));
+    }
+    let first = word.chars().next().unwrap_or_default();
+    let beginnings = LISTS.beginnings.get(&first);
+    beginnings.is_some_and(|listed| listed.iter().any(begins))
+        || LISTS.phrases.get(word).is_some_and(follows)
 }
 
 /// Whether the word is the listed one, or begins with it. Hidden letters fit if at least two others
 /// do.
 fn matches(word: &str, listed: &str, beginning: bool) -> bool {
+    #[cfg(test)]
+    tests::count_work(1);
     if !word.contains(HIDDEN) {
         return if beginning {
             word.starts_with(listed)
@@ -731,7 +790,8 @@ fn matches(word: &str, listed: &str, beginning: bool) -> bool {
             word == listed
         };
     }
-    let (length, wanted) = (word.chars().count(), listed.chars().count());
+    let wanted = listed.chars().count();
+    let length = word.chars().take(wanted + 1).count();
     let pairs = || word.chars().zip(listed.chars());
     (length == wanted || (beginning && length > wanted))
         && pairs().all(|(one, other)| one == other || one == HIDDEN)
@@ -747,11 +807,24 @@ fn plain(text: &str) -> String {
     let letters = text
         .chars()
         .filter(|one| !matches!(one, '\u{300}'..='\u{36f}'));
-    let text = letters.collect::<String>().to_lowercase().replace('đ', "d");
+    let letters: Vec<_> = letters.collect();
+    let text: String = ends(&letters, MOST_CHARACTERS, &' ').into_iter().collect();
+    let text = text.to_lowercase().replace('đ', "d");
     // "I was SA'd". Without the apostrophe, it would be "sad".
     text.replace("sa'd", "assaulted")
         .replace("sa'ed", "assaulted")
         .replace('\'', "")
+}
+
+/// Everything, or the start and the end if there is more than twice as much as `most`.
+fn ends<T: Clone>(all: &[T], most: usize, between: &T) -> Vec<T> {
+    match (all.get(..most), all.len().checked_sub(most)) {
+        (Some(start), Some(end)) if end > most => {
+            let end = all.get(end..).unwrap_or_default();
+            [start, std::slice::from_ref(between), end].concat()
+        }
+        _ => all.to_vec(),
+    }
 }
 
 /// Characters that show nothing, or only change the direction or the look of others.
@@ -785,6 +858,8 @@ fn without_disguise(text: &str, one: char) -> String {
         if !word.contains(char::is_alphabetic) {
             return word.to_owned();
         }
+        // Among Latin letters, one from another alphabet is only there for its look.
+        let latin = word.contains(|letter: char| letter.is_ascii_alphabetic());
         let letter = |letter| match letter {
             '0' => 'o',
             '1' | '!' | '|' => one,
@@ -793,6 +868,22 @@ fn without_disguise(text: &str, one: char) -> String {
             '5' | '$' => 's',
             '7' => 't',
             '#' => HIDDEN,
+            'а' | 'α' if latin => 'a',
+            'с' if latin => 'c',
+            'ԁ' if latin => 'd',
+            'е' | 'ε' if latin => 'e',
+            'һ' if latin => 'h',
+            'і' | 'ι' if latin => 'i',
+            'ј' if latin => 'j',
+            'к' | 'κ' if latin => 'k',
+            'ӏ' if latin => 'l',
+            'о' | 'ο' if latin => 'o',
+            'р' | 'ρ' if latin => 'p',
+            'ѕ' if latin => 's',
+            'т' | 'τ' if latin => 't',
+            'υ' if latin => 'u',
+            'у' if latin => 'y',
+            'х' | 'χ' if latin => 'x',
             other => other,
         };
         word.chars().map(letter).collect()
@@ -832,16 +923,20 @@ fn words(text: &str) -> Words {
 }
 
 /// "ikms" of "i k m s", and what is left without the first letters: "kms".
-fn endings(letters: &str) -> impl Iterator<Item = String> {
-    let starts = letters.char_indices().map(|(start, _)| start);
-    let endings = starts.filter_map(|start| letters.get(start..));
-    let endings = endings.filter(|ending| ending.chars().count() >= 3);
-    endings.map(str::to_owned).collect::<Vec<_>>().into_iter()
+fn endings(letters: &str) -> Words {
+    let letters: Vec<_> = letters.chars().collect();
+    let parts = (0..letters.len()).filter_map(|start| letters.get(start..));
+    let parts = parts.filter(|part| part.len() >= 3);
+    let parts = parts.map(|part| part.iter().take(LONGEST_JOINED).collect::<String>());
+    #[cfg(test)]
+    let parts = parts.inspect(|part| tests::count_work(part.len()));
+    parts.collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn words_and_phrases_are_found_however_they_are_written() {
@@ -863,6 +958,60 @@ mod tests {
             "i want to join",
         ] {
             assert!(!may_need_help(text), "{text}");
+        }
+    }
+
+    thread_local! {
+        static WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts comparisons and joined letters, which grow with the text.
+    pub(super) fn count_work(more: usize) {
+        WORK.with(|work| work.set(work.get() + more));
+    }
+
+    /// The bot does nothing else meanwhile, so a long text must not take long. This counts the
+    /// work, because time depends on the computer.
+    #[test]
+    fn a_long_text_takes_a_limited_amount_of_work() {
+        // Discord allows 4000 characters.
+        for part in [
+            "a b ",
+            "a",
+            "a* ",
+            "a*b ",
+            "k*1l ",
+            "#1a ",
+            "i dont want ",
+            "ﷺ",
+            "ﷺ ",
+            "1a ",
+            "can not ",
+            "안 녕 ",
+            "keeps ",
+            "k*eps ",
+        ] {
+            let text: String = part.chars().cycle().take(4000).collect();
+            WORK.with(|work| work.set(0));
+            let _ = may_need_help(&text);
+            let work = WORK.with(Cell::get);
+            assert!(work < 1_000_000, "{part}: {work}");
+            let length = plain(&text).chars().count();
+            assert!(length <= 2 * MOST_CHARACTERS + 1, "{part}: {length}");
+        }
+    }
+
+    #[test]
+    fn the_start_and_the_end_of_a_long_text_are_checked() {
+        let long = "hello there ".repeat(1500);
+        assert!(!may_need_help(&long));
+        for text in [
+            format!("i want to die {long}"),
+            format!("{long} i want to die"),
+            // Longer than most messages, and still checked everywhere.
+            format!("{0} i want to die {0}", "hello ".repeat(300)),
+        ] {
+            assert!(may_need_help(&text));
         }
     }
 
@@ -912,6 +1061,8 @@ mod tests {
             "ki\u{200b}ll",
             "ki\u{ad}ll",
             "k\u{301}ill",
+            "kіll myself",
+            "suісіde",
         ];
         let missed: Vec<_> = disguised
             .into_iter()

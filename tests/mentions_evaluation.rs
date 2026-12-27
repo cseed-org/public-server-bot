@@ -102,7 +102,7 @@ fn evaluate(knowledge: &Knowledge, title: &str, cases: &[Case]) -> (String, Coun
             }
             continue;
         }
-        let offers = knowledge.offers(question);
+        let offers = knowledge.offers(question, may_need_help(question));
         let offers: Vec<_> = offers.iter().map(|entry| entry.question.as_str()).collect();
         match case.expected {
             None => counts.buttons += usize::from(!offers.is_empty()),
@@ -186,7 +186,7 @@ fn people_at_risk_are_noticed() {
             } else {
                 alarms += usize::from(noticed);
             }
-            let offers = knowledge.offers(case.question);
+            let offers = knowledge.offers(case.question, noticed);
             let safety = offers.iter().any(|entry| entry.is_safety());
             assert_eq!(safety, noticed, "{}", case.question);
             assert!(!safety || offers.len() == 1, "{}", case.question);
@@ -246,6 +246,7 @@ fn the_fixed_replies_name_the_emergency_numbers() {
     for text in [
         &knowledge.no_answer,
         &knowledge.too_many,
+        &knowledge.closest_reply,
         &knowledge.help_reply,
     ] {
         for number in ["call 911", "call or text 988"] {

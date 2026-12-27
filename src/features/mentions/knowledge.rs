@@ -6,7 +6,6 @@
 
 use super::{
     closest::{Closest, Words},
-    safety::may_need_help,
     words::{Vocabulary, is_reference, is_small_talk, without_people},
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -21,6 +20,8 @@ const LONGEST_ANSWER: usize = 1500;
 const MOST_CHOICES: usize = 100;
 /// How many of the last messages can say what the conversation is about.
 const CLOSE_BY: usize = 2;
+/// The closest questions are chosen with this many words, so that a long message takes no longer.
+const MOST_WORDS: usize = 100;
 /// "Do I need an idea?" becomes "Do I need an idea for buildspace?".
 const BEFORE_TOPIC: [&str; 5] = ["at", "for", "in", "of", "to"];
 
@@ -469,13 +470,14 @@ impl Knowledge {
     }
 
     /// What to offer when no answer is clear: at most three approved questions, closest first.
-    /// If the writer may need help, only the safety entry, and nothing until it is approved.
+    /// If the writer is `at_risk`, only the safety entry, and nothing until it is approved.
     #[must_use]
-    pub fn offers(&self, question: &str) -> Vec<&Entry> {
-        if may_need_help(question) {
+    pub fn offers(&self, question: &str, at_risk: bool) -> Vec<&Entry> {
+        if at_risk {
             return self.safety().into_iter().collect();
         }
         let mut words = self.vocabulary.words(question);
+        words.truncate(MOST_WORDS);
         words.retain(|word| !is_reference(word));
         let words = words.into_iter().collect();
         let offered = |index: usize| {
