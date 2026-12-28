@@ -58,6 +58,25 @@ pub fn client() -> Result<reqwest::Client, Failure> {
         .map_err(|_| Failure("the HTTPS client could not be set up"))
 }
 
+/// Stops reading as soon as the answer exceeds the memory limit.
+pub(crate) async fn read_answer(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(part) = response.chunk().await.ok()? {
+        if part.len() > limit - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&part);
+    }
+    Some(body)
+}
+
+pub(crate) async fn read_json(
+    response: reqwest::Response,
+    limit: usize,
+) -> Option<serde_json::Value> {
+    serde_json::from_slice(&read_answer(response, limit).await?).ok()
+}
+
 /// A Discord message. It can never ping anyone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outgoing {

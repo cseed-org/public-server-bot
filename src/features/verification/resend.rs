@@ -3,7 +3,7 @@
 use crate::{
     Boxed,
     error::SendError,
-    outbound::{Mail, MailSender},
+    outbound::{Mail, MailSender, read_answer},
 };
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -77,7 +77,10 @@ impl Resend {
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .map_or(self.pause, Duration::from_secs);
         // Only searched for Resend's own error names, because it can repeat the address.
-        let answer = response.text().await.unwrap_or_default();
+        let body = read_answer(response, super::ANSWER_LIMIT)
+            .await
+            .unwrap_or_default();
+        let answer = String::from_utf8_lossy(&body);
         Err(match status {
             StatusCode::TOO_MANY_REQUESTS if answer.contains("quota_exceeded") => {
                 (SendError::Refused("Resend's email quota is used up"), None)
@@ -178,6 +181,15 @@ mod tests {
                 "text": "Text",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_uses_the_status_for_retries() {
+        let (short, expected) = send(429, json!({})).await;
+        let message = format!("{}quota_exceeded", "x".repeat(64 * 1024));
+        let (long, actual) = send(429, json!({"message": message})).await;
+        assert_eq!(long, short);
+        assert_eq!(actual.requests().len(), expected.requests().len());
     }
 
     #[tokio::test]
