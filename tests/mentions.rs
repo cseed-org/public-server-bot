@@ -11,7 +11,7 @@ use public_server_bot::{
     },
     outbound::{MESSAGE_GONE, Outgoing},
     store::Store,
-    testing::{CHANNEL, Effect, Fakes, Logs, PERSON, payloads},
+    testing::{CHANNEL, Effect, Fakes, Logs, PERSON, payloads, standing_still},
 };
 use std::sync::{Arc, Mutex};
 use tracing::Level;
@@ -430,13 +430,21 @@ fn feature_with(answers: &str) -> Mentions {
     Mentions::new([Id::new(CHANNEL)].into(), false, knowledge)
 }
 
+/// A slow computer must not use up the short time for a press.
+async fn handle_press(feature: &Mentions, fakes: &Fakes, press: Incoming) {
+    tokio::time::pause();
+    let handled = standing_still(feature.handle(press, &fakes.context)).await;
+    tokio::time::resume();
+    handled.unwrap();
+}
+
 /// Presses a button, and returns the new private answers.
 async fn press(feature: &Mentions, fakes: &Fakes, id: u64, custom_id: &str) -> Vec<String> {
     let before = fakes.world.effects().len();
     let mut press = payloads::button(custom_id, true);
     press.id = Id::new(id);
     let press = Incoming::Interaction(Arc::new(press));
-    feature.handle(press, &fakes.context).await.unwrap();
+    handle_press(feature, fakes, press).await;
     let new = fakes.world.effects().split_off(before).into_iter();
     new.map(|effect| {
         let Effect::Response(response) = effect else {
@@ -452,18 +460,18 @@ async fn press(feature: &Mentions, fakes: &Fakes, id: u64, custom_id: &str) -> V
     .collect()
 }
 
-/// For tests with paused time. Time runs until the claim is saved, because paused time would jump
-/// past the limit for that.
+/// For tests with paused time. It stands still until the claim is saved, and then jumps past the
+/// pauses between tries.
 async fn handle_paused(feature: &Mentions, fakes: &Fakes, event: Incoming) -> Result<(), Failure> {
-    tokio::time::resume();
     let mut handled = feature.handle(event, &fakes.context);
-    let saved = tokio::select! {
-        biased;
-        result = &mut handled => Some(result),
-        _ = fakes.context.store.call(|_| Ok(())) => None,
-    };
-    tokio::time::pause();
-    match saved {
+    let saved = standing_still(async {
+        tokio::select! {
+            biased;
+            result = &mut handled => Some(result),
+            _ = fakes.context.store.call(|_| Ok(())) => None,
+        }
+    });
+    match saved.await {
         Some(result) => result,
         None => handled.await,
     }
@@ -594,7 +602,7 @@ async fn presses_have_their_own_limit() {
     other.id = Id::new(1);
     other.member.as_mut().unwrap().user.as_mut().unwrap().id = Id::new(401);
     let other = Incoming::Interaction(Arc::new(other));
-    feature.handle(other, &fakes.context).await.unwrap();
+    handle_press(&feature, &fakes, other).await;
     let Some(Effect::Response(response)) = fakes.world.effects().pop() else {
         panic!("no answer");
     };
@@ -807,10 +815,10 @@ async fn a_database_that_hangs_does_not_hold_back_help() {
     // What the database still saves later keeps a repeated event from being answered again.
     drop(release);
     assert_eq!(rows(&fakes.context.store).await, 2);
-    tokio::time::resume();
     let before = fakes.world.effects().len();
     for event in [help, press] {
-        feature.handle(event, &fakes.context).await.unwrap();
+        let handled = feature.handle(event, &fakes.context);
+        standing_still(handled).await.unwrap();
     }
     assert_eq!(fakes.world.effects().len(), before);
 }
