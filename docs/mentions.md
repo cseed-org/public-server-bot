@@ -36,7 +36,7 @@ A forum can be in `MENTIONS_CHANNEL_IDS` too. The bot answers in the post where 
 **Read this before turning on `MENTIONS_READ_EARLIER`:**
 
 - It works in every channel in `MENTIONS_CHANNEL_IDS`, **including a private one**. If the bot can see a private channel and its ID is in the list, the bot reads messages there. List only channels where that is fine. Private threads in a listed channel count too, if the bot is in them.
-- First pass the privacy check on the test server, and tell members in those channels.
+- **It stays off until the [privacy check](../CONTRIBUTING.md#privacy-check) has been passed** somewhere without members' messages. There is no test server for it yet. Never run the check on the real server. After that, tell members in those channels before you turn the setting on.
 - The bot reads only after someone @mentions it, and only if the question needs the name of a program, as in "when does it start?". In a thread, it reads only that thread, never the channel. It asks for the last 10 messages and skips bots. It uses only the last two from people, and only from the last 10 minutes. It looks for a program's name in them, and stores and logs nothing.
 
 ## Approve an answer

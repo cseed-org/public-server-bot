@@ -109,6 +109,22 @@ impl Owner {
         }
         panic!("no such report: {}", self.settings().await);
     }
+
+    /// Waits until the dashboard's list of bots shows this one, with practice mode like this.
+    async fn sees_running(&self, practice_mode: bool) {
+        let url = format!("{}/api/settings/bots", self.url);
+        for _ in 0..200 {
+            let answer = self.ask(client().get(&url)).await;
+            let bots = answer["bots"].as_array().unwrap();
+            let bot = bots.iter().find(|bot| bot["bot"] == "public").unwrap();
+            let this_version = bot["version"] == env!("CARGO_PKG_VERSION");
+            if this_version && bot["practiceMode"] == practice_mode {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the dashboard does not show how the bot is doing");
+    }
 }
 
 fn discord() -> Vec<Route> {
@@ -242,6 +258,7 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     let current = owner.sees(&Value::Null, &Value::Null).await;
     assert_eq!(current["settings"], from_files);
     assert_eq!(current["setupSettings"], from_files);
+    owner.sees_running(true).await;
     held_back(&app, A_BUILDER, BUILDER, 1).await;
     held_back(&app, A_MENTOR, MENTOR, 1).await;
 
@@ -260,6 +277,7 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     let current = owner.sees(&applied, &Value::Null).await;
     assert_eq!(current["settings"], new);
     assert_eq!(current["setupSettings"], from_files);
+    owner.sees_running(false).await;
 
     // Practice mode, Builder role and Mentor role.
     let builder = given(A_BUILDER, NEW_BUILDER);
