@@ -1078,6 +1078,34 @@ async fn officers_learn_which_messages_to_delete_by_hand() {
 }
 
 #[tokio::test]
+async fn the_answer_to_a_deletion_says_if_the_bot_keeps_trying() {
+    let rig = Rig::new(builders([])).await;
+    let press = officer(&format!("forget:{PERSON}"));
+    // One answer names only so many messages. The others come later.
+    for (count, more) in [(messages::LINKS, false), (messages::LINKS + 1, true)] {
+        // From an officer channel of earlier, where the bot changes nothing.
+        rig.sql(move |db| {
+            for message in 1..=count {
+                db.execute(
+                    "INSERT INTO roles_redactions (message_id, channel_id, request_id)
+                     VALUES (?1, 999, 1)",
+                    [i64::try_from(message).unwrap()],
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+        rig.roles
+            .take_out_of_messages(&press, "Deleted.".into(), &rig.fakes.context)
+            .await
+            .unwrap();
+        let answer = rig.last_edit().text;
+        assert!(answer.contains("delete them by hand"), "{answer}");
+        assert_eq!(answer.contains("keeps trying"), more, "{answer}");
+    }
+}
+
+#[tokio::test]
 async fn deletion_closes_open_requests_and_takes_the_person_out_of_the_messages() {
     let rig = waiting_help().await;
     let redactions = || {

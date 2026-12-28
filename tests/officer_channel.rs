@@ -244,6 +244,7 @@ async fn only_officers_the_bot_and_who_the_setting_names_may_see_it() {
             ],
             "",
         ),
+        ("the bot alone", vec![let_person_in(BOT)], ""),
         (
             "another role",
             vec![let_in(OTHER)],
