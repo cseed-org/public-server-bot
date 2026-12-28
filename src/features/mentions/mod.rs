@@ -582,6 +582,9 @@ Alpha.
         next_hour().await;
         assert_eq!(mentions.help.count(), 1);
         fakes.clock.advance(60 * 60);
+        // Not every minute: the check of the channels waits as long, and asks Discord.
+        tokio::time::sleep(Duration::from_secs(59 * 60)).await;
+        assert_eq!(mentions.help.count(), 1);
         next_hour().await;
         next_hour().await;
         assert_eq!(mentions.help.count(), 0);
