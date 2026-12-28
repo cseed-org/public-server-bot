@@ -11,11 +11,7 @@ use crate::{
     store::{self, StoreError},
 };
 use rusqlite::{Connection, ErrorCode, types::ValueRef};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
 use twilight_model::id::{Id, marker::UserMarker};
 
 const UNREADABLE: Failure = Failure("the old bot's file cannot be read");
