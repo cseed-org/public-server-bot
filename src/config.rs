@@ -354,6 +354,19 @@ mod tests {
             .collect()
     }
 
+    /// With another name, the bot would start with an empty volume, and the import would fill it.
+    #[test]
+    fn the_volume_keeps_its_name() {
+        let compose = include_str!("../compose.yaml");
+        for line in [
+            "name: public-server-bot-rust",
+            "      - state:/data",
+            "  state:",
+        ] {
+            assert!(compose.lines().any(|other| other == line), "{line}");
+        }
+    }
+
     #[test]
     fn the_example_has_every_setting_that_the_bot_reads() {
         let read = RefCell::new(BTreeSet::new());

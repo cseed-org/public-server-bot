@@ -80,6 +80,8 @@ sudo sh -c 'chmod 400 secrets/*'
 
 ### 5. Start it
 
+If the bot was connected to the dashboard before, turn practice mode on there first, and check it. The dashboard wins over `bot.env`.
+
 ```sh
 docker compose pull
 docker compose up --detach

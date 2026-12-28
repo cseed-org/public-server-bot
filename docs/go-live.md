@@ -11,7 +11,7 @@ The old bot keeps running during this part.
 1. Set up the new bot in a **new** folder: steps 1 to 4 of the [README](../README.md#set-it-up), then `docker compose pull`. Do not start it yet.
    - You can use the old bot's Discord application. Its token is `DISCORD_TOKEN` in the old folder's `.env`. Do not reset it in the Developer Portal, because the old bot could then no longer start.
    - Its invitation may lack permissions that the new bot needs. Compare them with the README.
-2. If the dashboard already has settings for the bot, check that practice mode is on there. What the dashboard says wins over `bot.env`.
+2. **Turn practice mode on in the dashboard**, save, and open the page again to check that it is on. The dashboard wins over `bot.env`, so `PRACTICE_MODE=true` there is not enough. Only if the page says that the bot was never connected, and nothing can be edited, is nothing saved there. Then `bot.env` counts.
 3. Find the old bot's data: `docker volume ls --filter name=bot-state`. The name starts with the old folder's name, as in `public-server-bot_bot-state`.
 
 ## 2. Switch
@@ -27,7 +27,7 @@ Do these right after each other. People who join in between are not invited.
 
    It stays stopped when the computer restarts. Never use `down --volumes` there: that deletes its data.
 2. [Import from the old bot](runbook.md#import-from-the-old-bot), so that nobody who said STOP hears from the new one.
-3. In the **new** folder, start the new bot, and check that it gets `healthy` and that the log says `practice_mode=true`:
+3. Look at the dashboard once more: practice mode must be on there, or the bot must never have been connected. Then start the new bot in the **new** folder, and check that it gets `healthy` and that the log says `practice_mode=true`. If it says `false`, stop it at once:
 
    ```sh
    docker compose up --detach
@@ -36,6 +36,8 @@ Do these right after each other. People who join in between are not invited.
    ```
 
 ## 3. Practice for a day
+
+First check in the dashboard that the bot is connected and that practice mode is on there. If nothing could be saved there before, turn it on now.
 
 Neither bot messages anyone or gives a role on this day. Look at `/roles-summary` and the log:
 
