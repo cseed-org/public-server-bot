@@ -512,14 +512,21 @@ impl Feature for Mentions {
             );
         }
         let (store, clock) = (context.store.clone(), context.clock.clone());
-        let (help, help_presses) = (self.help.clone(), self.help_presses.clone());
         let forget = async move {
             loop {
-                help.forget(clock.now());
-                help_presses.forget(clock.now());
                 if let Err(error) = limits::forget(&store, clock.now()).await {
                     tracing::error!("old questions could not be deleted: {error}");
                 }
+                tokio::time::sleep(HOURLY).await;
+            }
+        };
+        // Apart, because the database can hang.
+        let (help, help_presses) = (self.help.clone(), self.help_presses.clone());
+        let clock = context.clock.clone();
+        let forget_help = async move {
+            loop {
+                help.forget(clock.now());
+                help_presses.forget(clock.now());
                 tokio::time::sleep(HOURLY).await;
             }
         };
@@ -531,7 +538,7 @@ impl Feature for Mentions {
                 tokio::time::sleep(HOURLY).await;
             }
         };
-        vec![Box::pin(forget), Box::pin(check)]
+        vec![Box::pin(forget), Box::pin(check), Box::pin(forget_help)]
     }
 }
 
@@ -581,8 +588,9 @@ Alpha.
         knowledge::approve(ANSWERS_HERE)
     }
 
+    /// PRIVACY.md promises members at most two hours, whatever the database does.
     #[tokio::test(start_paused = true)]
-    async fn the_hourly_job_forgets_whom_the_bot_pointed_to_help() {
+    async fn whom_the_bot_pointed_to_help_is_forgotten_even_if_the_database_hangs() {
         let fakes = Fakes::new();
         let knowledge = Knowledge::parse(&approved()).unwrap();
         let mentions = Mentions::new(BTreeSet::new(), false, knowledge);
@@ -590,23 +598,29 @@ Alpha.
         let counts = || [mentions.help.count(), mentions.help_presses.count()];
         assert!(mentions.help.claim(Id::new(1), Id::new(2), now));
         assert!(mentions.help_presses.claim(Id::new(1), Id::new(2), now));
-        let job = tokio::spawn(mentions.tasks(&fakes.context).remove(0));
-        // Paused time jumps ahead. The database does not, so wait for the job's part in it.
-        let next_hour = async || {
-            tokio::time::sleep(HOURLY).await;
-            fakes.context.store.call(|_| Ok(())).await.unwrap();
-        };
-        next_hour().await;
-        assert_eq!(counts(), [1, 1]);
+        // Until the end of the test, when `_release` is dropped.
+        let (_release, hang) = std::sync::mpsc::channel::<()>();
+        let store = fakes.context.store.clone();
+        tokio::spawn(async move {
+            let hung = store.call(move |_| {
+                let _ = hang.recv();
+                Ok(())
+            });
+            hung.await
+        });
+        let mut jobs = tokio::task::JoinSet::new();
+        for job in mentions.tasks(&fakes.context) {
+            jobs.spawn(job);
+        }
+        let minutes = |minutes: u64| tokio::time::sleep(Duration::from_secs(minutes * 60));
+        minutes(1).await;
         fakes.clock.advance(60 * 60);
-        // Not every minute: the check of the channels waits as long, and asks Discord.
-        tokio::time::sleep(Duration::from_secs(59 * 60)).await;
+        // Not every minute.
+        minutes(58).await;
         assert_eq!(counts(), [1, 1]);
-        next_hour().await;
-        next_hour().await;
+        minutes(2).await;
         assert_eq!(counts(), [0, 0]);
-        assert!(!job.is_finished());
-        job.abort();
+        assert!(jobs.try_join_next().is_none());
     }
 
     /// Returns the problems, and the intents of the registered feature.
