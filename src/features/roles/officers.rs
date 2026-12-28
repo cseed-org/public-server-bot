@@ -26,6 +26,10 @@ use twilight_model::{
 pub const SUMMARY: &str = "roles-summary";
 pub const FORGET: &str = "roles-forget";
 
+/// How a help request ends if the owner has chosen another Member role since.
+const OTHER_ROLE: &str = "The Member role has changed since this request, so no role was given. Ask \
+                          them to request help again. Closed";
+
 /// A button's action, read from its `custom_id`. Treat it as something a stranger wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -387,6 +391,9 @@ impl Roles {
             action,
             reason,
         };
+        if request.kind == Kind::Help && request.role != self.settings.member {
+            return Ok((Decision::Closed, OTHER_ROLE));
+        }
         // The list is read once a day, so they may have renewed since.
         if request.kind == Kind::Review && self.is_back(request, context).await? {
             return Ok((Decision::Closed, "They are on the list again. Closed"));

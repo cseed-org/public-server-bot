@@ -900,6 +900,30 @@ async fn an_old_button_does_not_confirm_a_list_in_a_new_database() {
     assert_eq!(rig.requests().await.len(), 6);
 }
 
+#[tokio::test]
+async fn a_role_that_is_no_longer_in_the_settings_is_not_changed() {
+    let mut rig = waiting_help().await;
+    rig.roles.settings.member = Id::new(810);
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes(), []);
+    assert_eq!(rig.requests().await, [format!("help {PERSON} closed")]);
+    let text = rig.last_edit().text;
+    assert!(text.contains("Ask them to request help again"), "{text}");
+    // They can, and then get the new one.
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
+    rig.press(&officer("yes:2")).await.unwrap();
+    assert_eq!(rig.changes(), [(PERSON, 810, RoleAction::Add)]);
+
+    let mut rig = reviewed_builder().await;
+    rig.roles.settings.builder = Id::new(810);
+    rig.press(&officer("yes:1")).await.unwrap();
+    let text = rig.last_edit().text;
+    assert!(text.contains("no longer include this role"), "{text}");
+    assert_eq!(rig.changes().len(), 2, "nothing was removed");
+}
+
 // Asking for help.
 
 #[tokio::test]
