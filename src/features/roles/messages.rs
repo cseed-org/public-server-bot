@@ -200,7 +200,6 @@ pub fn role_changes(entries: &[LogEntry]) -> Outgoing {
         let _ = match (entry.status.as_str(), entry.added) {
             ("done", true) => write!(message, "\n<@{person}> got <@&{role}>"),
             ("done", false) => write!(message, "\n<@{person}> lost <@&{role}>"),
-            ("practice", _) => write!(message, "\nPractice: <@&{role}> for <@{person}>"),
             ("started", _) => write!(
                 message,
                 "\nThe bot stopped while changing <@&{role}> for <@{person}>, so check it"

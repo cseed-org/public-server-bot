@@ -1616,13 +1616,18 @@ async fn a_notice_that_waits_goes_with_the_data_of_either_person() {
     bot.send(left(PERSON)).await.0.unwrap();
     assert_eq!(bot.number(WAITING).await, 0);
     // Nobody could be told for 30 days.
-    let mut bot = started().await;
-    bot.fakes.clock.advance(29 * DAY);
-    bot.round().await;
-    assert_eq!(bot.number(WAITING).await, 1);
-    bot.fakes.clock.advance(DAY);
-    bot.round().await;
-    assert_eq!(bot.number(WAITING).await, 0);
+    for practice_mode in [false, true] {
+        let mut bot = started().await;
+        if practice_mode {
+            bot.restart_with(true);
+        }
+        bot.fakes.clock.advance(29 * DAY);
+        bot.round().await;
+        assert_eq!(bot.number(WAITING).await, 1, "{practice_mode}");
+        bot.fakes.clock.advance(DAY);
+        bot.round().await;
+        assert_eq!(bot.number(WAITING).await, 0, "{practice_mode}");
+    }
 }
 
 /// Posts every notice, but loses the answers until told otherwise. Keeps the nonces.
@@ -2439,6 +2444,50 @@ async fn proving_another_address_does_not_clear_guesses_at_this_one() {
     let counted = "SELECT count(*) FROM verification_failures WHERE address_hash IS NOT NULL";
     assert_eq!(bot.number(counted).await, guesses);
     assert!((1..=20).contains(&guesses), "{guesses}");
+}
+
+#[tokio::test]
+async fn notices_that_wait_are_sent_after_practice_mode() {
+    let mut bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
+    bot.round().await;
+    bot.hold_back();
+    let at = bot.fakes.context.clock.now();
+    bot.right_code(PERSON).await;
+    let context = &bot.fakes.context;
+    bot.feature.alert("mail", "Synthetic", None, context).await;
+    bot.run("INSERT INTO verification_marks VALUES ('deleted_meanwhile:1800000000', 0)")
+        .await;
+    let mut told = Vec::new();
+    // It is switched on and off several times.
+    for practice_mode in [true, true, false, true, false] {
+        bot.restart_with(practice_mode);
+        for _ in 0..3 {
+            bot.fakes.clock.advance(60);
+            let effects = bot.round().await;
+            let notices = notices(&effects);
+            assert!(!practice_mode || notices.is_empty(), "{notices:?}");
+            told.extend(notices.into_iter().map(str::to_owned));
+        }
+    }
+    let alert = format!("Held back since <t:{at}:f>: Synthetic.");
+    for text in ["linked to <@401>", "may have the role now", &alert] {
+        let times = told.iter().filter(|told| told.contains(text)).count();
+        assert_eq!(times, 1, "{text}: {told:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_alert_in_practice_mode_does_not_silence_the_next_real_one() {
+    let mut bot = Bot::with(Fakes::with_practice_mode(true));
+    bot.round().await;
+    let context = &bot.fakes.context;
+    bot.feature.alert("mail", "First", None, context).await;
+    bot.restart();
+    assert_eq!(notices(&bot.round().await), [""; 0]);
+    let context = &bot.fakes.context;
+    bot.feature.alert("mail", "Second", None, context).await;
+    assert_eq!(notices(&bot.fakes.world.effects()), ["Second."]);
 }
 
 #[tokio::test]

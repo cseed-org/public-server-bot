@@ -231,6 +231,8 @@ pub struct Alerts {
     known: Option<BTreeMap<Service, History>>,
     /// Put back because notices are held back, and already logged.
     waiting: BTreeSet<Service>,
+    /// Work again, but practice mode kept officers from being told.
+    solved: BTreeSet<Service>,
 }
 
 impl Alerts {
@@ -247,6 +249,7 @@ impl Alerts {
             let mut after = before.clone();
             let message = match &trouble {
                 Some(trouble) => {
+                    self.solved.remove(&service);
                     let since = *after.failing_since.get_or_insert(now);
                     if !self.waiting.remove(&service) {
                         tracing::warn!(service = service.name(), "{}", trouble.text);
@@ -265,6 +268,11 @@ impl Alerts {
                     (Ok(Sent::Yes), Some(trouble)) => {
                         after.alerted_at = Some(now);
                         after.problem = Some(trouble.text.to_owned());
+                    }
+                    // Officers still believe that it fails, so tell them after practice mode.
+                    (Ok(Sent::Practice), None) => {
+                        self.solved.insert(service);
+                        continue;
                     }
                     // In practice mode, officers were not told anything.
                     (Ok(_), _) => {}
@@ -310,7 +318,9 @@ impl Alerts {
     pub fn failing(&self) -> Vec<Service> {
         let known = self.known.iter().flatten();
         known
-            .filter(|(_, history)| history.failing_since.is_some())
+            .filter(|(service, history)| {
+                history.failing_since.is_some() && !self.solved.contains(service)
+            })
             .map(|(service, _)| *service)
             .collect()
     }

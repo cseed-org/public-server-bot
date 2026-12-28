@@ -12,7 +12,7 @@ use crate::{
     error::{Failure, SendError},
     features::Context,
     officer_channel::HELD_BACK,
-    outbound::{NonceFor, nonce},
+    outbound::{NonceFor, Sent, nonce},
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -175,7 +175,7 @@ impl Verification {
             let sent = context.outbound.officer_question(&message, marker).await;
             let id = notice.id;
             let until = match sent {
-                Ok(_) => {
+                Ok(Some(_)) => {
                     let delete = "DELETE FROM verification_notices WHERE id = ?1";
                     context
                         .store
@@ -183,8 +183,9 @@ impl Verification {
                         .await?;
                     continue;
                 }
-                // Nothing was sent. Look again in the next round.
-                Err(HELD_BACK) => now,
+                // Nothing was sent. Look again in the next round. In practice mode this is real too:
+                // the code came in an email from before.
+                Ok(None) | Err(HELD_BACK) => now,
                 Err(SendError::Refused(_)) => now + REFUSED_RETRY,
                 Err(_) => now + RETRY,
             };
@@ -210,6 +211,7 @@ impl Verification {
             // It cannot be kept, so there is only this try.
             Err(_) => post(deleted_meanwhile(now, now), context)
                 .await
+                .map(drop)
                 .map_err(Into::into),
         };
         if let Err(error) = told {
@@ -227,14 +229,15 @@ impl Verification {
             };
             let sent = post(marked(&mark, now), context).await;
             match sent {
-                Ok(()) => {
+                Ok(Sent::Yes) => {
                     context
                         .store
                         .call(move |db| people::unmark(db, &mark))
                         .await?;
                     continue;
                 }
-                Err(HELD_BACK) => return Ok(()),
+                // Only what happened outside practice mode is noted, so it waits for its end.
+                Ok(Sent::Practice) | Err(HELD_BACK) => return Ok(()),
                 Err(SendError::Refused(_)) => {
                     let until = now + REFUSED_RETRY;
                     context
@@ -244,16 +247,16 @@ impl Verification {
                 }
                 Err(_) => {}
             }
-            return sent.map_err(Into::into);
+            return sent.map(drop).map_err(Into::into);
         }
         Ok(())
     }
 }
 
-async fn post((text, marker): (String, u64), context: &Context) -> Result<(), SendError> {
+async fn post((text, marker): (String, u64), context: &Context) -> Result<Sent, SendError> {
     let message = ui::message(text, &[]);
-    context.outbound.officer_question(&message, marker).await?;
-    Ok(())
+    let posted = context.outbound.officer_question(&message, marker).await?;
+    Ok(posted.map_or(Sent::Practice, |_| Sent::Yes))
 }
 
 /// The text and nonce of a notice in `verification_marks`.

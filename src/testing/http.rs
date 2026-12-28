@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
+    sync::{OwnedRwLockWriteGuard, RwLock},
 };
 
 #[derive(Clone, Debug)]
@@ -22,7 +23,11 @@ pub struct FakeHttp {
     pub url: String,
     requests: Arc<Mutex<Vec<Request>>>,
     routes: Arc<Mutex<Vec<Route>>>,
+    held: Held,
 }
+
+/// The requests that get no answer now, by text in their line.
+type Held = Arc<Mutex<Option<(&'static str, Arc<RwLock<()>>)>>>;
 
 /// Text in the request line, the status and the body.
 pub type Route = (&'static str, u16, Value);
@@ -42,11 +47,14 @@ impl FakeHttp {
         let seen = requests.clone();
         let routes = Arc::new(Mutex::new(routes));
         let current = routes.clone();
+        let held = Held::default();
+        let waits = held.clone();
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 // By itself, because a client may keep a connection open without using it.
-                tokio::spawn(answer(stream, seen.clone(), current.clone()));
+                let answers = answer(stream, seen.clone(), current.clone(), waits.clone());
+                tokio::spawn(answers);
             }
         });
         Self {
@@ -54,7 +62,16 @@ impl FakeHttp {
             host,
             requests,
             routes,
+            held,
         }
+    }
+
+    /// Requests whose line contains `text` still arrive, but get no answer until this is dropped.
+    pub async fn hold(&self, text: &'static str) -> OwnedRwLockWriteGuard<()> {
+        let gate = Arc::new(RwLock::new(()));
+        let closed = gate.clone().write_owned().await;
+        *self.held.lock().unwrap() = Some((text, gate));
+        closed
     }
 
     /// Changes the answer from now on, for example to make the service fail.
@@ -86,6 +103,7 @@ async fn answer(
     mut stream: TcpStream,
     seen: Arc<Mutex<Vec<Request>>>,
     routes: Arc<Mutex<Vec<Route>>>,
+    held: Held,
 ) {
     // The bot gives up a request when it stops.
     let Some(request) = read(&mut stream).await else {
@@ -99,7 +117,12 @@ async fn answer(
         .map_or((404, json!({"code": 0, "message": "synthetic"})), |route| {
             (route.1, route.2.clone())
         });
+    let held = held.lock().unwrap().clone();
+    let gate = held.filter(|(text, _)| request.line.contains(text));
     seen.lock().unwrap().push(request);
+    if let Some((_, gate)) = gate {
+        drop(gate.read().await);
+    }
     let body = if body.is_null() {
         String::new()
     } else {
