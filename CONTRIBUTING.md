@@ -23,6 +23,7 @@ cargo deny --locked check                                                       
 docker build --tag public-server-bot .
 scripts/smoke-test-image.sh
 scripts/unchecked-workflows.test.sh
+scripts/release-by-tag.test.sh
 ```
 
 Do not put `[skip ci]` or similar in a commit message or pull request description: GitHub then checks nothing on `main`. A daily job opens an issue if that happened. To check such a commit, start CI, Security and CodeQL with **Run workflow**.
