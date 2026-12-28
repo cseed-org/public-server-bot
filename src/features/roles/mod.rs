@@ -17,7 +17,7 @@ use crate::{
     config::Reader,
     error::{Failure, SendError},
     officer_channel::{Audience, HELD_BACK},
-    outbound::{NonceFor, Sent, nonce},
+    outbound::{NOT_SENT, NonceFor, Sent, nonce},
 };
 use alerts::{Alerts, Service, Signals, Watched};
 use dashboard::Dashboard;
@@ -457,8 +457,8 @@ impl Roles {
                     };
                     state::mark_posted(store, posted, now).await?;
                 }
-                // It was not even tried, so the next try need not wait.
-                Ok(None) | Err(HELD_BACK) => {
+                // Nothing was sent, so the next try need not wait.
+                Ok(None) | Err(HELD_BACK | NOT_SENT) => {
                     state::not_tried(store, &next).await?;
                     break;
                 }
