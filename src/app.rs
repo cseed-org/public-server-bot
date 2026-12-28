@@ -259,6 +259,7 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
             .member_lookup
             .clone()
             .unwrap_or_else(|| Arc::new(NotSetUp)),
+        vitals: Arc::default(),
     }
 }
 

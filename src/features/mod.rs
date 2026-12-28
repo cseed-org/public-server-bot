@@ -10,6 +10,7 @@ use crate::{
     config::Reader,
     dashboard::Dashboard,
     error::{Failure, SendError},
+    health::Vitals,
     officer_channel::Audience,
     outbound::{
         ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
@@ -97,6 +98,8 @@ pub struct Context {
     /// What was said before a direct @mention. See the rules on the trait.
     pub history: Arc<dyn ChannelHistory>,
     pub member_lookup: Arc<dyn MemberLookup>,
+    /// What the health check last saw.
+    pub vitals: Arc<Vitals>,
 }
 
 /// A message in which a person directly @mentioned the bot.

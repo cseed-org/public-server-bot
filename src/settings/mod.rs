@@ -54,6 +54,8 @@ pub type Files = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 const PATH: &str = "/api/bot/settings";
 const REPORT_PATH: &str = "/api/bot/settings/current";
+/// In seconds.
+const REPORT_AGAIN: i64 = 24 * 60 * 60;
 
 /// How often to ask for a new revision.
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
@@ -389,8 +391,8 @@ pub struct Follower {
     /// The same for one that was only logged, because practice mode is on.
     rehearsed: String,
     discord_limit: Duration,
-    /// The last report that the dashboard took.
-    reported: Option<Value>,
+    /// The last report that the dashboard took, and when.
+    reported: Option<(Value, i64)>,
     report_failed: bool,
     /// The last trouble that was logged, so that each is logged once.
     logged: Option<String>,
@@ -685,16 +687,19 @@ impl Follower {
         false
     }
 
-    /// Tells the dashboard which settings are in use, if it does not know yet. The bot works the same
-    /// without: an older dashboard does not know this request.
+    /// Tells the dashboard which settings are in use, if it does not know yet, and once a day in
+    /// case its database was restored. The bot works the same without: an older dashboard does not
+    /// know this request.
     async fn report(&mut self) {
         let Some(report) = self.in_use() else { return };
-        if self.reported.as_ref() == Some(&report) {
+        let now = self.services.clock.now();
+        let known = self.reported.as_ref();
+        if known.is_some_and(|(known, at)| *known == report && now - at < REPORT_AGAIN) {
             return;
         }
         let answer = self.dashboard.post(REPORT_PATH, &report).await;
         if answer.is_ok_and(|answer| answer["ok"] == true) {
-            self.reported = Some(report);
+            self.reported = Some((report, now));
             self.report_failed = false;
         } else if !std::mem::replace(&mut self.report_failed, true) {
             tracing::warn!(
@@ -946,7 +951,9 @@ const fn explain(problem: NoAnswer) -> &'static str {
         NoAnswer::BadToken => "the dashboard's token for the bot expired or was revoked",
         NoAnswer::MissingScope => "the dashboard's token for the bot lacks the scope bot:settings",
         NoAnswer::SignIn => "Cloudflare Access refused the bot's credentials",
-        NoAnswer::Failed => "the dashboard reported an error, or does not offer settings yet",
+        NoAnswer::Invalid | NoAnswer::Failed => {
+            "the dashboard reported an error, or does not offer settings yet"
+        }
         NoAnswer::Unreadable => "the dashboard's answer could not be read",
     }
 }
