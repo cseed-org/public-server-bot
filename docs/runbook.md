@@ -1,6 +1,6 @@
 # Runbook
 
-For whoever runs the bot on its machine. The commands use the names from `compose.rust.yaml`: the image `public-server-bot-rust` and the volume `public-server-bot-rust_state`. `docker volume ls` shows the real names.
+For whoever runs the bot on its machine. Run the `docker compose` commands in the new bot's folder, unless a step says otherwise. Its volume is `public-server-bot-rust_state`. `docker volume ls` shows the real names.
 
 ## Import from the old bot
 
@@ -9,7 +9,7 @@ Do this once, before the new bot starts for the first time. It takes over from t
 - **Who said STOP.** The new bot never sends them a message on its own. If they press **Remind me** in the new bot later, they get that one reminder.
 - **Everyone else the old bot had met.** The new bot does not invite them again. Reminders from the old bot end. A new one comes only to someone who asks the new bot for it.
 
-The new bot's `bot.env` and `secrets/` must exist first. [Run the Rust bot](../CONTRIBUTING.md#run-the-rust-bot) says how to set them up. Do its first three steps, but do not start the bot.
+This is a part of [Go live](go-live.md#2-switch). The new bot's `.env`, `bot.env` and `secrets/` must exist first: do steps 1 to 4 of [Set it up](../README.md#set-it-up), but do not start the bot.
 
 1. Stop the old bot, in its folder. The new one must not run either. The import notices if the new bot runs, but **not if the old one does**:
 
@@ -20,7 +20,7 @@ The new bot's `bot.env` and `secrets/` must exist first. [Run the Rust bot](../C
 2. Create the new bot's volume without starting the bot, in the new bot's folder:
 
    ```sh
-   docker compose -f compose.rust.yaml create
+   docker compose create
    ```
 
 3. Check the names of both volumes, the old bot's first:
@@ -31,12 +31,12 @@ The new bot's `bot.env` and `secrets/` must exist first. [Run the Rust bot](../C
 
    **It must show both.** If it says that there is no such volume, stop and find the real name with `docker volume ls`. Use the real names in the next step too. With a wrong name, Docker creates a new, empty volume without a word. The import would then end with `Saved.`, but the bot would know nothing of it.
 
-4. Count first. This saves nothing:
+4. Count first, still in the new bot's folder, because the command takes the image's name from there. This saves nothing:
 
    ```sh
    docker run --rm --network none --read-only --tmpfs /tmp \
      -v public-server-bot_bot-state:/old:ro -v public-server-bot-rust_state:/data \
-     public-server-bot-rust import-old-bot /old/state.sqlite3
+     "$(docker compose config --images)" import-old-bot /old/state.sqlite3
    ```
 
 5. If the counts look right, run the same command with `--save` at the end.
@@ -45,7 +45,7 @@ The new bot's `bot.env` and `secrets/` must exist first. [Run the Rust bot](../C
 
 The command prints counts, never IDs. It only reads the old bot's file. It saves everything or nothing, and running it again changes nothing. Rows without a valid Discord ID are counted and left out. If the new bot is running, the command refuses.
 
-The old bot's `members.sqlite3` is **not** imported. It holds members' names and email addresses, and the new bot does not need it. Keep the old bot's volume while you may still go back to the old bot. After that, delete it, but only once the owner of the bot has agreed. It is also the only other copy of who said STOP, which helps if you ever have to [start with a new database](#start-with-a-new-database).
+The old bot's `members.sqlite3` is **not** imported. It holds members' names and email addresses, and the new bot does not need it. Keep the old bot's volume while you may still go back to the old bot. After that, delete it, but only once the owner of the bot has agreed. [Go live](go-live.md#5-until-the-old-bot-is-gone-for-good) says what to do with it until then. It is also the only other copy of who said STOP, which helps if you ever have to [start with a new database](#start-with-a-new-database).
 
 ## A damaged database
 
@@ -58,7 +58,7 @@ You need a root shell (`sudo -i`), and `sqlite3` for the repair (`sudo apt insta
 1. Stop the bot, in the directory with its compose file:
 
    ```sh
-   docker compose -f compose.rust.yaml stop
+   docker compose stop
    ```
 
 2. In the root shell, move all of the database's files out of the volume. Those that end in `-wal` and `-shm` belong to it, and must not stay next to a new one:
