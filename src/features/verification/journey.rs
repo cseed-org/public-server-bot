@@ -565,10 +565,15 @@ impl Verification {
             }
         });
         let saved = saved.await;
-        if let Err(error) = sent
-            && (saved.is_err() || !keep)
-        {
-            tracing::error!(alert = name, "officers could not be told: {error}");
+        if let Err(error) = sent {
+            if saved.is_err() || !keep {
+                tracing::error!(alert = name, "officers could not be told: {error}");
+            }
+        } else if let Err(error) = saved {
+            tracing::error!(
+                alert = name,
+                "practice mode: officers may miss the next alert like this one: {error}"
+            );
         }
     }
 }

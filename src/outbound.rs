@@ -570,10 +570,10 @@ impl Outbound {
         change: RoleChange,
         touched: &mut bool,
     ) -> Result<Sent, SendError> {
-        let at = self.clock.now();
+        let (at, status) = (self.clock.now(), self.first_status());
         let id = self
             .store
-            .call(move |db| log_role_change(db, change, at))
+            .call(move |db| log_role_change(db, change, at, status))
             .await
             .map_err(Failure::from)?;
         self.logged_role_change(change, id, touched).await
@@ -586,13 +586,13 @@ impl Outbound {
         change: RoleChange,
         due: fn(&Connection, Id<UserMarker>) -> rusqlite::Result<bool>,
     ) -> Result<Option<Sent>, SendError> {
-        let at = self.clock.now();
+        let (at, status) = (self.clock.now(), self.first_status());
         let logged = self.store.call(move |db| {
             let tx = db.transaction()?;
             if !due(&tx, change.member)? {
                 return Ok(None);
             }
-            let id = log_role_change(&tx, change, at)?;
+            let id = log_role_change(&tx, change, at, status)?;
             tx.commit()?;
             Ok(Some(id))
         });
@@ -602,6 +602,16 @@ impl Outbound {
                 sent.map(Some)
             }
             None => Ok(None),
+        }
+    }
+
+    /// What the role log says until a change is over, and for good if the bot stops before that. In
+    /// practice mode nothing can happen, so nobody has to check it.
+    fn first_status(&self) -> &'static str {
+        if self.is_practicing() {
+            "practice"
+        } else {
+            "started"
         }
     }
 
@@ -639,20 +649,26 @@ impl Outbound {
     }
 }
 
-fn log_role_change(db: &Connection, change: RoleChange, at: i64) -> rusqlite::Result<i64> {
+fn log_role_change(
+    db: &Connection,
+    change: RoleChange,
+    at: i64,
+    status: &str,
+) -> rusqlite::Result<i64> {
     let action = match change.action {
         RoleAction::Add => "add",
         RoleAction::Remove => "remove",
     };
     db.execute(
         "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'started')",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             at,
             change.member.get().cast_signed(),
             change.role.get().cast_signed(),
             action,
-            change.reason
+            change.reason,
+            status
         ],
     )?;
     Ok(db.last_insert_rowid())
