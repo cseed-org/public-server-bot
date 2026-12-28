@@ -4,7 +4,7 @@
 use crate::{
     Boxed,
     error::SendError,
-    outbound::{AccountList, Existing, MemberAccount, MemberLookup, read_json},
+    outbound::{AccountList, MemberAccount, MemberLookup, read_json},
 };
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -153,27 +153,6 @@ impl MemberLookup for Website {
         })
     }
 
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async move {
-            let answer = self
-                .ask("members-present", &json!({"memberIds": ids}))
-                .await?;
-            let present = answer.get("memberIds").and_then(Value::as_array);
-            let total = answer.get("totalMembers").and_then(Value::as_u64);
-            let (Some(present), Some(total)) = (present, total) else {
-                return Err(UNREADABLE);
-            };
-            let ids: Option<_> = present
-                .iter()
-                .map(|id| id.as_str().map(str::to_owned))
-                .collect();
-            Ok(Existing {
-                ids: ids.ok_or(UNREADABLE)?,
-                total,
-            })
-        })
-    }
-
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async move {
             let answer = self.ask("member-name", &json!({"memberId": id})).await?;
@@ -197,14 +176,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn it_asks_the_three_routes() {
+    async fn it_asks_both_routes() {
         let (website, server) = website(vec![
             ("/member-id", 200, json!({"memberId": "m-1"})),
-            (
-                "/members-present",
-                200,
-                json!({"memberIds": ["m-1"], "totalMembers": 9}),
-            ),
             ("/member-name", 200, json!({"name": "Synthetic Person"})),
         ])
         .await;
@@ -212,12 +186,6 @@ mod tests {
             website.find(&"a@uw.edu".into()).await,
             Ok(Some("m-1".into()))
         );
-        let existing = Existing {
-            ids: vec!["m-1".into()],
-            total: 9,
-        };
-        let ids = ["m-1".to_owned(), "m-2".to_owned()];
-        assert_eq!(website.existing(&ids).await, Ok(existing));
         assert_eq!(
             website.display_name("m-1").await,
             Ok(Some("Synthetic Person".into()))
@@ -225,7 +193,7 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests[0].line, "POST /internal/discord-bot/member-id");
         assert_eq!(requests[0].body, r#"{"email":"a@uw.edu"}"#);
-        assert_eq!(requests[2].body, r#"{"memberId":"m-1"}"#);
+        assert_eq!(requests[1].body, r#"{"memberId":"m-1"}"#);
         for request in requests {
             assert!(!request.line.contains("uw.edu"));
             assert!(
@@ -327,21 +295,6 @@ mod tests {
             let (website, _server) = website(vec![("/member", status, body.clone())]).await;
             let found = website.find(&"a@uw.edu".into()).await;
             assert!(found.is_err(), "{status} {body}: {found:?}");
-            assert!(website.existing(&["m-1".into()]).await.is_err(), "{status}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_malformed_list_is_never_an_empty_one() {
-        for answer in [
-            json!({"memberIds": []}),
-            json!({"totalMembers": 9}),
-            json!({"memberIds": null, "totalMembers": 9}),
-            json!({"memberIds": [7], "totalMembers": 9}),
-            json!({"memberIds": [], "totalMembers": -1}),
-        ] {
-            let (website, _server) = website(vec![("/members-present", 200, answer)]).await;
-            assert_eq!(website.existing(&["m-1".into()]).await, Err(UNREADABLE));
         }
     }
 

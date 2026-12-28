@@ -7,9 +7,7 @@ use crate::{
     features::Context,
     health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
-    outbound::{
-        AccountList, Existing, Mail, MailSender, MemberAccount, MemberLookup, NOT_SENT, Sent,
-    },
+    outbound::{AccountList, Mail, MailSender, MemberAccount, MemberLookup, NOT_SENT, Sent},
     store::Store,
 };
 use rusqlite::params;
@@ -32,34 +30,30 @@ pub enum Service {
     Email,
     Database,
     Membership,
-    MembershipCheck,
     MemberName,
     Accounts,
     Dashboard,
     MemberRole,
     BuilderRole,
     MentorRole,
-    MembershipList,
     LaunchpadList,
     ServerList,
     Threads,
 }
 
 impl Service {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 14] = [
         Self::Discord,
         Self::People,
         Self::Email,
         Self::Database,
         Self::Membership,
-        Self::MembershipCheck,
         Self::MemberName,
         Self::Accounts,
         Self::Dashboard,
         Self::MemberRole,
         Self::BuilderRole,
         Self::MentorRole,
-        Self::MembershipList,
         Self::LaunchpadList,
         Self::ServerList,
         Self::Threads,
@@ -73,14 +67,12 @@ impl Service {
             Self::Email => "Email",
             Self::Database => "The bot's database",
             Self::Membership => "The website's membership lookup",
-            Self::MembershipCheck => "The website's check for lapsed memberships",
             Self::MemberName => "The website's name lookup",
             Self::Accounts => "The website's list of Discord accounts",
             Self::Dashboard => "The officer dashboard",
             Self::MemberRole => "The Member role",
             Self::BuilderRole => "The Launchpad builder role",
             Self::MentorRole => "The Launchpad mentor role",
-            Self::MembershipList => "The membership list",
             Self::LaunchpadList => "The Launchpad list",
             Self::ServerList => "The list of people in the server",
             Self::Threads => "Answering mentions in threads",
@@ -218,14 +210,6 @@ impl MemberLookup for Watched<dyn MemberLookup> {
         Box::pin(async move {
             let result = self.inner.find(email).await;
             self.signals.note(Service::Membership, &result);
-            result
-        })
-    }
-
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async move {
-            let result = self.inner.existing(ids).await;
-            self.signals.note(Service::MembershipCheck, &result);
             result
         })
     }

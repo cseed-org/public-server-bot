@@ -190,15 +190,6 @@ pub trait OfficerNotices: Send + Sync {
     ) -> Boxed<'a, Result<(), SendError>>;
 }
 
-/// Which memberships still exist.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Existing {
-    /// Those of the requested ones that do.
-    pub ids: Vec<String>,
-    /// How many members there are in all. A sudden drop means that the list is broken.
-    pub total: u64,
-}
-
 /// Something a person wrote in a channel. Never log, store or repeat the text.
 #[derive(Clone, Debug)]
 pub struct Earlier {
@@ -229,8 +220,6 @@ pub trait ChannelHistory: Send + Sync {
 pub trait MemberLookup: Send + Sync {
     /// The membership that an email belongs to.
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>>;
-    /// Which of these memberships still exist. At most 100 at a time.
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>>;
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>>;
 }
 
@@ -317,10 +306,6 @@ const NO_LOOKUP: SendError = SendError::Refused("the membership lookup is not se
 
 impl MemberLookup for NotSetUp {
     fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
-        Box::pin(async { Err(NO_LOOKUP) })
-    }
-
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async { Err(NO_LOOKUP) })
     }
 
@@ -782,7 +767,6 @@ mod tests {
         let error = MailSender::send(&NotSetUp, &mail).await.unwrap_err();
         assert_eq!(error.to_string(), "email is not set up");
         assert_eq!(NotSetUp.find(&mail.to).await, Err(NO_LOOKUP));
-        assert_eq!(NotSetUp.existing(&[]).await, Err(NO_LOOKUP));
         assert_eq!(NotSetUp.display_name("m-1").await, Err(NO_LOOKUP));
     }
 }

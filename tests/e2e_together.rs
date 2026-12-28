@@ -46,13 +46,8 @@ struct Services {
 
 impl Services {
     async fn start() -> Self {
-        let present = json!({"memberIds": ["m-1", "m-2"], "totalMembers": 40});
         Self {
-            website: FakeHttp::start(vec![
-                ("/member-id", 200, json!({"memberId": "m-1"})),
-                ("/members-present", 200, present),
-            ])
-            .await,
+            website: FakeHttp::start(vec![("/member-id", 200, json!({"memberId": "m-1"}))]).await,
             resend: FakeHttp::start(vec![("POST /emails", 200, json!({"id": "1"}))]).await,
             dashboard: FakeHttp::start(vec![("launchpad-roles", 200, json!({"roles": []}))]).await,
         }
@@ -222,12 +217,11 @@ async fn a_code_gives_the_role_and_officers_see_it_in_the_role_log() {
     told(&app, "Welcome to cseed").await;
     has_role(&app);
 
-    // The officer tools look at every start, and a day later also at the membership list.
-    app.restart_after(DAY).await;
+    // The officer tools look at every start.
+    app.restart().await;
     notice(&app, &["<@400> got <@&801> (verified by email)."]).await;
     let shown = "SELECT 1 FROM roles_state WHERE name = 'role-log-shown' AND value > 0";
     app.saved(shown).await;
-    services.website.wait_for("/members-present", 1).await;
     app.event("INTERACTION_CREATE", button_json("roles:help:asked", true))
         .await;
     told(&app, "You already have the Member role").await;

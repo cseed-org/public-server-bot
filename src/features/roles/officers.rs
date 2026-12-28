@@ -201,7 +201,10 @@ impl Roles {
 
     async fn command(&self, press: &Interaction, context: &Context) -> Result<(), Failure> {
         let Some(InteractionData::ApplicationCommand(command)) = &press.data else {
-            return Err(Failure("a button of the roles feature is not known"));
+            // From another version, such as the one that checked memberships.
+            let answer = messages::replace(messages::OLD_BUTTON);
+            context.interactions.respond(press, &answer).await?;
+            return Ok(());
         };
         match command.name.as_str() {
             SUMMARY => {

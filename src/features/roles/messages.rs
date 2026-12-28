@@ -27,6 +27,7 @@ use twilight_model::{
 };
 
 pub const OFFICERS_ONLY: &str = "Only officers can do this.";
+pub const OLD_BUTTON: &str = "The bot no longer uses this button. Nothing was changed.";
 pub const FAILED: &str = "Something went wrong. Please try again in a few minutes.";
 
 pub const NOT_DELETED: &str = "The bot's database is damaged and needs a repair. Nothing was \
@@ -54,7 +55,6 @@ pub fn help_reason(code: &str) -> &'static str {
     known.unwrap_or(&HELP_REASONS[0]).0
 }
 
-pub const NOT_A_MEMBER: &str = "not-a-member";
 pub const NOT_IN_LAUNCHPAD: &str = "not-in-launchpad";
 
 pub fn text(text: impl Into<String>) -> Outgoing {
@@ -103,17 +103,10 @@ fn question(request: &Request) -> String {
                 request.id
             )
         }
-        Kind::Review => {
-            let list = if request.reason == NOT_A_MEMBER {
-                "membership"
-            } else {
-                "Launchpad"
-            };
-            format!(
-                "**Role review {}**\n<@{person}> has <@&{role}> but is no longer on the {list} list.\nNothing changes until an officer decides.",
-                request.id
-            )
-        }
+        Kind::Review => format!(
+            "**Role review {}**\n<@{person}> has <@&{role}> but is no longer on the Launchpad list.\nNothing changes until an officer decides.",
+            request.id
+        ),
     }
 }
 

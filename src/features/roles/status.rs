@@ -78,11 +78,7 @@ impl Roles {
         ];
         // Without the list of accounts, everything works for the members themselves. If it fails,
         // officers get an alert.
-        let website = [
-            Service::Membership,
-            Service::MembershipCheck,
-            Service::MemberName,
-        ];
+        let website = [Service::Membership, Service::MemberName];
         let checks = [
             ("discord", Some(connected)),
             ("database", Some(vitals.database_works())),

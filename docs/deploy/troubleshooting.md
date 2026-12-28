@@ -81,7 +81,7 @@ The log says that the file is damaged, or `/roles-forget` that it needs a repair
 
 Roles in Discord stay, and the bot reads the dashboard's settings again. This is lost:
 
-- **Who verified.** They keep the Member role, but until they verify again, the bot does not notice when their membership ends, and another account can use it.
+- **Who verified.** They keep the Member role, but until they verify again, another account can use their membership.
 - **Which roles the bot gave.** It does not suggest taking those away.
 - **Who was invited, and who wants no messages.** People in the server get no invitation. Someone who left and returns gets one, **even if they had declined**.
 - **What was waiting:** reminders, codes, roles still owed and open requests.

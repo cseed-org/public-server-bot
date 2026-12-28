@@ -17,10 +17,10 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        AccountList, ChannelHistory, ChannelMessages, DirectMessages, Earlier, Existing,
-        HISTORY_LIMIT, InteractionReplies, Mail, MailSender, MemberAccount, MemberLookup,
-        Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders,
-        ServerMembers, check_private,
+        AccountList, ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
+        InteractionReplies, Mail, MailSender, MemberAccount, MemberLookup, Nicknames,
+        OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
+        check_private,
     },
     store::Store,
 };
@@ -378,15 +378,6 @@ impl MemberLookup for FakeWorld {
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
         let memberships = self.memberships.lock().unwrap();
         self.answer(memberships.get(email.expose_secret()).cloned())
-    }
-
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        let memberships = self.memberships.lock().unwrap();
-        let exists = |id: &&String| memberships.values().any(|known| known == *id);
-        self.answer(Existing {
-            ids: ids.iter().filter(exists).cloned().collect(),
-            total: memberships.len() as u64,
-        })
     }
 
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
