@@ -7,12 +7,13 @@ use crate::{
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, Viewer},
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, MESSAGE_GONE, Nicknames, OfficerNotices, Outgoing, REQUEST_TIMEOUT,
-        RoleAction, RoleChange, RoleChanges, ServerMembers, check_private,
+        InteractionReplies, MESSAGE_GONE, Nicknames, OfficerNotices, Outgoing, PRACTICE_MODE_ON,
+        REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OnceCell;
 use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
 use twilight_model::{
@@ -785,12 +786,21 @@ impl RoleChanges for Rest {
         Box::pin(self.check_role(role))
     }
 
-    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(
+        &'a self,
+        change: RoleChange,
+        practice_mode: &'a AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             let RoleChange { member, role, .. } = change;
+            if change.action == RoleAction::Add {
+                self.check_role(role).await?;
+            }
+            if practice_mode.load(Ordering::SeqCst) {
+                return Err(PRACTICE_MODE_ON);
+            }
             let result = match change.action {
                 RoleAction::Add => {
-                    self.check_role(role).await?;
                     self.client
                         .add_guild_member_role(self.guild, member, role)
                         .reason(change.reason)

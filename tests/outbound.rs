@@ -4,8 +4,8 @@ use public_server_bot::{
     features::officer_command,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, MESSAGE_GONE, Mail,
-        Nicknames, NonceFor, OfficerNotices, Outgoing, RoleAction, RoleChange, RoleChanges, Sent,
-        ServerMembers, nonce,
+        Nicknames, NonceFor, OfficerNotices, Outgoing, PRACTICE_MODE_ON, RoleAction, RoleChange,
+        RoleChanges, Sent, ServerMembers, nonce,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -15,6 +15,7 @@ use public_server_bot::{
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
 use tracing::Level;
 use twilight_model::{
     channel::message::{AllowedMentions, MentionType, MessageFlags},
@@ -29,6 +30,9 @@ const CHANGE: RoleChange = RoleChange {
     action: RoleAction::Add,
     reason: "verified by email",
 };
+
+/// Practice mode is off.
+static LIVE: AtomicBool = AtomicBool::new(false);
 
 fn note() -> Outgoing {
     Outgoing {
@@ -374,7 +378,7 @@ async fn only_harmless_roles_are_given_out() {
     roles.push(role_at(BOT_ROLE, MANAGE_ROLES, 5));
     let server = server_with(&roles).await;
     let rest = rest(&server);
-    rest.change(CHANGE).await.unwrap();
+    rest.change(CHANGE, &LIVE).await.unwrap();
     let change = server.wait_for("PUT", 1).await;
     assert_eq!(change.line, "PUT /api/v10/guilds/200/members/400/roles/800");
     assert!(
@@ -385,7 +389,8 @@ async fn only_harmless_roles_are_given_out() {
 
     let give = async |id: u64| {
         let role = Id::new(id);
-        rest.change(RoleChange { role, ..CHANGE }).await
+        let change = RoleChange { role, ..CHANGE };
+        rest.change(change, &LIVE).await
     };
     for bit in 0..64 {
         let given = give(1000 + u64::from(bit)).await;
@@ -427,7 +432,7 @@ async fn only_harmless_roles_are_given_out() {
         action: RoleAction::Remove,
         ..CHANGE
     };
-    rest.change(remove).await.unwrap();
+    rest.change(remove, &LIVE).await.unwrap();
     assert_eq!(server.matching("DELETE").len(), 1);
 }
 
@@ -453,6 +458,28 @@ async fn practice_mode_says_when_a_role_would_be_refused() {
     );
     assert_eq!(log_statuses(&fakes).await, ["practice", "practice"]);
     assert_eq!(fakes.world.effects(), []);
+}
+
+/// Checking a role can take a while, for example if Discord limits the bot's requests.
+#[tokio::test]
+async fn practice_mode_stops_a_role_change_that_was_still_being_checked() {
+    let roles = [role(800, 0), role_at(BOT_ROLE, MANAGE_ROLES, 5)];
+    let server = server_with(&roles).await;
+    let rest = rest(&server);
+    let turned_on = AtomicBool::new(true);
+    for action in [RoleAction::Add, RoleAction::Remove] {
+        let change = RoleChange { action, ..CHANGE };
+        let sent = rest.change(change, &turned_on).await;
+        assert_eq!(sent, Err(PRACTICE_MODE_ON));
+    }
+    assert_eq!(changes(&server), 0);
+
+    // The role log then says that nobody got it.
+    let fakes = Fakes::new();
+    fakes.world.fail_with(Some(PRACTICE_MODE_ON));
+    let sent = fakes.context.outbound.change_role(CHANGE).await;
+    assert_eq!(sent, Ok(Sent::Practice));
+    assert_eq!(log_statuses(&fakes).await, ["practice"]);
 }
 
 #[tokio::test]
@@ -497,7 +524,7 @@ async fn a_role_must_rank_below_the_bot() {
         assert_eq!(rest.check(CHANGE.role).await, expected);
         assert_eq!(changes(&server), 0, "a check changes nothing");
         // It is checked again at every change, because the order can change.
-        assert_eq!(rest.change(CHANGE).await, expected);
+        assert_eq!(rest.change(CHANGE, &LIVE).await, expected);
         assert_eq!(changes(&server), usize::from(expected.is_ok()));
     }
     // The permission can also come from the role that everyone has.

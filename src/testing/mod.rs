@@ -27,7 +27,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -143,6 +143,8 @@ pub struct FakeWorld {
     /// How many of the next threads, and channel messages, arrive although the bot hears nothing.
     pub lost_threads: Mutex<u32>,
     pub lost_messages: Mutex<u32>,
+    /// Officer notices get no answer, as while Discord makes the bot wait.
+    pub officers_wait: Mutex<bool>,
     markers: Mutex<BTreeSet<u64>>,
 }
 
@@ -291,7 +293,11 @@ impl MailSender for FakeWorld {
 }
 
 impl RoleChanges for FakeWorld {
-    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(
+        &'a self,
+        change: RoleChange,
+        _: &'a AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>> {
         self.record(Effect::Role(change))
     }
 
@@ -316,6 +322,9 @@ impl OfficerNotices for FakeWorld {
         message: &'a Outgoing,
         _: Option<u64>,
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
+        if *self.officers_wait.lock().unwrap() {
+            return Box::pin(std::future::pending());
+        }
         let sent = self.record(Effect::OfficerNotice(message.clone()));
         // Its place among all effects, so that every message has its own ID.
         let id = Id::new(self.effects.lock().unwrap().len().max(1) as u64);

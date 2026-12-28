@@ -224,6 +224,36 @@ async fn a_save_while_the_bot_is_off_counts_from_its_first_moment() {
     app.stop().await;
 }
 
+/// After the start, after a restart with new settings, and after a refusal.
+#[tokio::test]
+async fn the_dashboard_hears_what_the_running_bot_uses() {
+    const REPORT: &str = "POST /api/bot/settings/current";
+    let dashboard = dashboard().await;
+    dashboard.answer((REPORT, 200, json!({"ok": true})));
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let report = async |count| {
+        let request = dashboard.wait_for(REPORT, count).await;
+        serde_json::from_str::<Value>(&request.body).unwrap()
+    };
+    let first = report(1).await;
+    assert_eq!(first["appliedRevision"], Value::Null);
+    assert_eq!(first["settings"], first["setupSettings"]);
+    let builder = NEW_BUILDER.to_string();
+    save(&dashboard, 1, json!({"builderRoleId": builder}));
+    app.restarts_itself().await;
+    let applied = report(2).await;
+    assert_eq!(applied["appliedRevision"], 1);
+    assert_eq!(applied["settings"]["builderRoleId"], json!(builder));
+    assert_eq!(applied["setupSettings"], first["setupSettings"]);
+    let bad = json!({"builderRoleId": POWERFUL.to_string()});
+    save(&dashboard, 2, bad);
+    let last = report(3).await;
+    let refused = json!({"revision": 2, "setting": "builderRoleId"});
+    assert_eq!(last["refused"], refused);
+    assert_eq!(last["settings"], applied["settings"]);
+    app.stop().await;
+}
+
 /// Its files say that practice mode is off, but the dashboard's last word was another.
 #[tokio::test]
 async fn saved_settings_without_a_dashboard_keep_the_bot_in_practice_mode() {
@@ -236,5 +266,23 @@ async fn saved_settings_without_a_dashboard_keep_the_bot_in_practice_mode() {
     assert_eq!(app.logs().matches("practice_mode=true").count(), before + 1);
     assert!(app.logs().contains("but no dashboard is set up"));
     assert!(!app.is_healthy());
+    app.stop().await;
+}
+
+/// Members may still have it, although the files no longer name it.
+#[tokio::test]
+async fn a_role_that_the_files_named_before_never_makes_an_officer() {
+    let dashboard = dashboard().await;
+    let mut setup = setup(&dashboard);
+    let mentor = NEW_MENTOR.to_string();
+    // Nobody is a mentor, so the role log does not know this role.
+    let named = ("ROLES_MENTOR_ID", mentor.clone());
+    setup.settings.push(named);
+    let mut app = TestApp::start(setup).await;
+    app.restart_with("ROLES_MENTOR_ID", MENTOR.to_string())
+        .await;
+    save(&dashboard, 1, json!({"officerRoleId": mentor}));
+    let refused = "officerRoleId cannot be used: the bot gives this role to members";
+    until(|| app.logs().contains(refused)).await;
     app.stop().await;
 }

@@ -12,7 +12,10 @@ use rusqlite::{Connection, params};
 use secrecy::SecretString;
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use twilight_model::{
@@ -126,11 +129,19 @@ pub trait MailSender: Send + Sync {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
 }
 
+/// Practice mode was turned on after the bot had started to send something, so nothing was sent.
+pub const PRACTICE_MODE_ON: SendError = SendError::Refused("practice mode is on");
+
 pub trait RoleChanges: Send + Sync {
     /// Why this role may not be given out, if so. It only reads, so practice mode uses it too.
     fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
-    /// Must refuse to add a role that `check` refuses.
-    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
+    /// Must refuse to add a role that `check` refuses. Checking can take a while, so it must read
+    /// `practice_mode` just before the change, and return [`PRACTICE_MODE_ON`] if it is on by then.
+    fn change<'a>(
+        &'a self,
+        change: RoleChange,
+        practice_mode: &'a AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>>;
 }
 
 pub trait Nicknames: Send + Sync {
@@ -320,7 +331,8 @@ pub struct Senders {
 #[derive(Clone)]
 pub struct Outbound {
     senders: Senders,
-    practice_mode: bool,
+    /// Shared by all copies.
+    practice_mode: Arc<AtomicBool>,
     store: Store,
     clock: Arc<dyn Clock>,
     officer_channel: Option<Arc<OfficerChannel>>,
@@ -329,7 +341,7 @@ pub struct Outbound {
 impl fmt::Debug for Outbound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Outbound")
-            .field("practice_mode", &self.practice_mode)
+            .field("practice_mode", &self.is_practicing())
             .finish_non_exhaustive()
     }
 }
@@ -339,11 +351,22 @@ impl Outbound {
     pub fn new(senders: Senders, practice_mode: bool, store: Store, clock: Arc<dyn Clock>) -> Self {
         Self {
             senders,
-            practice_mode,
+            practice_mode: Arc::new(AtomicBool::new(practice_mode)),
             store,
             clock,
             officer_channel: None,
         }
+    }
+
+    #[must_use]
+    pub fn is_practicing(&self) -> bool {
+        self.practice_mode.load(Ordering::SeqCst)
+    }
+
+    /// Nothing new goes out any more until the bot restarts. What Discord or the email service is
+    /// being asked at this moment still does.
+    pub fn practice_from_now_on(&self) {
+        self.practice_mode.store(true, Ordering::SeqCst);
     }
 
     /// Holds officer notices back while this channel is not known to be private.
@@ -367,7 +390,7 @@ impl Outbound {
 
     /// Says in practice mode what would go wrong for real. It only reads.
     async fn rehearse(&self, change: RoleChange) {
-        if self.practice_mode
+        if self.is_practicing()
             && change.action == RoleAction::Add
             && let Err(error) = self.senders.roles.check(change.role).await
         {
@@ -382,11 +405,16 @@ impl Outbound {
         what: &'static str,
         send: impl FnOnce() -> Boxed<'a, Result<(), SendError>>,
     ) -> Result<Sent, SendError> {
-        if self.practice_mode {
+        let sent = if self.is_practicing() {
+            Err(PRACTICE_MODE_ON)
+        } else {
+            send().await
+        };
+        if sent == Err(PRACTICE_MODE_ON) {
             tracing::info!("practice mode: would send {what}");
             return Ok(Sent::Practice);
         }
-        send().await.map(|()| Sent::Yes)
+        sent.map(|()| Sent::Yes)
     }
 
     pub async fn direct_message(
@@ -585,7 +613,10 @@ impl Outbound {
     ) -> Result<Sent, SendError> {
         self.rehearse(change).await;
         let result = self
-            .send("a role change", || self.senders.roles.change(change))
+            .send("a role change", || {
+                let roles = &self.senders.roles;
+                roles.change(change, &self.practice_mode)
+            })
             .await;
         *touched |= !matches!(result, Ok(Sent::Practice) | Err(SendError::Refused(_)));
         let status = match result {

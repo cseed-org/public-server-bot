@@ -11,9 +11,10 @@ Every test runs offline with synthetic values. None needs a secret, or contacts 
 | Privacy | In every journey | No message, email, code or token in the logs or the database | `cargo test --test journey` |
 | Migration | `src/store.rs` | Features' migrations apply in any order, and a failed one changes nothing | `cargo test --lib store` |
 | Container | `scripts/smoke-test-image.sh` | The image starts, reports its health and stops cleanly, on x64 and ARM64 | See [CONTRIBUTING.md](../CONTRIBUTING.md#checks) |
+| Real dashboard | `tests/real_dashboard.rs` | The bot does what an owner saves in the real dashboard server, and reports it there | `scripts/real-dashboard.sh <dashboard checkout>` |
 | Test strength | `.github/workflows/mutants.yml` | Tests fail when the code is broken on purpose | Weekly, or **Run workflow** on GitHub. The report fails and says INCOMPLETE if any part did not finish |
 
-`cargo test --locked` runs everything except the last two.
+`cargo test --locked` runs everything except the last three. Without the address of a real dashboard, `tests/real_dashboard.rs` passes without checking anything.
 
 The full-disk tests fill a small file system for real, and need its path in `SMALL_DISK`. GitHub sets it. Without it they pass without checking anything. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`.
 
