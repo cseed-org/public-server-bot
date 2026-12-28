@@ -4,7 +4,7 @@
 
 ```text
 Discord ──> discord::run ──bounded queues─> feature handlers ──> Outbound ──> Discord, email, website
-            reads events                    16 at a time         practice mode
+            reads events                    limited places       practice mode
 ```
 
 | Path | What it holds |
@@ -23,7 +23,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 - A feature changes only its own directory, except for settings that owners can change (`src/settings/`). The base tables (`members`, `role_log`, `identifies`) and shared traits affect all.
 - `register` reads the settings and may fill the registry's shared fields. Verification owns `mail`, `member_lookup` and `account_list`. Roles owns `officer_channel`, `officer_audience`, `officer_role`, `dashboard` and `thread_alert`.
 - The text before the first `:` of a `custom_id`, or the first `-` of a command, decides which feature gets an interaction.
-- `handle` runs at the same time as others, for at most 2 minutes. Interactions have their own queue. Each queue holds 256 events and **drops new ones when full**, so a feature must be able to catch up.
+- `handle` runs at the same time as others, for at most 2 minutes. Interactions have their own queue and 256 places, at most 16 for one person. One without a place is refused at once, with a private answer. Everything else shares 16 places and waits for one. Each queue holds 256 events and **drops new ones when full**, so a feature must be able to catch up.
 - `tasks` are dropped at once when the bot stops. Work that must not be lost can end in `finish`, which gets 8 seconds.
 - Intents in `FORBIDDEN_INTENTS`, such as message content, are always removed.
 
