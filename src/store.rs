@@ -107,7 +107,7 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     /// Written by a newer version of the bot.
     TooNew,
-    /// Has tables of another program, like the Python bot's database.
+    /// Another program's database.
     NotOurs,
     /// The database thread could not start, or a job ended it.
     Stopped,
@@ -649,9 +649,9 @@ mod tests {
         connection.execute(next, []).unwrap();
         assert!(refused(connection).contains("newer"));
 
-        let python = memory();
-        python.execute_batch("CREATE TABLE opt_outs (id)").unwrap();
-        assert!(refused(python).contains("another program"));
+        let other = memory();
+        other.execute_batch("CREATE TABLE opt_outs (id)").unwrap();
+        assert!(refused(other).contains("another program"));
         let other = memory();
         other.pragma_update(None, "application_id", 5).unwrap();
         assert!(refused(other).contains("another program"));
