@@ -91,7 +91,7 @@ jobs:
         run: |
           set -o pipefail
           docker push "$BOT_IMAGE" | tee "$RUNNER_TEMP/push.txt"
-          digest="$(sed -n "s/^${BOT_IMAGE##*:}: digest: \([^ ]*\) size: .*/\1/p" "$RUNNER_TEMP/push.txt")"
+          digest="$(awk -v tag="${BOT_IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' "$RUNNER_TEMP/push.txt")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "$ARCH=$digest" >> "$GITHUB_OUTPUT"
 

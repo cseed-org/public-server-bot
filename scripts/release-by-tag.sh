@@ -9,6 +9,7 @@ awk '
   function report(problem) { print problem ": " command }
 
   function check_join(rest,   words, count, i, sources) {
+    gsub(/ (-t|--tag|--metadata-file)=[^ ]+/, "", rest)
     count = split(rest, words, " ")
     for (i = 1; i <= count; i++) {
       if (words[i] ~ /^(-t|--tag|--metadata-file)$/) { i++; continue }
@@ -30,9 +31,11 @@ awk '
       check_join(substr(command, RSTART + RLENGTH))
     }
     if (command ~ /docker manifest (create|push)/) report("joins by tag")
-    # The release may ask whether a tag exists, but not what it names.
-    if (command ~ /(imagetools|manifest|image|docker) inspect/ &&
-        command !~ /^if docker buildx imagetools inspect "[^" ]*"; then$/) report("looks up a tag")
+    # The release may inspect a digest, or ask whether a tag exists, but not what the tag names.
+    lookups = command
+    gsub(/imagetools inspect "[^" ]*@(sha256:|\$)[^" ]*"/, "", lookups)
+    sub(/^if docker buildx imagetools inspect "[^" ]*"; then$/, "", lookups)
+    if (lookups ~ /(imagetools|manifest|image|docker) inspect/) report("looks up a tag")
 
     if (command ~ /uses: actions\/attest/) proofs++
     if (command ~ /^subject-digest: /) {

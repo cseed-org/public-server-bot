@@ -25,6 +25,10 @@ workflow "$join" "$joined" | expect 'by digest' ''
 workflow "$create --tag \"\$IMAGE:1\" \\
   \"\$IMAGE@\$AMD64\" \\
   \"\$IMAGE@\$ARM64\"" "$joined" | expect 'by digest, on several lines' ''
+workflow "$create --tag=\"\$tag\" --metadata-file=joined.json \"\$IMAGE@\$AMD64\"" "$joined" |
+  expect 'options with =' ''
+workflow "$create --tag=\"\$tag\" \"\$tag-amd64\"" "$joined" |
+  expect 'by tag, options with =' 'joins by tag,'
 workflow "$create --tag \"\$tag\" \"\$tag-amd64\" \"\$tag-arm64\"" "$joined" |
   expect 'by tag' 'joins by tag,'
 workflow "$create --tag \"\$tag\" \\
@@ -36,6 +40,10 @@ $join" "$joined" | expect 'another command' 'joins by tag,'
 workflow "$join
 digest=\"\$(docker buildx imagetools inspect \"\$tag\" --format '{{.Manifest.Digest}}')\"" "$joined" |
   expect 'the digest of a tag' 'looks up a tag,'
+workflow "docker buildx imagetools inspect \"\$IMAGE@\$AMD64\"
+$join" "$joined" | expect 'an image by digest' ''
+workflow "docker buildx imagetools inspect \"\$IMAGE@\$AMD64\" && docker buildx imagetools inspect \"\$tag\"
+$join" "$joined" | expect 'a digest and a tag' 'looks up a tag,'
 workflow "if docker buildx imagetools inspect \"\$tag\"; then
 $join" "$joined" | expect 'whether a tag exists' ''
 workflow "$join" '${{ steps.other.outputs.digest }}' |
