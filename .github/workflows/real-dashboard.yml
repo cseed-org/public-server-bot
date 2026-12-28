@@ -28,8 +28,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cseed-org/officer-dashboard
-          # Move this when the dashboard's side of the settings changes, to a commit on its main.
-          ref: c7ada8fa519475036051b11277516d5f1705e32a
+          # Move this when what the dashboard has for the bot changes, to a commit on its main.
+          ref: 0d21c703c70007b7bb59ab1f01a904dc91e5f68e
           path: dashboard
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
