@@ -1673,6 +1673,8 @@ enum Fault {
     },
     /// Discord takes the press, but refuses the answer to it.
     AnswerRefused,
+    /// Writing "Denied" into a question takes a moment.
+    SlowDenial,
     /// The database cannot save any more once a message is posted. Messages cannot be edited.
     FullAtPost,
 }
@@ -1856,6 +1858,12 @@ impl InteractionReplies for Quirks {
     ) -> Boxed<'a, Result<(), SendError>> {
         if self.has(Fault::AnswerRefused) {
             return Box::pin(async { Err(SendError::Refused("synthetic")) });
+        }
+        if self.has(Fault::SlowDenial) && message.text.contains("**Denied**") {
+            return Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                InteractionReplies::edit(&*self.world, to, message).await
+            });
         }
         InteractionReplies::edit(&*self.world, to, message)
     }
@@ -2494,6 +2502,48 @@ async fn a_late_decision_keeps_what_was_stored_after_a_deletion() {
         let text = rig.last_edit().text;
         assert!(!text.contains(&PERSON.to_string()), "{what}: {text}");
     }
+}
+
+/// Waits until the only request was denied.
+async fn denied(rig: &Rig) {
+    while rig.requests().await != [format!("help {PERSON} no")] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_edit_does_not_name_a_deleted_person_again() {
+    // The deletion comes while the edit is on its way.
+    let mut rig = waiting_help().await;
+    quirks(&mut rig, Fault::SlowDenial);
+    let (deny, forget) = (officer("no:1"), officer(&format!("forget:{PERSON}")));
+    let (pressed, forgotten) = tokio::join!(rig.press(&deny), async {
+        denied(&rig).await;
+        rig.press(&forget).await
+    });
+    pressed.unwrap();
+    forgotten.unwrap();
+    let effects = rig.fakes.world.effects();
+    let named = effects.iter().position(
+        |effect| matches!(effect, Effect::Edit(message) if message.text.contains("**Denied**")),
+    );
+    let taken_out = effects.iter().position(
+        |effect| matches!(effect, Effect::OfficerEdit(_, message) if *message == messages::taken_out(1)),
+    );
+    assert!(named.unwrap() < taken_out.unwrap(), "{effects:?}");
+
+    // It comes between the decision and its edit.
+    let rig = waiting_help().await;
+    let turn = rig.roles.deletions.lock().await;
+    let (pressed, ()) = tokio::join!(rig.press(&deny), async {
+        denied(&rig).await;
+        let store = &rig.fakes.context.store;
+        state::forget(store, Id::new(PERSON)).await.unwrap();
+        drop(turn);
+    });
+    pressed.unwrap();
+    assert_eq!(rig.last_edit(), messages::redacted(1, false));
+    assert_eq!(rig.sql(count_redactions).await, 0);
 }
 
 #[tokio::test]

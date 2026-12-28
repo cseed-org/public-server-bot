@@ -334,6 +334,9 @@ impl Roles {
                 (state::release(store, id).await, message)
             }
         };
+        // A deletion takes the person out of this message, so no edit that names them may come after
+        // it.
+        let _turn = self.deletions.lock().await;
         let (message, result) = match (saved, state::exists(store, id).await) {
             (Ok(true), Ok(true)) => (message, Ok(())),
             // Another officer took it over and settled it.

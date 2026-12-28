@@ -216,7 +216,8 @@ struct Roles {
     waiting: Mutex<Waiting>,
     left_trouble: Mutex<left::Trouble>,
     /// Held while deleted people are taken out of messages, so that officers hear only once about
-    /// what they have to delete by hand.
+    /// what they have to delete by hand. Also held while a decision is written into its message, so
+    /// that this never puts a name back.
     deletions: tokio::sync::Mutex<()>,
     /// Questions to officers whether to delete someone's data that were answered with a press. The
     /// IDs are of messages, not people.
