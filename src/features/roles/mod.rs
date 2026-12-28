@@ -523,7 +523,7 @@ impl Roles {
         let marker = nonce(NonceFor::RoleLog, next.first_try, 0);
         let sent = context.outbound.officer_question(&message, marker).await;
         self.signals.note(Service::Discord, &sent);
-        if sent.is_ok() {
+        if let Ok(Some(_)) = sent {
             state::role_log_shown(store).await?;
         }
         Ok(())

@@ -1,6 +1,7 @@
 //! The whole feature against fakes, one journey per test.
 
 mod left;
+mod practice;
 mod status;
 
 use super::{

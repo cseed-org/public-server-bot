@@ -767,7 +767,7 @@ pub struct RoleLog {
 }
 
 /// The role changes to show next, and a note of how far they go, in one transaction. A repeated try
-/// is noted too: see [`note_try`].
+/// is noted too: see [`note_try`]. What practice mode only noted is left out: nothing happened.
 pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, Failure> {
     let next = store
         .call(move |db| {
@@ -779,7 +779,10 @@ pub async fn next_role_log(store: &Store, now: i64) -> Result<Option<RoleLog>, F
             let tried = number(LOG_TRIED)?;
             let tried_at = number(LOG_TRIED_AT)?;
             let mut entries = transaction
-                .prepare("SELECT * FROM role_log WHERE id > ?1 ORDER BY id LIMIT ?2")?
+                .prepare(
+                    "SELECT * FROM role_log WHERE id > ?1 AND status != 'practice'
+                     ORDER BY id LIMIT ?2",
+                )?
                 .query_map([number(LOG_SHOWN)?, LOG_LINES], log_entry)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // Wait for one that is still being made, so that its result can be shown.

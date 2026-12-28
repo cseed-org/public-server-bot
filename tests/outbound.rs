@@ -4,8 +4,8 @@ use public_server_bot::{
     features::officer_command,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, MESSAGE_GONE, Mail,
-        Nicknames, NonceFor, OfficerNotices, Outgoing, PRACTICE_MODE_ON, RoleAction, RoleChange,
-        RoleChanges, Sent, ServerMembers, nonce,
+        Nicknames, NonceFor, OfficerNotices, Outbound, Outgoing, PRACTICE_MODE_ON, RoleAction,
+        RoleChange, RoleChanges, Senders, Sent, ServerMembers, nonce,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -15,7 +15,7 @@ use public_server_bot::{
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 use tracing::Level;
 use twilight_model::{
     channel::message::{AllowedMentions, MentionType, MessageFlags},
@@ -465,21 +465,39 @@ async fn practice_mode_says_when_a_role_would_be_refused() {
 async fn practice_mode_stops_a_role_change_that_was_still_being_checked() {
     let roles = [role(800, 0), role_at(BOT_ROLE, MANAGE_ROLES, 5)];
     let server = server_with(&roles).await;
-    let rest = rest(&server);
-    let turned_on = AtomicBool::new(true);
-    for action in [RoleAction::Add, RoleAction::Remove] {
-        let change = RoleChange { action, ..CHANGE };
-        let sent = rest.change(change, &turned_on).await;
-        assert_eq!(sent, Err(PRACTICE_MODE_ON));
-    }
-    assert_eq!(changes(&server), 0);
-
-    // The role log then says that nobody got it.
     let fakes = Fakes::new();
-    fakes.world.fail_with(Some(PRACTICE_MODE_ON));
-    let sent = fakes.context.outbound.change_role(CHANGE).await;
+    let world = &fakes.world;
+    let senders = Senders {
+        direct_messages: world.clone(),
+        channels: world.clone(),
+        mail: world.clone(),
+        roles: Arc::new(rest(&server)),
+        nicknames: world.clone(),
+        officers: world.clone(),
+    };
+    let store = fakes.context.store.clone();
+    let outbound = Outbound::new(senders, false, store, fakes.clock.clone());
+    // The last thing that the check asks for.
+    let last = "/members/100";
+    let held = server.hold(last).await;
+    let turns_on = async {
+        server.wait_for(last, 1).await;
+        outbound.practice_from_now_on();
+        drop(held);
+    };
+    let (sent, ()) = tokio::join!(outbound.change_role(CHANGE), turns_on);
     assert_eq!(sent, Ok(Sent::Practice));
+    assert_eq!(changes(&server), 0);
+    // The role log then says that nobody got it.
     assert_eq!(log_statuses(&fakes).await, ["practice"]);
+
+    // Taking a role away needs no check, but reads it too.
+    let action = RoleAction::Remove;
+    let change = RoleChange { action, ..CHANGE };
+    let turned_on = AtomicBool::new(true);
+    let sent = rest(&server).change(change, &turned_on).await;
+    assert_eq!(sent, Err(PRACTICE_MODE_ON));
+    assert_eq!(changes(&server), 0);
 }
 
 #[tokio::test]
