@@ -6,7 +6,7 @@ This page says what the cseed Discord bot knows about you. An older bot ran here
 
 The bot's database holds no names, no email addresses and no messages. Every row below includes your Discord ID.
 
-**Until deletion** means until 30 days after you leave the server, or until officers delete it. After 30 days, the bot normally takes up to a day more to delete, or longer if it or that part of it was off.
+**Until deletion** means until 30 days after you leave the server, or until officers delete it. After 30 days, the bot normally takes up to a day more to delete, or longer if it or that part of it was off. Where the table says **30 days**, it normally takes up to about 6 hours more.
 
 | What | Why | For how long |
 | --- | --- | --- |

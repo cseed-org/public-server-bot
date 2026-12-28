@@ -63,7 +63,8 @@ impl Verification {
                 return;
             }
         }
-        if now >= rounds.next_check {
+        // Further away than that, the clock was put back.
+        if now >= rounds.next_check || rounds.next_check - now > CHECK_EVERY {
             let checked = self.check_members(context).await;
             rounds.next_check = now
                 + if checked.is_ok() {
