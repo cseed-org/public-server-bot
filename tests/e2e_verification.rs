@@ -205,6 +205,8 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     assert_eq!(app.discord.matching(ROLE_LINE).len(), 1);
     assert_eq!(app.discord.matching(&dm_line()).len(), 1);
     assert_eq!(services.resend.requests().len(), 1);
+    // Its secret is not set.
+    assert!(services.website.matching("/links").is_empty());
     assert_quiet(&app);
     app.assert_private(&[EMAIL, TYPED, "synthetic.person", &code]);
     assert!(app.history_reads().is_empty());

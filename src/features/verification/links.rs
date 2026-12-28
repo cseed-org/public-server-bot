@@ -1,9 +1,10 @@
 //! Tells the website which Discord account each membership is linked to, so that officers see it
 //! on the member's card.
 //!
-//! The bot never takes an account off again: that ends with the membership. Usernames are kept
-//! only in memory. Whatever is lost or changes meanwhile is sent again after the next look at the
-//! member list, at every start and every 6 hours.
+//! The bot never takes an account off again. The website replaces it if the same membership is
+//! linked to another account later. Usernames are kept only in memory. Whatever is lost or changes
+//! meanwhile is sent again after the next look at the member list, at every start and every 6
+//! hours.
 
 use super::{
     Verification,

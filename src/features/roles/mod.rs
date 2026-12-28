@@ -138,7 +138,10 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         access_secret,
     };
     registry.dashboard = Some(dashboard.clone());
-    let roles = Roles::new(settings, dashboard);
+    let mut roles = Roles::new(settings, dashboard);
+    if registry.account_list.is_none() {
+        roles.alerts.get_mut().leave_out(Service::Accounts);
+    }
     let signals = &roles.signals;
     registry.mail = registry.mail.take().map(|inner| {
         let signals = signals.clone();

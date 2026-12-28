@@ -1306,6 +1306,23 @@ async fn other_features_services_are_watched() {
     assert!(!format!("{:?}", fakes.world.effects()).contains("example.com"));
 }
 
+/// After the bot's settings changed, nothing would ever note that it works again.
+#[tokio::test]
+async fn a_service_that_is_not_set_up_any_more_is_not_failing() {
+    let fakes = Fakes::new();
+    let (signals, mut alerts) = (Signals::default(), Alerts::default());
+    let refused: Result<(), _> = Err(SendError::Refused("synthetic"));
+    signals.note(Service::Accounts, &refused);
+    signals.note(Service::Email, &refused);
+    alerts.report(&signals, &fakes.context).await;
+    assert_eq!(alerts.failing(), [Service::Email, Service::Accounts]);
+
+    let mut restarted = Alerts::default();
+    restarted.leave_out(Service::Accounts);
+    restarted.report(&signals, &fakes.context).await;
+    assert_eq!(restarted.failing(), [Service::Email]);
+}
+
 #[tokio::test]
 async fn every_role_change_is_shown_once_with_its_result() {
     let rig = Rig::new(builders([])).await;
@@ -2702,7 +2719,10 @@ async fn a_deletion_names_what_stays() {
         answer.contains("messages about second accounts"),
         "{answer}"
     );
-    assert!(answer.contains("on their member card, it stays"), "{answer}");
+    assert!(
+        answer.contains("on their member card, it stays"),
+        "{answer}"
+    );
     assert!(answer.contains(&format!("<#{CHANNEL}>")), "{answer}");
     assert!(!answer.contains("this channel"), "{answer}");
 }

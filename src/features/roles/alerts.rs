@@ -273,9 +273,16 @@ pub struct Alerts {
     waiting: BTreeSet<Service>,
     /// Work again, but practice mode kept officers from being told.
     solved: BTreeSet<Service>,
+    /// Not set up, so an earlier failure of it is over.
+    unused: Option<Service>,
 }
 
 impl Alerts {
+    /// Does not count this service as failing, whatever happened before the start.
+    pub const fn leave_out(&mut self, service: Service) {
+        self.unused = Some(service);
+    }
+
     /// Tells officers about new failures, long ones and recoveries.
     pub async fn report(&mut self, signals: &Signals, context: &Context) {
         if self.known.is_none() {
@@ -359,7 +366,9 @@ impl Alerts {
         let known = self.known.iter().flatten();
         known
             .filter(|(service, history)| {
-                history.failing_since.is_some() && !self.solved.contains(service)
+                history.failing_since.is_some()
+                    && !self.solved.contains(service)
+                    && self.unused != Some(**service)
             })
             .map(|(service, _)| *service)
             .collect()
