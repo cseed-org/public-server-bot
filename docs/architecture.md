@@ -1,6 +1,6 @@
 # Architecture
 
-The Rust bot is one program with one Discord connection, one SQLite file and no open ports.
+The bot is one program with one Discord connection, one SQLite file and no open ports.
 
 ```text
 Discord ──> discord::run ──bounded queues─> feature handlers ──> Outbound ──> Discord, email
@@ -24,7 +24,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 
 ## Add to a feature
 
-`verification`, `roles` and `mentions` already exist, are registered and do nothing. To build one, change only `src/features/<name>/`:
+The features are `verification`, `roles` and `mentions`. To change one, change only `src/features/<name>/`:
 
 - **Registration.** `register(reader, registry)` reads the feature's settings and pushes an `Arc<dyn Feature>` to `registry.features`. It may also set `registry.mail`, `registry.member_lookup` or `registry.officer_channel`. Each has one owner: verification sets the first two, and roles sets the last, together with `registry.officer_audience`. Roles also sets `registry.thread_alert`.
 - **Settings.** Read them with `reader.secret`, `reader.id` or `reader.text`, and report a bad one with `reader.problem`. Start each name with the feature's name, as in `ROLES_BUILDER_ID`. A problem is fixed text and never repeats a value.

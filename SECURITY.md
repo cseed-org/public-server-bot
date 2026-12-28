@@ -32,12 +32,10 @@ Report vulnerabilities in the bot and its supported deployment, including:
 - Changes made while practice mode is on. Three kinds are intended: the bot sets its own slash commands on the server, because officers need them to practice, it tells the officer dashboard which settings it uses and how it is doing, and it answers the person who pressed a button or used a command. A new answer in a channel is private, but a button can also update the message it belongs to, and everyone who sees that message sees the change.
 - The container's isolation, and the GitHub Actions workflows.
 
-### Known limits of the Python bot
+### The older bot's Member role
 
-The Python bot still runs until the Rust bot replaces it. It treats a matching name as
-enough to give the member role and does not check that a person owns the email they type.
-These are documented in the [README](README.md) and need no report. Do not use its member
-role to protect sensitive information or privileged operations.
+Someone's Member role may come from the older bot, which did not check as strictly. Do not
+protect anything sensitive with this role.
 
 ## Out of scope
 

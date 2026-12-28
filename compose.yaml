@@ -1,8 +1,14 @@
+# README.md explains .env, bot.env and the secrets directory.
+# Do not change this name: it is part of the volume's name, public-server-bot-rust_state.
+name: public-server-bot-rust
 services:
   bot:
-    build: .
+    # A release's digest, never a tag: what runs changes only when someone changes this.
+    image: "${BOT_IMAGE:?is not set. README.md explains it}"
     restart: unless-stopped
-    env_file: .env
+    env_file: bot.env
+    environment:
+      DISCORD_TOKEN_FILE: /run/secrets/discord_token
     cpus: "${BOT_CPUS:-0.5}"
     mem_limit: "${BOT_MEMORY_LIMIT:-256m}"
     # Match the RAM limit to disable container swap and avoid SD-card thrashing.
@@ -14,8 +20,8 @@ services:
         max-size: "5m"
         max-file: "2"
     volumes:
-      - bot-state:/app/data
-      - ./messages:/app/messages:ro
+      - state:/data
+      - ./secrets:/run/secrets:ro
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -25,4 +31,4 @@ services:
       - no-new-privileges:true
     stop_grace_period: 30s
 volumes:
-  bot-state:
+  state:

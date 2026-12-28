@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Starts the built image with compose.rust.yaml's limits and no network, so it cannot reach
+# Starts the built image with compose.yaml's limits and no network, so it cannot reach
 # Discord. Checks that it starts, stays up, reports unhealthy, stops cleanly and hides its token.
 set -euo pipefail
 
+export BOT_IMAGE="${BOT_IMAGE:-public-server-bot}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 token="not-a-real-token-$RANDOM"
@@ -14,7 +15,7 @@ chmod -R a+rX "$work"
 
 compose() {
   docker compose --project-name bot-smoke-test --project-directory "$work" \
-    -f "$root/compose.rust.yaml" -f "$work/offline.yaml" "$@"
+    -f "$root/compose.yaml" -f "$work/offline.yaml" "$@"
 }
 cleanup() {
   compose down --volumes --timeout 1 > /dev/null 2>&1 || true
@@ -28,11 +29,11 @@ fail() {
 }
 
 status=0
-docker run --rm --network none public-server-bot-rust 2> "$work/no-settings" || status=$?
+docker run --rm --network none "$BOT_IMAGE" 2> "$work/no-settings" || status=$?
 [ "$status" = 2 ] || fail "without settings it must exit with 2, not $status"
 grep -q "DISCORD_TOKEN_FILE is not set" "$work/no-settings" || fail "the missing setting is not named"
 
-compose up --detach --no-build
+compose up --detach --pull never
 sleep 8
 container="$(compose ps --all --quiet bot)"
 inspect() { docker inspect --format "$1" "$container"; }

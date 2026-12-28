@@ -228,7 +228,11 @@ fn read_secret(path: &str) -> Result<SecretString, &'static str> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret as _;
-    use std::{collections::HashMap, io::Write as _};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeSet, HashMap},
+        io::Write as _,
+    };
     use tempfile::NamedTempFile;
 
     const FAKE_TOKEN: &str = "not-a-real-token";
@@ -337,6 +341,87 @@ mod tests {
         for value in ["pasted-secret", "wrong-guild", "False", "trace"] {
             assert!(!error.contains(value), "{error}");
         }
+    }
+
+    /// The names and values in `bot.env.example`.
+    fn example() -> HashMap<&'static str, &'static str> {
+        include_str!("../bot.env.example")
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+            .map(|line| line.split_once('=').unwrap())
+            .collect()
+    }
+
+    /// The settings that compose.yaml gives the bot itself.
+    fn composed() -> HashMap<&'static str, &'static str> {
+        include_str!("../compose.yaml")
+            .lines()
+            .skip_while(|line| line.trim() != "environment:")
+            .skip(1)
+            .map_while(|line| line.strip_prefix("      ")?.split_once(": "))
+            .collect()
+    }
+
+    /// With another name, the bot would start with an empty volume, and the import would fill it.
+    #[test]
+    fn the_volume_keeps_its_name() {
+        let compose = include_str!("../compose.yaml");
+        for line in [
+            "name: public-server-bot-rust",
+            "      - state:/data",
+            "  state:",
+        ] {
+            assert!(compose.lines().any(|other| other == line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_example_has_every_setting_that_the_bot_reads() {
+        let read = RefCell::new(BTreeSet::new());
+        let note = |name: &str| {
+            read.borrow_mut().insert(name.to_owned());
+            None
+        };
+        assert!(Config::load(&note).is_err());
+        // Set in the image, or right as it is.
+        let fixed = ["DATABASE_FILE", "HEALTH_FILE"].map(str::to_owned);
+        let read: BTreeSet<_> = read
+            .into_inner()
+            .into_iter()
+            .filter(|name| !fixed.contains(name))
+            .collect();
+        let offered = example().into_keys().chain(composed().into_keys());
+        assert_eq!(offered.map(str::to_owned).collect::<BTreeSet<_>>(), read);
+    }
+
+    #[test]
+    fn the_example_works_once_it_is_filled_in() {
+        let secrets = RefCell::new(Vec::new());
+        let id = |name: &str| match name {
+            "VERIFICATION_MEMBER_ROLE_ID" | "ROLES_MEMBER_ID" => "1".to_owned(),
+            "VERIFICATION_OFFICER_ROLE_ID" | "ROLES_OFFICER_ID" => "2".to_owned(),
+            _ => (100 + example().keys().filter(|other| **other < name).count()).to_string(),
+        };
+        let filled = |name: &str| {
+            let given = example().get(name).or(composed().get(name)).copied()?;
+            Some(match (name, given) {
+                (_, path) if path.starts_with("/run/secrets/") => {
+                    let secret = file(format!("{path}-not-a-real-secret").as_bytes());
+                    let path = secret.path().to_str().unwrap().to_owned();
+                    secrets.borrow_mut().push(secret);
+                    path
+                }
+                (_, given) if !given.is_empty() => given.to_owned(),
+                (name, _) if name.ends_with("_URL") => "https://service.example.com".into(),
+                ("VERIFICATION_EMAIL_FROM", _) => "bot@example.com".into(),
+                (name, _) if name.ends_with("_ID") || name.ends_with("_IDS") => id(name),
+                // Optional, so it stays empty.
+                _ => given.to_owned(),
+            })
+        };
+        let (config, registry) = Config::load(&filled).unwrap();
+        assert!(config.practice_mode);
+        assert_eq!(registry.features.len(), 3);
     }
 
     #[test]

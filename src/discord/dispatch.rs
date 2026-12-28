@@ -15,7 +15,7 @@ const HANDLERS: usize = 16;
 /// Ends a handler that hangs, so it cannot hold its place forever.
 const HANDLER_LIMIT: Duration = Duration::from_secs(120);
 /// When the bot stops, how long running handlers get to finish, and after them the features. Both
-/// and `CLOSE_TIMEOUT` must fit in the `stop_grace_period` in compose.rust.yaml.
+/// and `CLOSE_TIMEOUT` must fit in the `stop_grace_period` in compose.yaml.
 pub(super) const FINISH_LIMIT: Duration = Duration::from_secs(8);
 
 pub(super) struct Dispatcher {
