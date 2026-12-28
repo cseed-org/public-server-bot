@@ -1,6 +1,6 @@
 //! A fake Discord gateway: a WebSocket server that the test scripts.
 
-use super::{BOT, GUILD, local, payloads::user};
+use super::{BOT, GUILD, local, payloads::user, within};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,7 +23,7 @@ impl FakeGateway {
 
     /// Accepts a connection, says hello and returns it with the bot's identify or resume.
     pub async fn accept(&self) -> (Connection, Value) {
-        let stream = local::accept(&self.listener).await;
+        let stream = within(local::accept(&self.listener)).await;
         let mut connection = Connection(accept_async(stream).await.unwrap());
         connection
             .send(json!({"op": 10, "s": null, "t": null, "d": {"heartbeat_interval": 45_000}}))

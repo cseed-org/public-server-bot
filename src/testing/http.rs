@@ -128,9 +128,6 @@ async fn answer(
     routes: Arc<Mutex<Vec<Route>>>,
     held: Held,
 ) {
-    if local::is_stray(&stream).await {
-        return;
-    }
     // The bot gives up a request when it stops.
     let Some(request) = read(&mut stream).await else {
         return;
@@ -162,13 +159,13 @@ async fn answer(
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
-/// `None` if the client closes the connection before the request is complete.
+/// `None` if the client closes the connection before the request is complete, or is another program
+/// that looks at the port.
 async fn read(stream: &mut TcpStream) -> Option<Request> {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await.ok()?);
+    let head = local::read_head(stream).await?;
+    if local::is_look(&head) {
+        return None;
     }
-    let head = String::from_utf8(head).unwrap();
     let (line, headers) = head.split_once("\r\n").unwrap();
     let headers = headers.to_lowercase();
     let length = headers

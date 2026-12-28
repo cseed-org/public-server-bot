@@ -262,7 +262,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
+        let both = tokio::spawn(async move {
             for status in [500, 403] {
                 let mut stream = crate::testing::local::accept(&listener).await;
                 let mut request = Vec::new();
@@ -279,5 +279,6 @@ mod tests {
         resend.pause = Duration::ZERO;
         let error = resend.send(&mail()).await.unwrap_err();
         assert!(matches!(error, SendError::Temporary(_)), "{error:?}");
+        crate::testing::within(both).await.unwrap();
     }
 }
