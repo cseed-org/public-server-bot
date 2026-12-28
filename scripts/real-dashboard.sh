@@ -29,7 +29,7 @@ if ! curl --silent --fail --output /dev/null --retry 60 --retry-delay 1 --retry-
   exit 1
 fi
 
-if ! REAL_DASHBOARD_URL=$APP_URL cargo test --locked --test real_dashboard; then
+if ! REAL_DASHBOARD_URL=$APP_URL cargo test --locked --test real_dashboard -- --include-ignored; then
   tail --lines 50 "$dir/log"
   exit 1
 fi
