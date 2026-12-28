@@ -744,6 +744,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_without_a_length_is_limited_and_must_be_complete() {
+        const END: &str = "0\r\n\r\n";
+        let cases = [
+            ("4\r\n5678\r\n", END, Some(b"12345678".to_vec())),
+            ("5\r\n56789\r\n", END, None),
+            ("4\r\n5678\r\n", "", None),
+        ];
+        for (second, end, expected) in cases {
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\n1234\r\n{second}{end}"
+            );
+            let (url, _) = crate::testing::http::raw(answer).await;
+            let client = crate::testing::http::client();
+            let response = client.get(url).send().await.unwrap();
+            assert_eq!(response.content_length(), None);
+            assert_eq!(
+                read_answer(response, 8).await,
+                expected,
+                "{second:?} {end:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_service_that_is_not_set_up_says_so() {
         let mail = Mail {
             to: "a@example.com".into(),

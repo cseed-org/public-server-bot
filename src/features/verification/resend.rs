@@ -136,7 +136,7 @@ impl MailSender for Resend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::http::{FakeHttp, client};
+    use crate::testing::http::{FakeHttp, client, raw};
     use serde_json::Value;
 
     fn mail() -> Mail {
@@ -190,6 +190,26 @@ mod tests {
         let (long, actual) = send(429, json!({"message": message})).await;
         assert_eq!(long, short);
         assert_eq!(actual.requests().len(), expected.requests().len());
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_keeps_the_wait_that_resend_asks_for() {
+        let wait = LONGEST_WAIT.as_secs() + 1;
+        let body = "x".repeat(super::super::ANSWER_LIMIT + 1);
+        let (url, requests) = raw(format!(
+            "HTTP/1.1 429 Synthetic\r\nconnection: close\r\nretry-after: {wait}\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let mut resend = Resend::new(client(), url, "key".into(), "a@b.c".into(), None);
+        resend.pause = Duration::ZERO;
+        let error = resend.send(&mail()).await.unwrap_err();
+        assert!(matches!(error, SendError::Temporary(_)), "{error:?}");
+        // The wait is too long to try again. Other programs may look at the port, so count emails.
+        let mut requests = requests.lock().unwrap().clone();
+        requests.retain(|request| request.line == "POST /emails");
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test]
