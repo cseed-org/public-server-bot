@@ -10,7 +10,6 @@ pub mod error;
 pub mod features;
 pub mod health;
 pub mod officer_channel;
-pub mod old_bot;
 pub mod outbound;
 pub mod privacy_check;
 pub mod services;
