@@ -4,7 +4,7 @@ The bot is one program with one Discord connection, one SQLite file and no open 
 
 ```text
 Discord ──> discord::run ──bounded queues─> feature handlers ──> Outbound ──> Discord, email, website
-            reads events                    16 at a time         practice mode
+            reads events                    limited places       practice mode
 ```
 
 | Path | What it holds |
@@ -30,7 +30,7 @@ The features are `verification`, `roles` and `mentions`. To change one, change o
 - **Settings.** Read them with `reader.secret`, `reader.id` or `reader.text`, and report a bad one with `reader.problem`. Start each name with the feature's name, as in `ROLES_BUILDER_ID`. A problem is fixed text and never repeats a value.
 - **Buttons and forms.** Build each `custom_id` with `custom_id(NAME, action)`. The text before the first `:` decides which feature gets the interaction.
 - **Slash commands.** Return them from `commands`, built with `officer_command`. Name each one `<name>-<action>`: the text before the first `-` decides which feature gets it. By default only people with Manage Roles see them, but server admins can change that, so the handler must check the officer role too. They are set on the server at every start, in practice mode as well.
-- **Events.** `handle` receives interactions for this feature, and every mention, join, member update and leave. It runs outside the gateway loop, at the same time as other handlers. Interactions have their own queue and 16 places, so joins and updates cannot delay them. Each queue holds 256 events and drops new ones when full, so a feature must be able to catch up.
+- **Events.** `handle` receives interactions for this feature, and every mention, join, member update and leave. It runs outside the gateway loop, at the same time as other handlers. At most 16 handlers of events run at a time. Interactions have their own queue and 256 places, at most 16 for one person, so neither joins and updates nor one person's slow presses can delay them. An interaction without a place never waits: the person is privately told to try again in a few minutes. Each queue holds 256 events and drops new ones when full, so a feature must be able to catch up.
 - **Intents.** Return only what the feature needs from `intents`. `GUILDS` is always on. Those in `FORBIDDEN_INTENTS` are removed even if a feature asks for them.
 - **Long-running jobs.** Return them from `tasks`. They must never end: the bot stops if one does. When the bot stops, they are dropped at once. Work that must not be lost can end in `finish`, which gets 8 seconds after the handlers. Whatever takes longer is lost: someone who waits for a verification code then gets none, and hears nothing more. Their request still counts.
 - **Migrations.** Add an SQL file to the feature's directory and to its `MIGRATIONS`. Each feature has its own numbering, so parallel branches cannot collide. Start every table and index name with `<name>_`. Refer only to the base tables, never to another feature's. Never edit a migration that is on `main`. Call a column with a person's Discord ID `discord_id`, in every table: deletion finds people only by that name. A test fails if another column looks like one.

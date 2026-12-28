@@ -1,17 +1,31 @@
 //! Hands events to the features, outside the gateway loop.
 
-use crate::features::{Context, Feature, Incoming, owner};
-use std::{sync::Arc, time::Duration};
+use crate::features::{Context, Feature, Incoming, owner, roles};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
     time::{self, Instant},
+};
+use twilight_model::{
+    application::interaction::Interaction,
+    id::{Id, marker::UserMarker},
 };
 
 /// Events waiting for a handler, in each lane. When it is full, new ones are dropped.
 const QUEUE: usize = 256;
-/// Handlers running at the same time, in each lane.
-const HANDLERS: usize = 16;
+/// Handlers of events running at the same time.
+const EVENTS: usize = 16;
+/// Handlers of interactions running at the same time. They mostly wait for other services, so many
+/// cost little.
+const INTERACTIONS: usize = 256;
+/// How many of those one person can have. Enough for an officer who decides one request after
+/// another, and so few that it takes many people together to use up all places.
+const SHARE: usize = 16;
+/// Refused interactions being answered at the same time. Any more get no answer.
+const REFUSALS: usize = 16;
+/// Discord takes no first response after this.
+const RESPONSE_LIMIT: Duration = Duration::from_secs(3);
 /// Ends a handler that hangs, so it cannot hold its place forever.
 const HANDLER_LIMIT: Duration = Duration::from_secs(120);
 /// When the bot stops, how long running handlers get to finish, and after them the features. Both
@@ -26,6 +40,53 @@ pub(super) struct Dispatcher {
     tasks: JoinSet<()>,
     features: Vec<Arc<dyn Feature>>,
     context: Arc<Context>,
+}
+
+/// The places for handlers of interactions. Nobody waits for one, because Discord would give up on
+/// the interaction meanwhile.
+struct Places {
+    all: Arc<Semaphore>,
+    /// The people who have handlers running.
+    shares: HashMap<Option<Id<UserMarker>>, Arc<Semaphore>>,
+    refusals: Arc<Semaphore>,
+}
+
+impl Places {
+    fn new() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(INTERACTIONS)),
+            shares: HashMap::new(),
+            refusals: Arc::new(Semaphore::new(REFUSALS)),
+        }
+    }
+
+    /// `None` if this person has their share already, or if every place is taken.
+    fn take(&mut self, who: Option<Id<UserMarker>>) -> Option<[OwnedSemaphorePermit; 2]> {
+        self.shares
+            .retain(|_, share| share.available_permits() < SHARE);
+        let new = || Arc::new(Semaphore::new(SHARE));
+        let share = self.shares.entry(who).or_insert_with(new).clone();
+        let share = share.try_acquire_owned().ok()?;
+        let place = self.all.clone().try_acquire_owned().ok()?;
+        Some([share, place])
+    }
+
+    /// Tells the person to try again later. `None` if too many are being told already.
+    fn refuse(
+        &self,
+        press: Arc<Interaction>,
+        context: Arc<Context>,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        let turn = self.refusals.clone().try_acquire_owned().ok()?;
+        Some(async move {
+            let _turn = turn;
+            let answer = roles::private_text(roles::FAILED);
+            let answered = context.interactions.respond(&press, &answer);
+            if !matches!(time::timeout(RESPONSE_LIMIT, answered).await, Ok(Ok(()))) {
+                tracing::warn!("a refused interaction could not be answered");
+            }
+        })
+    }
 }
 
 struct Lane {
@@ -108,12 +169,25 @@ async fn work(
     features: Vec<Arc<dyn Feature>>,
     context: Arc<Context>,
 ) {
-    let places = Arc::new(Semaphore::new(HANDLERS));
+    let places = Arc::new(Semaphore::new(EVENTS));
+    let mut interactions = Places::new();
     let mut running = JoinSet::new();
     while let Some(incoming) = events.recv().await {
         for feature in receivers(&incoming, &features) {
-            let Ok(place) = places.clone().acquire_owned().await else {
-                return;
+            let place = if let Incoming::Interaction(press) = &incoming {
+                let Some(place) = interactions.take(press.author_id()) else {
+                    tracing::warn!("too many interactions are running; one was refused");
+                    if let Some(answer) = interactions.refuse(press.clone(), context.clone()) {
+                        running.spawn(answer);
+                    }
+                    continue;
+                };
+                Vec::from(place)
+            } else {
+                let Ok(place) = places.clone().acquire_owned().await else {
+                    return;
+                };
+                vec![place]
             };
             let (feature, incoming) = (feature.clone(), incoming.clone());
             let context = context.clone();
