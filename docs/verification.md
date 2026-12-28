@@ -35,7 +35,7 @@ One membership belongs to one Discord account. A right code for a membership tha
 | A code works | once, for 10 minutes, with 5 tries |
 | Between two requests | 60 seconds |
 | Codes for one person | 3 a day |
-| Codes for one address | 4 a day and 6 in 30 days, at most 3 of the 6 for one person |
+| Codes for one address | 4 a day and 12 in 30 days, at most 3 of the 12 for one person |
 | Requests from everyone together | 40 a day. After 20, Discord accounts younger than 30 days get none |
 | Wrong codes before only an officer can help | 20 for a person |
 | Wrong codes before an address gets no more codes | 20 in 30 days, at most 6 of them counted for one person |

@@ -26,13 +26,13 @@ const COOLDOWN: i64 = 60;
 const PERSON_PER_DAY: i64 = 3;
 /// More than one person can ask for, so that nobody alone can use up the owner's day.
 const ADDRESS_PER_DAY: i64 = PERSON_PER_DAY + 1;
-const ADDRESS_PER_MONTH: i64 = 6;
+const ADDRESS_PER_MONTH: i64 = 12;
 /// How many of those one person can use up. Otherwise one person could keep the owner of an
 /// address from verifying.
 const ADDRESS_PER_MONTH_EACH: i64 = 3;
 /// Wrong codes before only an officer can help, for a person and for an address. Several people
 /// together can make more than these at one address, because of the limit for each below. It is
-/// 30 a month at most: six codes with five tries each. One person can make 15 of them.
+/// 60 a month at most: twelve codes with five tries each. One person can make 15 of them.
 const FAILURES: i64 = 20;
 /// How many of an address's wrong codes count for each person, for the same reason as above.
 const FAILURES_EACH: i64 = FAILURES / 3;
