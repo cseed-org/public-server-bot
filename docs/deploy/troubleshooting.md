@@ -16,9 +16,7 @@ If a secret may have leaked, replace it where it comes from.
 
 ## The bot is unhealthy
 
-Look at `docker compose logs --tail 100`.
-
-| The log says | What to do |
+| `docker compose logs --tail 100` says | What to do |
 | --- | --- |
 | `invalid settings:` and names | Fix them in `bot.env` or `secrets/` ([Configuration](../configuration.md)). User 65532 must be able to read each secret |
 | `Discord refused the connection` | Check `discord_token` and **Server Members Intent**. Then `docker compose restart` |
@@ -39,15 +37,14 @@ Look at `docker compose logs --tail 100`.
 | Codes do not arrive | Practice mode, the key and domain at Resend, the [limits](../verification.md#limits) |
 | No answer to an @mention | The channel, the [permissions](../mentions.md#permissions), the [limits](../mentions.md#limits-and-stored-data) |
 | The dashboard refuses the bot | The tokens expired, were revoked, or lack a scope. A dashboard token also stops when its maker leaves |
-| A dashboard change is not used | The log says why |
 
 ## A damaged database
 
-The log says that the file is damaged, or `/roles-forget` that it needs a repair. The cause is often the SD card or a power cut. **There are no backups**, so try the repair first. You need a root shell (`sudo -i`) and `sqlite3`.
+The log says that the file is damaged, or `/roles-forget` that it needs a repair. **There are no backups**, so try the repair first. You need a root shell (`sudo -i`) and `sqlite3`.
 
 ### Move the damaged files away
 
-1. Turn practice mode on **in the dashboard**, and check that it answers. Otherwise the bot could start for real at once. Also set `PRACTICE_MODE=true` in `bot.env`.
+1. Turn practice mode on **in the dashboard**, and check that it answers. Otherwise the bot could start for real at once. `bot.env` must say `PRACTICE_MODE=true` too.
 2. Run `docker compose stop` in the bot's folder.
 3. In the root shell, move all of the database's files, also those that end in `-wal` and `-shm`:
 
@@ -69,9 +66,9 @@ The log says that the file is damaged, or `/roles-forget` that it needs a repair
    chown 65532:65532 bot.sqlite3
    ```
 
-   The third command must print `ok`. It drops loose rows, which the bot could not find to delete. If `.recover` is unknown, use the tools from [sqlite.org](https://www.sqlite.org/download.html).
+   The third command must print `ok`. It drops loose rows, which no deletion would find. If `.recover` is unknown, get a [newer sqlite3](https://www.sqlite.org/download.html).
 
-2. Start the bot with `docker compose up --detach`. Data can be missing, the dashboard's last settings too. If it stays healthy without errors, set practice mode back in both places.
+2. Start the bot with `docker compose up --detach`. Data can be missing. If it stays healthy without errors, turn practice mode off in the dashboard, or in `bot.env` if there is none.
 3. Run `/roles-forget` again for failed and recent deletions: a repair can bring someone back.
 4. Delete `/root/damaged`. It holds data about people that no deletion reaches.
 
@@ -79,7 +76,7 @@ The log says that the file is damaged, or `/roles-forget` that it needs a repair
 
 1. [Move the old files away](#move-the-damaged-files-away). If a repair failed, stop the bot, check that practice mode is still on in the dashboard, and delete the new `bot.sqlite3*`.
 2. **Before you start the bot, delete its old messages with buttons in the officer channel.** With another database, those buttons are not safe to press. Settle open requests by hand first.
-3. Start the bot with `docker compose up --detach`. Check the roles in the settings, then turn practice mode off in both places.
+3. Start the bot with `docker compose up --detach`. Check the roles in the settings, then turn practice mode off in the same way.
 4. Delete `/root/damaged`.
 
 Roles in Discord stay, and the bot reads the dashboard's settings again. This is lost:
@@ -92,4 +89,4 @@ Roles in Discord stay, and the bot reads the dashboard's settings again. This is
 
 ### Use an older copy
 
-An older copy can turn practice mode off, whatever `bot.env` says. So first turn it on in the dashboard, and delete the old messages with buttons, as above. The bot no longer recognises roles used since the copy. Repeat every deletion since then with `/roles-forget`.
+**An older copy can turn practice mode off, whatever `bot.env` says, and stays live if the bot cannot read the dashboard.** So first turn it on there, check that the dashboard answers and the bot's tokens still work, and delete the old messages with buttons, as above. After the start, look for `practice_mode=true`, or stop the bot. The bot no longer recognises roles used since the copy. Repeat every deletion since then with `/roles-forget`.

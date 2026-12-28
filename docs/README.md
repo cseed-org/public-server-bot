@@ -7,8 +7,7 @@
 | Update it, or go back a version | [Update](deploy/updating.md) |
 | Find out why it is unhealthy | [The bot is unhealthy](deploy/troubleshooting.md#the-bot-is-unhealthy) |
 | Repair or replace the database | [A damaged database](deploy/troubleshooting.md#a-damaged-database) |
-| Look up a setting | [Configuration](configuration.md) |
-| Change roles, channels or practice mode | [Change settings in the dashboard](configuration.md#change-settings-in-the-dashboard) |
+| Look up or [change](configuration.md#change-settings-in-the-dashboard) a setting | [Configuration](configuration.md) |
 | Delete what is stored about a person | [Delete a person's data](roles.md#delete-a-persons-data) |
 | Approve an answer to an @mention | [Approve an answer](mentions.md#approve-an-answer) |
 

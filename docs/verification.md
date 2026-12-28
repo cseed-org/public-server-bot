@@ -26,7 +26,8 @@ One membership belongs to one Discord account. A right code for a membership tha
 | Codes for one person | 3 a day |
 | Codes for one address | 4 a day and 6 in 30 days, at most 3 of the 6 for one person |
 | Requests from everyone together | 40 a day. After 20, Discord accounts younger than 30 days get none |
-| Wrong codes before only an officer can help | 20 for a person, and 20 for an address |
+| Wrong codes before only an officer can help | 20 for a person |
+| Wrong codes before an address gets no more codes | 20 in 30 days, at most 6 of them counted for one person |
 
 Officers are told when the day's requests run out, several accounts use up one address, or 50 wrong codes come in 24 hours. `/roles-forget` resets a person's limits.
 
@@ -34,5 +35,4 @@ Officers are told when the day's requests run out, several accounts use up one a
 
 With `VERIFICATION_LINK_TOKEN_FILE`, the bot sends the website the Discord ID and username of everyone who verified, for officers to see in the dashboard. It does so after someone verifies, at each start and every 6 hours.
 
-- [PRIVACY.md](../PRIVACY.md) must say so before you turn it on.
-- **The bot never takes an account off the website**, not after `/roles-forget` and not after someone leaves. It stays until the membership is verified with another account, officers remove the member in the dashboard, or whoever manages the website's database [deletes that row](https://github.com/cseed-org/cseed-landing-page/blob/main/backend/README.md#discord-accounts). Run `/roles-forget` first, or the bot sends it again.
+**The bot never takes an account off the website**, not after `/roles-forget` and not after someone leaves. It stays until the membership is verified with another account, officers remove the member in the dashboard, or [someone deletes it](roles.md#delete-a-persons-data).

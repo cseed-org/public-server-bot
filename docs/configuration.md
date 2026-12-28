@@ -1,6 +1,6 @@
 # Configuration
 
-The settings are in `bot.env`, copied from [bot.env.example](../bot.env.example). Each secret is a file in `secrets/`, which the bot sees in `/run/secrets`: never put one in `bot.env`, the dashboard or a chat. Owners can change those marked **D** in the officer dashboard, **which wins over `bot.env`**.
+The settings are in `bot.env`, copied from [bot.env.example](../bot.env.example). Each secret is a file in `secrets/`, which the bot sees in `/run/secrets`: never put one in `bot.env`, the dashboard or a chat. The officer dashboard's owners can change those marked **D** there, **and the dashboard wins over `bot.env`**.
 
 If a setting is missing or wrong, the bot does not start, and the log names it without its value.
 
@@ -35,7 +35,7 @@ Off while all are empty. Otherwise each is required unless optional.
 
 ## Roles
 
-Off while all are empty. Officer notices, **Get help** and dashboard settings need this part.
+Off while all are empty. Officer notices, **Get help**, dashboard settings and **deleting people's data** need this part.
 
 | Setting | Meaning |
 | --- | --- |
@@ -59,15 +59,15 @@ In `.env`: `BOT_IMAGE`, the image by its digest (required), `BOT_CPUS` (default 
 
 ## Practice mode
 
-The bot logs what it would do and does not do it: no messages, threads, emails, role changes, nicknames, officer notices or accounts for the website. The log says `practice_mode=true` at the start.
+The bot only logs these: messages, threads, emails, role changes, nicknames, officer notices and accounts for the website. The log says `practice_mode=true` at the start.
 
-Three things still happen: the bot answers the person who pressed a button or used a command, sets its slash commands, and tells the dashboard its settings and state. Deleting data works too.
+Three things still go out: the bot answers the person who pressed a button or used a command, sets its slash commands, and tells the dashboard its settings and state. **It also really deletes data.**
 
-**No codes are sent, but someone who presses Verify is still told that one may be on its way.**
+**Do not try verification with real addresses.** The bot still asks the website about the address and counts the request towards the [limits](verification.md#limits). It sends no code, but says that one may be on its way.
 
 ### When practice mode goes off
 
-Tell the owners and officers first, and **check the roles in the settings**: those used only in practice mode are not yet protected from being mixed up. Then these go out:
+Tell the owners and officers first, and **check that the officer role is not one that members have**. Then these go out:
 
 - **An invitation to everyone who joined since the bot's first start** and has no Member role, one every 20 seconds.
 - **Reminders** that are due.
@@ -83,7 +83,7 @@ Under **Settings** → **Discord bot**, for owners. It needs the roles feature a
 - **`PRACTICE_MODE=true` in `bot.env` does not stop a bot whose practice mode was turned off in the dashboard.** Turn it on there.
 - **Turning practice mode on there does nothing while the bot cannot reach the dashboard**, or if the token lacks the scope. Then use the [emergency stop](deploy/troubleshooting.md#emergency-stop).
 - If the bot refuses one field, it uses none of the change and tells officers, in practice mode only in the log. Turning practice mode on works anyway.
-- An empty field takes the value from `bot.env`. With `PRACTICE_MODE=false` there, going back to the setup's values also ends practice mode.
+- An empty field takes the value from `bot.env`. So **leave `PRACTICE_MODE=true` there, also on a live bot**: with `false`, going back to the setup's values also ends practice mode.
 - Before you change the officer channel, deal with its open requests. They are not posted again.
 - A role that the bot gave out can never become the officer role or see the officer channel, and a role that made officers can never be given out. Create a new one. The bot cannot recognise other roles that many people have, so **check who has a role before you make it the officer role**.
 - If the saved settings no longer fit the files, or you take the roles feature out of `bot.env`, the bot stays in practice mode and unhealthy. **But if the dashboard's settings changed nothing, `bot.env` alone counts**, and the bot is live if that says so.

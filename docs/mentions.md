@@ -2,7 +2,7 @@
 
 When someone @mentions the bot in an allowed channel, it starts a thread and replies with a text that officers approved, from [knowledge/cseed.md](../knowledge/cseed.md). There is no AI. If no text clearly fits, it offers up to three approved questions as buttons, or points to an officer.
 
-Allowed are the channels in [`MENTIONS_CHANNEL_IDS`](configuration.md#mentions) and their threads. Follow-up questions must @mention the bot again.
+Allowed are the channels in [`MENTIONS_CHANNEL_IDS`](configuration.md#mentions) and their threads.
 
 **Threads are public, and stay so** after Discord hides them, which is after an hour without a message, probably even if the person deletes their message.
 
@@ -23,10 +23,10 @@ A forum needs neither Create Public Threads nor Send Messages. A voice channel o
 
 1. Read the question, its wordings, the answer and the `Note:` in `knowledge/cseed.md`. Check the facts.
 2. In a pull request, change `Status: draft` to `Status: approved`.
-3. The test `the_shipped_answers_are_valid_and_approvals_fit_their_text` fails and prints the exact line to write. Paste it.
+3. The test `the_shipped_answers_are_valid_and_approvals_fit_their_text` fails. The pull request's failed check shows the exact line to write. Paste it.
 4. After the merge, [release](releases.md) and [install](deploy/updating.md) a new version.
 
-The code belongs to exactly that text and the "Same words" that affect it. If one changes, the entry is a draft again.
+The code covers the question, topic, wordings, answer and the "Same words" that affect them, but not the `Note:`. If one changes, the entry is a draft again.
 
 Six texts must always be approved, or the bot does not start with channels set: "No clear answer", "Too many questions", "Closest questions", "Someone may need help", "Thread name" and "I don't feel safe".
 
@@ -34,7 +34,7 @@ Six texts must always be approved, or the bot does not start with channels set: 
 
 A question must have exactly the words of one wording, in the same order. Capitals, punctuation and small words do not matter. To make the bot answer a question, add the wording.
 
-The buttons show questions that share rare words with it, and can miss. Only the person who presses sees the answer.
+The buttons show questions that share rare words with it, and can miss.
 
 ## People at risk
 
@@ -58,7 +58,7 @@ Known misses:
 - Some letters from other alphabets: "Нurt myself" with a Cyrillic Н.
 - The middle of a very long message.
 
-So every reply without a clear answer names 911 and 988. But someone over a limit whose message is missed gets that only once an hour.
+So every reply without a clear answer names 911 and 988, but someone over a limit gets that only once an hour.
 
 A missed call for help is worse than a false alarm, so "kill my process" is noticed on purpose. Do not let more ordinary uses through (`HARMLESS` and `THINGS`).
 

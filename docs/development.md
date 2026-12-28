@@ -2,7 +2,7 @@
 
 ## Build
 
-The bot builds only on Linux. **There or in WSL**, install [rustup](https://rustup.rs) and a C compiler (`sudo apt install build-essential`), then run `cargo test --locked`. In WSL with the checkout on the Windows drive, first run `export CARGO_TARGET_DIR=~/target/public-server-bot`, which is much faster.
+The bot builds only on Linux. **There or in WSL**, install [rustup](https://rustup.rs) and a C compiler (`sudo apt install build-essential`), then run `cargo test --locked`. In WSL with the checkout on the Windows drive, first run `export CARGO_TARGET_DIR=~/target/public-server-bot`, which is faster.
 
 **In Docker**, on any system:
 
@@ -27,7 +27,7 @@ BOT_IMAGE=public-server-bot docker compose up --detach
 
 ## Tests
 
-Every test runs offline with synthetic values, and needs no secret.
+Every test runs offline with synthetic values.
 
 | Layer | Where | Run it |
 | --- | --- | --- |
@@ -37,14 +37,13 @@ Every test runs offline with synthetic values, and needs no secret.
 | Random input | `tests/properties.rs`, `tests/mentions_properties.rs` | `cargo test --test properties` |
 | The image | `scripts/smoke-test-image.sh` | After `docker build`, as above |
 | The real dashboard | `tests/real_dashboard.rs` | `scripts/real-dashboard.sh <dashboard checkout>` |
-| Test strength, with code broken on purpose | `.github/workflows/mutants.yml` | Weekly on GitHub, or **Run workflow** |
+| Test strength | `.github/workflows/mutants.yml` | Weekly on GitHub, or **Run workflow** |
 
-`cargo test --locked` runs all but the last three. Without the dashboard's address, or without `SMALL_DISK`, the path of a small file system, the tests that need them pass **without checking anything**. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`.
+`cargo test --locked` runs all but the last three. Without the dashboard's address, or without `SMALL_DISK`, the path of a small file system, the tests that need them pass **without checking anything**. **They fill that file system**, so use one only for this. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`.
 
 - Never sleep or depend on speed. Move time with `FakeClock`, and wait with `until` or `FakeHttp::wait_for`.
 - Collect logs with `Logs::collect` or `TestApp`, never with `tracing::subscriber::set_default` alone: it can miss lines, and hide a leak.
-- For each bug, add a test that fails without the fix.
-- Never ignore or retry a test.
+- For each bug, add a test that fails without the fix. Never ignore or retry one.
 
 ### Test one feature
 
@@ -58,7 +57,7 @@ feature.handle(press, &fakes.context).await?;
 assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
 ```
 
-`fakes.world` stands for Discord, email and the membership service, and `fail_with` makes them fail. `fakes.clock.advance(seconds)` moves time. `testing::payloads` builds buttons, commands and messages.
+`fakes.world` stands for the services, and `fail_with` makes them fail.
 
 `TestApp` runs the real bot. Copy `tests/journey.rs`, and see `tests/e2e_verification.rs` for a real feature's settings. Check after `stop` for things that must **not** happen. `assert_private` searches the logs and the database: give it each message, email and code that the journey used.
 
@@ -66,15 +65,12 @@ assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
 
 These need a Discord test server. There is none yet, and the repository records no result:
 
-- What live events contain, with the [privacy check](#privacy-check).
+- The [privacy check](#privacy-check).
 - Threads:
-  - Whether the bot gets mentions in a public thread it has not joined, and a private one it has.
+  - Which mentions the bot gets, in public threads it has not joined and private ones it has.
   - That starting a thread twice gives error 160004, and the same `nonce` posts nothing twice.
-  - Whether starting one notifies or adds the message's author, or adds a line in the channel.
-  - That a button in a thread answers privately.
-  - Whether a thread outlives its message, and a reply to a deleted message is refused.
-  - That the hourly check of permissions agrees with Discord.
-- That Discord accepts the bot's intents, permissions, commands, buttons and forms, and how they look on a phone and a computer.
+  - Whether starting one notifies the message's author, a button in it answers privately, and what deleting the message does.
+- That Discord accepts the bot's intents, permissions, commands, buttons and forms, and how they look.
 - A real TLS connection from the image, and memory use over a day.
 
 ## Privacy check
@@ -96,7 +92,7 @@ Run it **only on a test server**, with a test bot that has no other server:
 | Line | Meaning |
 | --- | --- |
 | `live_content_received` | `no` is right. `yes` means that Discord sends text of messages that do not mention the bot: **stop, and do not use the @mention feature** until that is solved |
-| `history_content_received` | `yes`: the bot can fetch the messages before a mention |
-| `nested_content_received` | `yes`: a reply that mentions the bot carries the text it answers, which the bot drops |
+| `history_content_received` | `yes`: the bot can fetch earlier messages |
+| `nested_content_received` | `yes`: a reply carries the text it answers, which the bot drops |
 | `messages_seen_live_and_in_history` | 3 if you followed the steps and nobody else posted |
 | `conclusive` | `false`: run it again. A `yes` for live content always counts |

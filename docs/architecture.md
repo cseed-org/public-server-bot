@@ -1,6 +1,6 @@
 # Architecture
 
-One program with one Discord connection, one SQLite file and no open ports. [Decisions](decisions.md) says why.
+[Decisions](decisions.md) says why the bot is built this way.
 
 ```text
 Discord ──> discord::run ──bounded queues─> feature handlers ──> Outbound ──> Discord, email, website
@@ -9,26 +9,23 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 
 | Path | What it holds |
 | --- | --- |
-| `src/app.rs` | Start-up, logging and shutdown |
 | `src/config.rs` | `Config`, and the `Reader` for settings |
 | `src/discord/` | The connection, the @mention filter, sign-in limits, event dispatch, HTTP API |
 | `src/features/` | One directory per feature, the `Feature` trait, `Registry` and `Context` |
-| `src/outbound.rs` | The traits for everything outside the bot, and `Outbound`, which sends |
+| `src/outbound.rs` | `Outbound`, which sends, and its traits |
 | `src/officer_channel.rs` | Holds officer notices back while others can see their channel |
 | `src/settings/` | Settings from the dashboard |
 | `src/dashboard.rs`, `src/services.rs` | Requests to the dashboard, and services' addresses |
 | `src/store.rs`, `migrations/` | The database thread, and the tables that all features share |
-| `src/health.rs` | What the container's health check reads |
-| `src/testing/` | Fakes, only for tests |
 
 ## Features
 
-- A feature changes only its own directory. The base tables (`members`, `role_log`, `identifies`) and shared traits affect all.
+- A feature changes only its own directory, except for settings that owners can change (`src/settings/`). The base tables (`members`, `role_log`, `identifies`) and shared traits affect all.
 - `register` reads the settings and may fill the registry's shared fields. Verification owns `mail`, `member_lookup` and `account_list`. Roles owns `officer_channel`, `officer_audience`, `officer_role`, `dashboard` and `thread_alert`.
 - The text before the first `:` of a `custom_id`, or the first `-` of a command, decides which feature gets an interaction.
 - `handle` runs at the same time as others, for at most 2 minutes. Interactions have their own queue. Each queue holds 256 events and **drops new ones when full**, so a feature must be able to catch up.
-- `tasks` are dropped at once when the bot stops. Work that must not be lost can end in `finish`, which gets 8 seconds. What takes longer is lost: someone waiting for a code gets none.
-- Intents in `FORBIDDEN_INTENTS`, such as message content, are removed even if a feature asks.
+- `tasks` are dropped at once when the bot stops. Work that must not be lost can end in `finish`, which gets 8 seconds.
+- Intents in `FORBIDDEN_INTENTS`, such as message content, are always removed.
 
 ## Shared rules
 
@@ -37,7 +34,6 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 - `Outbound` enforces [practice mode](configuration.md#practice-mode). Every new kind of outside change goes through its `send` method.
 - In practice mode, senders return `Sent::Practice`, and `open_thread` and `officer_question` return no ID. That does not count as sent: what waited goes out later. A request already on its way when practice mode is turned on still goes out.
 - Messages never ping anyone. A new answer to an interaction in a channel must be private, or `respond` refuses it.
-- `open_thread` and `post_once` can be tried again without posting twice.
 - HTTP clients come from `services.client()`, which sets timeouts, requires HTTPS and refuses redirects. Addresses come from `services.url(…)`, so that tests can replace them.
 
 **Privacy**
@@ -50,11 +46,11 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 **Roles**
 
 - The bot gives a role only if it is below its own and all its permissions are on the list of harmless ones in `src/discord/rest.rs`.
-- Fetch the member and check them again just before a change. `role_log` records it before and after it is sent.
+- Check the member again just before a change. `role_log` records it before and after.
 
 **Settings**
 
-- The files are always complete: the bot can work with them alone. [Dashboard settings](configuration.md#change-settings-in-the-dashboard) win field by field. If the dashboard is down, unclear, or back at revision 0, nothing changes.
+- The bot can work with the files alone. [Dashboard settings](configuration.md#change-settings-in-the-dashboard) win field by field. If the dashboard is down, unclear, or back at revision 0, nothing changes.
 - The bot reports to the dashboard the settings in use and in the files, with the revision and a refused field's name. Roles, channels and people are only IDs.
 - About once a minute it reports its version, start time, practice mode and which connections work, with no free text and no names or IDs of people. While its keys are refused, it tries every 10 minutes.
 

@@ -1,6 +1,6 @@
 # public-server-bot
 
-The bot of cseed's public Discord server. It checks by email that someone is a cseed member, keeps the Launchpad roles in step with the [officer dashboard](https://github.com/cseed-org/officer-dashboard), and answers @mentions with texts that officers approved. It is one Rust program with one SQLite file, and runs in a container on a Raspberry Pi or any other Linux computer.
+The bot of cseed's public Discord server. It checks by email that someone is a cseed member, gives the Builder and Mentor roles of Launchpad, a yearly cohort, from the [officer dashboard](https://github.com/cseed-org/officer-dashboard), and answers @mentions with texts that officers approved. It is one Rust program with one SQLite file, and runs in a container on a Raspberry Pi or any other Linux computer.
 
 [Install](docs/deploy/fresh-install.md) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md)
 
@@ -22,9 +22,9 @@ The bot of cseed's public Discord server. It checks by email that someone is a c
 - `/roles-forget`: [delete what the bot stores about a person](docs/roles.md#delete-a-persons-data).
 - **Approve** or **Deny** a [request for help](docs/roles.md#requests-for-help).
 - **Remove** or **Keep** the role of someone who is [no longer on the list](docs/roles.md#role-reviews).
-- Read every role change, second accounts and [problems](docs/roles.md#alerts) in the officer channel.
+- See role changes, second accounts and [problems](docs/roles.md#alerts) in the officer channel.
 
-**For owners, in the officer dashboard**
+**For the officer dashboard's owners, there**
 
 - [Change](docs/configuration.md#change-settings-in-the-dashboard) the roles, the officer channel, the @mention channels and practice mode.
 - See which settings the bot uses, and every minute whether it and its connections work.
@@ -36,8 +36,7 @@ The bot of cseed's public Discord server. It checks by email that someone is a c
 - Check once a day for memberships and Launchpad places that ended, and ask officers about them.
 - [Delete a person's data](docs/roles.md#people-who-leave) 30 days after they leave the server.
 - Hold officer notices back while anyone else can [see the officer channel](docs/roles.md#the-officer-channel).
-- Refuse to give out a role that can moderate or manage the server.
-- Only log what it would do while [practice mode](docs/configuration.md#practice-mode) is on, as it is until someone turns it off.
+- Send nothing and change no roles in [practice mode](docs/configuration.md#practice-mode), with a few exceptions. It is on until someone turns it off.
 
 [PRIVACY.md](PRIVACY.md) says what it stores about people, and which messages it can read.
 

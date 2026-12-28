@@ -15,8 +15,8 @@
 | File | Rule |
 | --- | --- |
 | `migrations/*.sql`, `src/**/*.sql` | Never edit one that is on `main`: the live database has run it |
-| `knowledge/cseed.md` | Any change to an entry withdraws its approval. Only an officer [approves](docs/mentions.md#approve-an-answer): never write a code yourself |
-| `src/features/mentions/words.rs` | A change to its word lists withdraws every approval |
+| `knowledge/cseed.md` | A change can withdraw approvals. An officer must [approve](docs/mentions.md#approve-an-answer) it even if the tests pass: never write a code yourself |
+| `src/features/mentions/words.rs` | The same |
 | `tests/mentions_unseen*.txt`, `tests/mentions_safety_2.txt`, `tests/mentions_safety_3.txt` | They measure. Never tune the bot on them |
 
 ## Check
@@ -31,15 +31,17 @@ cargo test --locked  # or, for one module: cargo test --locked --lib store
 
 ## Add a setting
 
-1. Read it in the feature's `register` with `Reader`, and add it to the feature's `SETTINGS` if it has one. The name starts with the feature.
+1. Read it in the feature's `register` with `Reader`, and in roles and verification add it to `SETTINGS`, which decides whether the feature is off. The name starts with the feature. `compose.yaml` needs no change.
 2. Add it to `bot.env.example` and [Configuration](docs/configuration.md). A secret is a file, named `…_FILE`: add it to [Fresh install](docs/deploy/fresh-install.md#4-add-the-secrets).
-3. If owners may change it, add it to `FIELDS` and `check_discord` in `src/settings/mod.rs`, and to the dashboard.
+3. If owners may change it, add it to `FIELDS` and `check_discord` in `src/settings/mod.rs`, and say in the pull request that [officer-dashboard](https://github.com/cseed-org/officer-dashboard/blob/main/docs/integrations.md#discord-bot-settings) needs it too, starting with `src/core/contracts.ts` and `server/internal/api/bot_settings.go`. Ship the bot first: a newer dashboard refuses an older bot's reports.
+4. [Test it](docs/development.md#test-one-feature).
 
 ## Add a slash command
 
 1. Return it from the feature's `commands`, built with `officer_command` and named `<feature>-<action>`.
 2. Check the officer role in the handler: server admins can show a command to anyone.
-3. Answer privately, and add it to the [README](README.md#what-it-can-do).
+3. Answer privately with `context.interactions.respond`, which also works in practice mode. Everything else goes through `Outbound`.
+4. [Test it](docs/development.md#test-one-feature), also that a non-officer is refused, and add it to the [README](README.md#what-it-can-do).
 
 ## Add a migration
 

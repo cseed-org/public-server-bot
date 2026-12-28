@@ -1,35 +1,35 @@
 # Privacy
 
-This page says what the cseed Discord bot knows about you. An older bot ran here before this one, and the data it stored has been deleted.
+This page says what the cseed Discord bot knows about you. An older bot ran here before this one. Its own data has been deleted. This bot took over and keeps only which people it had met, and who of them wanted no messages.
 
 ## What the bot stores
 
 The bot's database holds no names, no email addresses and no messages. Every row below includes your Discord ID.
 
-**Until deletion** means until 30 days after you leave the server, or until officers delete it. After 30 days, deleting can take about 6 hours more, or longer if the bot was off.
+**Until deletion** means until 30 days after you leave the server, or until officers delete it. After 30 days, the bot normally takes up to a day more to delete, or longer if it or that part of it was off.
 
 | What | Why | For how long |
 | --- | --- | --- |
-| How far your invitation to verify got. This covers everyone in the server, and people whom the older bot had met, even if they have left, with whether they wanted no messages | To invite new people once | Until deletion. A bare list of the IDs that the bot has met stays even then |
+| How far your invitation to verify got. This covers everyone in the server, and everyone whom the older bot had met, even if they have left | To invite new people once | Until deletion. A bare list of the IDs that the bot has met stays even then |
 | Each request for a code: the time, a scrambled form of the address, and whether it counts towards the address's own limits | To limit codes | 30 days |
-| Your current code, scrambled, and the ID of its membership | To check the code you enter | It works for 10 minutes, counted from just before the email goes out. It is deleted later, or as soon as you use it |
-| Each wrong code: the time and a scrambled form of the address, not what you typed | To stop guessing | The address part for 30 days at most. The rest until deletion, or until you have verified, the address part is gone and a day has passed |
+| Your current code, scrambled, and the ID of its membership | To check the code you enter | It works for 10 minutes, counted from just before the email goes out. It is deleted as soon as you use it, or normally within about 6 hours after that |
+| Each wrong code: the time and a scrambled form of the address, not what you typed | To stop guessing | The address part for 30 days. The rest until deletion, or until you have verified, the address part is gone and the wrong code is a day old |
 | Once you verify: the ID of your membership, and when | To know that you are a member, and that one membership has one account | Until deletion |
 | Each role the bot gives or takes away: the role, the time and the reason | So that officers can check the bot | Until deletion |
 | A role the bot still owes you: when it tries next | So that you get it even if Discord was down | Until you have it, or leave the server |
 | Requests to officers about you: the role, which help button you pressed, and which officer decided | So that officers can answer | Until deletion |
 | That you entered the right code for a membership linked to another account | So that officers can help you | 30 days, or until you leave the server |
-| A notice about that to officers, if it cannot be sent at once: also the other account's Discord ID | So that officers still get it | Until it is sent, for 30 days at most, or until you leave the server |
-| Each @mention of the bot where officers turned on its answers: your message's ID, the time, and whether you were over the limit. Not what you asked | To limit answers | About a day. If officers turn the answers off before that, until they turn them on again, or until deletion |
+| A notice about that to officers, if it cannot be sent at once: also the other account's Discord ID | So that officers still get it | Until it is sent, for 30 days, or until you leave the server |
+| Each @mention of the bot where its answers are on: your message's ID, the time, and whether you were over the limit. Not what you asked | To limit answers | About a day. If the answers are turned off before that, until they are turned on again, or until deletion |
 | Each press of a button under such an answer: the same, with the press's ID. Not which button | To limit answers | The same |
 | That owners listed you in the dashboard as someone who may see the officer channel | To check that nobody else can see it | Until owners take you off the list and the bot has taken that over |
 | If you leave while the bot stores any of this: when it noticed, and when the 30 days started | To delete your data | Until you come back, or your data is deleted |
 
 "Scrambled" means made with a secret key that is not in the database. Without the key, nobody can turn it back into your address.
 
-**If you leave the server**, the bot deletes your unused code, a reminder you asked for, and a role it still owed you. If it was off when you left, some of that can stay until the 30 days are over. Then it deletes everything else in the table about you, except what [remains](#what-remains). If you come back earlier, it keeps the rest.
+**When the bot sees you leave the server**, it deletes your unused code, a reminder you asked for, and a role it still owed you. If it was off when you left, some of that can stay until the 30 days are over. Then it deletes everything else in the table about you, except what [remains](#what-remains). If you come back earlier, it keeps the rest.
 
-It can take longer than 30 days:
+It can take even longer:
 
 - They start when the bot notices that you left. If many people seem to have left at once, officers must confirm it first.
 - They start again if the bot could not check for more than 12 hours, because you may have come back.
@@ -44,12 +44,12 @@ It can take longer than 30 days:
 
 ## When you @mention the bot
 
-The bot answers only in channels where officers turned this on, and in their threads. Elsewhere, it does nothing with your message.
+The bot answers only in channels that the officer dashboard's owners or whoever runs the bot chose, and in their threads. Elsewhere, it does nothing with your message.
 
 - **What you write:** The bot itself compares it with a fixed list of questions, and with words that can mean danger. It uses no AI, sends the text to nobody, and does not store or log it.
 - **The answer is public.** It is in a public thread on your message, in the thread where you asked, or, if the bot cannot start a thread, in the channel. Everyone who can see the channel can read both, also if they are about your safety. Only you see what a button under the answer shows.
 - **If you may be in danger**, the bot shows you where to get help. It does not store or log that, or tell officers. If you ask too often, it still does this up to 5 times an hour. To count that, it remembers your Discord ID for at most two hours, only while it runs and never in the database. The bot does not notice every such message.
-- **Earlier messages:** The bot does not read them unless officers turn on the setting `MENTIONS_READ_EARLIER`, which is off by default. Then, if your question does not say which program you mean, the bot asks Discord for up to 10 earlier messages there, including other people's. It uses at most two, from the last 10 minutes, only to find a program's name. It does not store or log them.
+- **Earlier messages:** The bot does not read them unless whoever runs it turns on the setting `MENTIONS_READ_EARLIER`, which is off by default. Then, if your question does not say which program you mean, the bot asks Discord for up to 10 earlier messages there, including other people's. It uses at most two, from the last 10 minutes, only to find a program's name. It does not store or log them.
 
 ## Who else gets some of it
 
@@ -59,7 +59,7 @@ The bot answers only in channels where officers turned this on, and in their thr
   - It regularly sends linked memberships' IDs, to learn which still exist.
   - If this is turned on, it sends your Discord ID and username once you have verified, and later a changed username, normally within about 6 hours. The website keeps them with your membership, so that officers can see which account is yours. They stay after you leave the server and after the bot has deleted its own data, until [you ask for that](#how-to-have-your-data-deleted).
 - **The officer dashboard** gives the bot the Launchpad list, by Discord ID, for the roles. The bot does not store that list.
-  - The bot tells the dashboard its settings. If you may see the officer channel by your Discord ID, they include that ID, also if it is only in the bot's own setup.
+  - The bot tells the dashboard its settings. If they let you see the officer channel by your Discord ID, they include it, also if it is only in the bot's own setup.
   - Your member card shows officers your Discord ID and username, copied from your membership once a day. Officers can find you by username, and export the member list with both as a file. If an officer connects an AI assistant to the dashboard, it can read them too.
 - **Resend** sends the emails. If your address belongs to a member, it gets the address, your Discord username and the code. It [keeps emails for 30 days](https://resend.com/docs/knowledge-base/account-quotas-and-limits), and we cannot delete one sooner. If the address belongs to nobody, Resend gets nothing.
 - **Discord** carries everything you do with the bot, and has [its own privacy policy](https://discord.com/privacy).
@@ -68,13 +68,13 @@ The bot answers only in channels where officers turned this on, and in their thr
 
 - **Everyone** sees your roles, so also that you are a member or in Launchpad, and your name if you press **Use my cseed name**.
 - **Only you** see the bot's answer to a button or a command. When an officer decides about your request, the message about it changes for everyone who can see the officers' channel.
-- **Officers** see your member card, and in their channel requests for help, role changes and notices about a second account. The server's owner, its administrators, and anyone whom officers or owners allow with a setting can see that channel too.
+- **Officers** see your member card, and in their channel requests for help, role changes and notices about a second account. The server's owner, its administrators, and anyone allowed in the bot's settings can see that channel too.
 
 ## How to have your data deleted
 
 Ask any officer, or write to questions@cseed.co. You don't have to give a reason. An officer can then delete everything in the table that is about you, except what [remains](#what-remains).
 
-**This does not take your Discord ID and username off your membership**, where officers still see them. If you want that too, say so. You keep your membership and your Member role. If you verify again, they come back. The dashboard can show them until its next copy, normally within a day. They also stay in backups until those are deleted, and in files that officers exported before.
+**This does not take your Discord ID and username off your membership**, where officers still see them. If you want that too, say so, and the officer passes it on to whoever manages the website's database. You keep your membership and your Member role. If you verify again, they come back. The dashboard can show them until its next copy, normally within a day. They also stay in backups until those are deleted, and in files that officers exported before.
 
 ### What remains
 
