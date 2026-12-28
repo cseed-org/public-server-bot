@@ -48,7 +48,7 @@ The bot answers only in channels where officers turned this on, and in their thr
 ## Who else gets some of it
 
 - **The cseed website** already has the membership list. When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing. For **Use my cseed name**, it sends your membership ID and gets back your name, which it then sets as your nickname. The bot also regularly sends it the IDs of linked memberships, to learn which still exist. It never sends your Discord ID there.
-- **The officer dashboard** gives the bot the list of people in Launchpad, by Discord ID, so that they get their roles. The bot does not store that list.
+- **The officer dashboard** gives the bot the list of people in Launchpad, by Discord ID, so that they get their roles. The bot does not store that list. The bot tells the dashboard which settings it uses, so that owners can see them there. If officers allow you to see the officer channel by your Discord ID, that includes this ID, also if it is only in the bot's own setup.
 - **Resend** sends the emails. If your address belongs to a member, Resend gets the address, your Discord username and the code. It [keeps emails for 30 days](https://resend.com/docs/knowledge-base/account-quotas-and-limits), and we cannot delete a single one sooner. If the address belongs to nobody, Resend gets nothing.
 - **Discord** carries everything you do with the bot, and has [its own privacy policy](https://discord.com/privacy).
 
@@ -63,7 +63,7 @@ Ask any officer, or write to questions@cseed.co. You don't have to give a reason
 This remains afterwards, and also when the bot deletes your data because you left:
 
 - **Your Discord ID**, in the list of people the bot has met. Without it, the bot would invite you again.
-- **Your Discord ID in the list of people who may see the officer channel**, if owners put you on it. Only an owner can take you off that list, in the dashboard. The bot then takes that over, normally within about 5 minutes.
+- **Your Discord ID in the list of people who may see the officer channel**, if owners put you on it. Only an owner can take you off that list, in the dashboard. The bot then takes that over, normally within about 5 minutes. If your ID is in the bot's own setup, whoever runs the bot has to remove it there.
 - **Messages in the officer channel** about your role changes or a second account. Officers can delete those by hand. The bot takes your name out of help requests there itself, or asks officers to delete them.
 - **The bot's answers to your @mentions, and the threads it started for them.** Discord hides such a thread after an hour without a message, but it stays public. They may stay even if you delete your message. Officers can delete them by hand.
 - **Emails at Resend**, for up to 30 days.

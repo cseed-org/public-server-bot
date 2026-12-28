@@ -1,0 +1,45 @@
+name: Real dashboard
+
+# Tests the bot together with the real officer dashboard server, built from the commit below. It is
+# not a required check, so that the dashboard cannot hold up the bot.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-dashboard-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  real-dashboard:
+    name: real dashboard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cseed-org/officer-dashboard
+          # Move this when the dashboard's side of the settings changes, to a commit on its main.
+          ref: c7ada8fa519475036051b11277516d5f1705e32a
+          path: dashboard
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: dashboard/server/go.mod
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Not `target`: each pull request would save a large one that no other can use.
+          path: ~/.cargo/registry
+          key: real-dashboard-registry-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: rustup toolchain install
+      - run: scripts/real-dashboard.sh dashboard
