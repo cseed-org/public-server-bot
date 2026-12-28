@@ -161,7 +161,7 @@ async fn answer(
 
 /// `None` if the client closes the connection before the request is complete, or is another program
 /// that looks at the port.
-async fn read(stream: &mut TcpStream) -> Option<Request> {
+pub(crate) async fn read(stream: &mut TcpStream) -> Option<Request> {
     let head = local::read_head(stream).await?;
     if local::is_look(&head) {
         return None;
