@@ -17,6 +17,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 | `src/outbound.rs` | The traits for everything outside the bot, and `Outbound`, which sends |
 | `src/dashboard.rs` | Requests to the officer dashboard |
 | `src/settings/` | Settings that owners change in the dashboard |
+| `src/old_bot.rs` | The import of whom the old bot had met, a command that an operator runs once |
 | `src/services.rs` | Where outside services are, so that a test can replace them |
 | `src/store.rs` | The database thread and the migrations |
 | `src/testing/` | Fakes. Compiled only for tests, by the `testing` Cargo feature |

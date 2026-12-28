@@ -1,10 +1,10 @@
 //! `SQLite` storage: one connection, owned by one thread, behind an async handle.
 
 use crate::{error::Failure, features};
-use rusqlite::{Connection, ErrorCode, OptionalExtension as _, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension as _, config::DbConfig, params};
 use std::{
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
@@ -211,6 +211,39 @@ impl Store {
         self.jobs.send(job).await.map_err(|_| StoreError::Stopped)?;
         Ok(answer.await.map_err(|_| StoreError::Stopped)??)
     }
+}
+
+/// The write-ahead log that `SQLite` keeps next to a database.
+pub(crate) fn log_of(database: &Path) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push("-wal");
+    path.into()
+}
+
+/// Using the connection fails if anything else has the database open: the bot keeps a shared lock
+/// for as long as it runs.
+fn alone(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(path)?;
+    connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    Ok(connection)
+}
+
+/// Opens the database for a command that must not run next to the bot.
+pub(crate) fn open_alone(path: &Path) -> Result<Connection, StoreError> {
+    prepare(alone(path)?, BASE, features::MIGRATIONS)
+}
+
+/// The same with a new file, `copy`, so that the database stays exactly as it is. Without a
+/// database, the copy is a new one.
+pub(crate) fn open_copy(path: &Path, copy: &Path) -> Result<Connection, StoreError> {
+    if path.exists() {
+        let has_log = log_of(path).exists();
+        let connection = alone(path)?;
+        // Closing it would otherwise move what is in the log into the file.
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_log)?;
+        connection.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+    }
+    prepare(Connection::open(copy)?, BASE, features::MIGRATIONS)
 }
 
 fn prepare(
