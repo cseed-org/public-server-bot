@@ -59,8 +59,6 @@ use twilight_model::{
 use ui::action;
 use website::{Accounts, Website};
 
-pub(crate) use people::take_over;
-
 pub const NAME: &str = "verification";
 
 pub const MIGRATIONS: &[&str] = &[
