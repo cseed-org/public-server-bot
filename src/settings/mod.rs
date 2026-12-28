@@ -13,7 +13,8 @@
 //!
 //! A new revision counts as a whole or not at all. It is put together with the files and goes
 //! through the same checks as they do, and through the checks against Discord. If it passes, it is
-//! saved and the bot restarts with it. Otherwise the bot keeps what it has and tells officers.
+//! saved, officers hear what changed, and the bot restarts with it. Otherwise the bot keeps what it
+//! has and tells officers.
 //!
 //! There is one exception: a clear `practiceMode: true` counts at once, whatever else is wrong. It
 //! ends only with a revision that is accepted, also one without the field if the files say `false`.
@@ -22,6 +23,7 @@
 mod tests;
 
 use crate::{
+    app,
     config::{Config, ConfigError},
     dashboard::{Dashboard, NoAnswer},
     discord::rest::{BAD_TOKEN, IS_THREAD, NOT_IN_SERVER, Rest},
@@ -75,8 +77,8 @@ const DISCORD_LIMIT: Duration = Duration::from_secs(120);
 
 const TOO_SLOW: SendError = SendError::Temporary("Discord took too long");
 
-/// How many of the roles that can see the officer channel a refusal names. Discord takes 2000
-/// characters.
+/// How many of the roles that can see the officer channel a refusal names, and how many channels a
+/// notice of changes. Discord takes 2000 characters.
 const NAMED: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
@@ -537,6 +539,7 @@ impl Follower {
                 Ok(()) => {
                     self.log_solved();
                     tracing::info!(revision, "new settings from the dashboard were saved");
+                    self.announce(revision, &chosen).await;
                     self.revision = revision;
                     self.chosen = Some(chosen);
                     self.practice = false;
@@ -650,6 +653,69 @@ impl Follower {
             transaction.commit()
         });
         save.await
+    }
+
+    /// Tells officers what a revision changes, in the channel that was in use until now. Call it
+    /// once the revision is saved, and before `self` has it. It tries only once: if that fails, or
+    /// the bot stops meanwhile, officers do not hear of it. Telling them before it is saved could
+    /// tell them twice, or of a change that never counts.
+    async fn announce(&self, revision: i64, chosen: &Chosen) {
+        let Ok((config, registry)) = self.current() else {
+            return;
+        };
+        let new = combine(&self.files, chosen, &self.services);
+        let practice_next = new.is_ok_and(|(config, _)| config.practice_mode);
+        if practice_next && let Some(outbound) = &self.outbound {
+            // Also if only the files say so. It must not wait for the notice.
+            outbound.practice_from_now_on();
+        }
+        let before = self.chosen.clone().unwrap_or_default().over(&self.files);
+        let changes = changes(&before, &chosen.over(&self.files));
+        if changes.is_empty() || registry.officer_channel.is_none() {
+            return;
+        }
+        let notice = change_notice(revision, &changes);
+        let telling = async {
+            let outbound = match &self.outbound {
+                Some(outbound) => outbound.clone(),
+                None => {
+                    self.outbound_at_start(&config, &registry, practice_next)
+                        .await
+                }
+            };
+            outbound.officer_notice(&notice).await
+        };
+        let told = tokio::time::timeout(self.discord_limit, telling).await;
+        if let Err(error) = told.unwrap_or(Err(TOO_SLOW)) {
+            tracing::warn!("officers could not be told about the changed settings: {error}");
+        }
+    }
+
+    /// Sends with the settings in use until now, before the bot connects.
+    async fn outbound_at_start(
+        &self,
+        config: &Config,
+        registry: &Registry,
+        practice_next: bool,
+    ) -> Outbound {
+        let discord = Arc::new(Rest::new(
+            &config.discord_token,
+            config.guild_id,
+            registry.officer_channel,
+            registry.services.discord_host(),
+        ));
+        let outbound = app::outbound(config, registry, self.store.clone(), &discord);
+        if practice_next {
+            outbound.practice_from_now_on();
+        }
+        if !outbound.is_practicing()
+            && let Some(channel) = outbound.officer_channel()
+        {
+            // No connection reports changes yet, but the notice follows this check at once.
+            channel.note_connection(true);
+            channel.check_when_due().await;
+        }
+        outbound
     }
 
     /// Tells officers about a refused revision, once. True if they still have to hear of it.
@@ -955,6 +1021,69 @@ const fn explain(problem: NoAnswer) -> &'static str {
             "the dashboard reported an error, or does not offer settings yet"
         }
         NoAnswer::Unreadable => "the dashboard's answer could not be read",
+    }
+}
+
+/// One line for each setting that differs. Practice mode is left out: whenever it goes on or off,
+/// it is on while officers would be told, so nothing is posted.
+fn changes(before: &Files, after: &Files) -> Vec<String> {
+    let (before, after) = (as_fields(before, true), as_fields(after, true));
+    let changed = |field: &Field| {
+        let ids = |fields: &Value| match &fields[field.name] {
+            Value::Array(ids) => ids.iter().filter_map(id_text).collect(),
+            one => id_text(one).into_iter().collect::<Vec<_>>(),
+        };
+        let (old, new) = (ids(&before), ids(&after));
+        let without = |ids: &[String], others: &[String]| -> Vec<String> {
+            let ids = ids.iter().filter(|id| !others.contains(id));
+            ids.cloned().collect()
+        };
+        let (added, removed) = (without(&new, &old), without(&old, &new));
+        if added.is_empty() && removed.is_empty() {
+            return None;
+        }
+        let what = match field.replaces[0] {
+            // It can name people.
+            VIEWERS => "the list changed".to_owned(),
+            MENTIONS => {
+                let parts = [("added", added), ("removed", removed)].into_iter();
+                let parts = parts.filter(|(_, ids)| !ids.is_empty());
+                let parts = parts.map(|(what, ids)| format!("{what} {}", mentions("#", &ids)));
+                parts.collect::<Vec<_>>().join("; ")
+            }
+            CHANNEL => format!("{} → {}", mentions("#", &old), mentions("#", &new)),
+            _ => format!("{} → {}", mentions("@&", &old), mentions("@&", &new)),
+        };
+        Some(format!("**{}**: {what}", field.label))
+    };
+    FIELDS.iter().filter_map(changed).collect()
+}
+
+fn id_text(id: &Value) -> Option<String> {
+    id.as_str().map(str::to_owned)
+}
+
+/// Discord shows these as names.
+fn mentions(sign: &str, ids: &[String]) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+    let named = ids.iter().take(NAMED).map(|id| format!("<{sign}{id}>"));
+    let mut text = named.collect::<Vec<_>>().join(", ");
+    if ids.len() > NAMED {
+        text += &format!(" and {} more", ids.len() - NAMED);
+    }
+    text
+}
+
+fn change_notice(revision: i64, changes: &[String]) -> Outgoing {
+    Outgoing {
+        text: format!(
+            "**Settings changed in the dashboard**\nThe bot accepted revision {revision} and uses \
+             it from now on.\n{}",
+            changes.join("\n")
+        ),
+        components: vec![],
     }
 }
 

@@ -1296,3 +1296,202 @@ async fn what_the_dashboard_changed_is_left_over_without_it() {
     assert_eq!(follower.revision, 0, "nothing was accepted");
     assert!(left_over(&rig.store).await.unwrap());
 }
+
+const POSTED: &str = "POST /api/v10/channels/";
+
+fn change_notices(fakes: &Fakes) -> Vec<String> {
+    let effects = fakes.world.effects().into_iter();
+    let texts = effects.filter_map(|effect| match effect {
+        Effect::OfficerNotice(message) => Some(message.text),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// Found at the start, so the running bot's `Outbound` is not there yet.
+#[tokio::test]
+async fn a_new_officer_role_and_channel_are_told_once_in_the_old_channel() {
+    let rig = rig_with_real_roles().await;
+    rig.discord
+        .answer((POSTED, 200, crate::testing::payloads::message("", &[])));
+    let [_, officer, new_officer, ..] = SPARE.map(|id| id.to_string());
+    let private = [
+        overwrite(GUILD, 0, VIEW),
+        overwrite(SPARE[2], VIEW, 0),
+        overwrite(BOT_ROLE, VIEW, 0),
+    ];
+    let private = channel(NEW_CHANNEL, &private);
+    let line = "GET /api/v10/channels/10000000000000005";
+    rig.discord.answer((line, 200, private));
+    let new_channel = NEW_CHANNEL.to_string();
+    rig.save(
+        4,
+        json!({"officerRoleId": new_officer, "officerChannelId": new_channel}),
+    );
+    let mut follower = rig.follower().await;
+    assert!(follower.check().await, "{:?}", follower.refused);
+    assert!(!follower.check().await);
+    assert!(!rig.follower().await.check().await);
+
+    let posted = rig.discord.matching(POSTED);
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].line, "POST /api/v10/channels/300/messages");
+    let body: Value = serde_json::from_str(&posted[0].body).unwrap();
+    let expected = format!(
+        "**Settings changed in the dashboard**\n\
+         The bot accepted revision 4 and uses it from now on.\n\
+         **Officer role**: <@&{officer}> → <@&{new_officer}>\n\
+         **Officer channel**: <#300> → <#{new_channel}>"
+    );
+    assert_eq!(body["content"], expected);
+}
+
+#[tokio::test]
+async fn a_change_is_not_told_in_a_channel_that_others_can_see() {
+    let rig = Rig::new(OFF).await;
+    let open = channel(CHANNEL_ID, &[]);
+    rig.discord.answer(("channels/300", 200, open));
+    rig.save(1, json!({"officerChannelId": NEW_CHANNEL.to_string()}));
+    let mut follower = rig.follower().await;
+    assert!(follower.check().await);
+    assert_eq!(officer_channel(&follower), NEW_CHANNEL);
+    assert_eq!(rig.discord.matching(POSTED).len(), 0);
+}
+
+#[tokio::test]
+async fn a_change_counts_although_officers_cannot_be_told() {
+    let held_back = crate::officer_channel::HELD_BACK;
+    let failure = SendError::Refused("synthetic");
+    for problem in [None, Some(failure), Some(held_back)] {
+        let rig = Rig::new(OFF).await;
+        let fakes = Fakes::new();
+        let mut follower = rig.follower().await;
+        follower.outbound = Some(fakes.context.outbound.clone());
+        follower.discord_limit = Duration::from_millis(500);
+        *fakes.world.officers_wait.lock().unwrap() = problem.is_none();
+        fakes.world.fail_with(problem);
+        rig.save(1, json!({"memberRoleId": NEW_MEMBER.to_string()}));
+        let checked = tokio::time::timeout(Duration::from_secs(20), follower.check());
+        assert!(checked.await.expect("it waits for Discord"), "{problem:?}");
+        assert_eq!(rig.follower().await.revision, 1);
+
+        // It is not told later either.
+        *fakes.world.officers_wait.lock().unwrap() = false;
+        fakes.world.fail_with(None);
+        let mut restarted = rig.follower().await;
+        restarted.outbound = Some(fakes.context.outbound.clone());
+        assert!(!restarted.check().await);
+        assert_eq!(change_notices(&fakes), [""; 0]);
+    }
+}
+
+/// Also if only the files say so, and the dashboard leaves the field empty.
+#[tokio::test]
+async fn practice_mode_that_goes_on_or_off_is_not_told_and_waits_for_nothing() {
+    let member = NEW_MEMBER.to_string();
+    for (setup, last) in [
+        (
+            "false",
+            json!({"practiceMode": true, "memberRoleId": member}),
+        ),
+        ("true", json!({"memberRoleId": member})),
+    ] {
+        let rig = Rig::new(&[("PRACTICE_MODE", setup)]).await;
+        rig.save(1, json!({"practiceMode": false}));
+        assert!(rig.follower().await.check().await);
+        let fakes = Fakes::new();
+        *fakes.world.officers_wait.lock().unwrap() = true;
+        let mut follower = rig.follower().await;
+        follower.outbound = Some(fakes.context.outbound.clone());
+        rig.save(2, last);
+        assert!(crate::testing::within(follower.check()).await);
+        assert!(fakes.context.outbound.is_practicing());
+        assert!(practice(&follower));
+
+        // Off again, at a start.
+        let mut follower = rig.follower().await;
+        rig.save(3, json!({"practiceMode": false}));
+        assert!(follower.check().await);
+        assert!(!practice(&follower));
+        assert_eq!(change_notices(&fakes), [""; 0]);
+        assert_eq!(rig.discord.matching(POSTED).len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_revision_that_changes_nothing_is_not_told() {
+    let rig = rig_with_real_roles().await;
+    let fakes = Fakes::new();
+    let mut follower = rig.follower().await;
+    follower.outbound = Some(fakes.context.outbound.clone());
+    let [member, officer, new, ..] = SPARE.map(|id| id.to_string());
+    // As in the files.
+    rig.save(1, json!({"memberRoleId": member, "officerRoleId": officer}));
+    assert!(follower.check().await);
+    rig.save(2, json!({}));
+    assert!(follower.check().await);
+    assert_eq!(change_notices(&fakes), [""; 0]);
+    rig.save(3, json!({"memberRoleId": new}));
+    assert!(follower.check().await);
+    let told = change_notices(&fakes);
+    assert_eq!(told.len(), 1, "{told:?}");
+    let expected = format!("**Member role**: <@&{member}> → <@&{new}>");
+    assert!(told[0].ends_with(&expected), "{told:?}");
+}
+
+fn setup_with(settings: &[(&'static str, String)]) -> Files {
+    let settings: HashMap<_, _> = settings.iter().cloned().collect();
+    Arc::new(move |name| settings.get(name).cloned())
+}
+
+#[test]
+fn changed_lists_name_channels_and_no_viewers() {
+    let [one, two, three, person, ..] = SPARE;
+    let before = setup_with(&[
+        (MENTIONS, format!("{one},{two}")),
+        (VIEWERS, format!("{one},{person}")),
+    ]);
+    let after = setup_with(&[
+        (MENTIONS, format!("{three}, {two}")),
+        (VIEWERS, person.to_string()),
+    ]);
+    let expected = [
+        "**Others who may see the officer channel**: the list changed".to_owned(),
+        format!("**Channels for @mentions**: added <#{three}>; removed <#{one}>"),
+    ];
+    assert_eq!(changes(&before, &after), expected);
+    // Another order, or one twice.
+    let same = setup_with(&[
+        (MENTIONS, format!("{two},{one},{two}")),
+        (VIEWERS, format!("{person}, {one}")),
+    ]);
+    assert_eq!(changes(&before, &same), [""; 0]);
+    let none = setup_with(&[(VIEWERS, format!("{one},{person}"))]);
+    let expected = format!("**Channels for @mentions**: added <#{one}>, <#{two}>");
+    assert_eq!(changes(&none, &before), [expected]);
+}
+
+/// The files can hold more channels than the dashboard allows.
+#[test]
+fn the_longest_list_of_changes_fits_into_one_message() {
+    let all = |first: u64| {
+        let ids = first..first + 200;
+        let ids: Vec<_> = ids.map(|id| id.to_string()).collect();
+        let fields = FIELDS.iter().map(|field| {
+            let ids = match field.kind {
+                Kind::Ids => ids.join(","),
+                Kind::Id | Kind::Flag => ids[0].clone(),
+            };
+            (field.replaces[0], ids)
+        });
+        setup_with(&fields.collect::<Vec<_>>())
+    };
+    let changes = changes(
+        &all(10_000_000_000_000_000_000),
+        &all(11_000_000_000_000_000_000),
+    );
+    assert_eq!(changes.len(), FIELDS.len() - 1, "all but practice mode");
+    let text = change_notice(i64::MAX, &changes).text;
+    assert!(text.chars().count() < 2000, "{text}");
+    assert_eq!(text.matches(" and 190 more").count(), 2, "{text}");
+}
