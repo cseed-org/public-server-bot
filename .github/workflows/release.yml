@@ -59,6 +59,9 @@ jobs:
     permissions:
       contents: read
       packages: write # pushes the image
+    outputs: # each job of the matrix sets only its own
+      amd64: ${{ steps.push.outputs.amd64 }}
+      arm64: ${{ steps.push.outputs.arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,7 +84,16 @@ jobs:
             echo "This version exists. Release a new one instead."
             exit 1
           fi
-      - run: docker push "$BOT_IMAGE"
+      - name: Push it, and keep the digest that the push returned
+        id: push
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -o pipefail
+          docker push "$BOT_IMAGE" | tee "$RUNNER_TEMP/push.txt"
+          digest="$(awk -v tag="${BOT_IMAGE##*:}:" '$1 == tag && $2 == "digest:" { print $3 }' "$RUNNER_TEMP/push.txt")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$ARCH=$digest" >> "$GITHUB_OUTPUT"
 
   publish:
     name: publish the version
@@ -100,10 +112,15 @@ jobs:
           password: ${{ github.token }}
       - name: Join both images into one
         id: join
+        env:
+          AMD64: ${{ needs.image.outputs.amd64 }}
+          ARM64: ${{ needs.image.outputs.arm64 }}
         run: |
-          tag="$IMAGE:${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create --tag "$tag" "$tag-amd64" "$tag-arm64"
-          digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
+          [[ "$AMD64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$ARM64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create --tag "$IMAGE:${GITHUB_REF_NAME#v}" \
+            --metadata-file "$RUNNER_TEMP/joined.json" "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+          digest="$(jq --raw-output '."containerimage.descriptor".digest' "$RUNNER_TEMP/joined.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

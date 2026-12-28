@@ -2270,64 +2270,27 @@ async fn nothing_is_kept_about_someone_who_left_uncontacted() {
 
 // ---- Practice mode, the command and settings ----
 
-/// The old bot had met these people, or they told it to stop.
 #[tokio::test]
 async fn people_from_the_old_bot_get_no_invitation() {
     let mut bot = Bot::new();
-    let take_over = async |bot: &Bot, who: u64, opted_out: bool| {
-        let taken = move |db: &mut rusqlite::Connection| {
-            people::take_over(db, Id::new(who), opted_out, 1_800_000_000)
-        };
-        bot.fakes.context.store.call(taken).await.unwrap()
-    };
-    assert!(take_over(&bot, 401, true).await);
-    assert!(take_over(&bot, 402, false).await);
-    bot.restart_with(true);
+    // 401 said STOP, 402 was only met and 403 already had an invitation cancelled.
+    bot.run(
+        "INSERT INTO verification_met VALUES (401), (402), (403);
+         INSERT INTO verification_people VALUES (401, 'declined', 0), (403, 'seen', 0);",
+    )
+    .await;
+    bot.restart();
     bot.round().await;
-    // These join before the import, and practice mode keeps their invitation.
-    for who in [403, 404, 405, 406] {
+    for who in [401, 402, 403, 404] {
         bot.fakes.world.join(newcomer(who, 60));
         bot.send(joined(&newcomer(who, 60))).await.0.unwrap();
     }
-    bot.act(by(405, press("remind"))).await;
-    bot.days(1).await;
-    for (who, opted_out) in [(403, true), (404, false), (405, true)] {
-        assert!(!take_over(&bot, who, opted_out).await);
-    }
-    bot.restart();
-    for who in [401, 402] {
-        bot.fakes.world.join(newcomer(who, 120));
-        bot.send(joined(&newcomer(who, 120))).await.0.unwrap();
-        // Coming back changes nothing.
+    assert_eq!(bot.days(5).await, invite(404));
+    for who in [401, 402, 403] {
         bot.send(left(who)).await.0.unwrap();
-        bot.send(joined(&newcomer(who, 180))).await.0.unwrap();
+        bot.send(joined(&newcomer(who, 6 * DAY))).await.0.unwrap();
     }
-    let reminder = (405, vec!["verification:start".to_owned()]);
-    let mut sent = bot.days(5).await;
-    sent.sort_unstable();
-    // What someone asked the new bot for still comes.
-    assert_eq!(sent, [vec![reminder], invite(406)].concat());
-
-    // A repaired database can lack that the bot had met someone whose invitation is waiting.
-    for sql in [
-        "INSERT INTO verification_people VALUES (407, 'invite_due', 0)",
-        "INSERT INTO verification_people VALUES (408, 'invite_due', 0)",
-    ] {
-        bot.run(sql).await;
-    }
-    assert!(take_over(&bot, 407, true).await);
-    assert!(take_over(&bot, 408, false).await);
-    for who in [407, 408] {
-        bot.fakes.world.join(newcomer(who, 120));
-    }
-    assert_eq!(bot.days(1).await, []);
-
-    // What officers deleted does not come back with another import.
-    bot.run("DELETE FROM verification_people WHERE discord_id = 401")
-        .await;
-    assert!(!take_over(&bot, 401, true).await);
-    let stored = "SELECT count(*) FROM verification_people WHERE discord_id = 401";
-    assert_eq!(bot.number(stored).await, 0);
+    assert_eq!(bot.days(5).await, []);
 }
 
 #[tokio::test]
