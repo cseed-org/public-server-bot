@@ -23,8 +23,8 @@ pub(super) struct Seen {
     pub id: Person,
     pub joined_at: Option<i64>,
     pub pending: bool,
-    /// A bot, or already has the Member role.
-    pub skip: bool,
+    pub bot: bool,
+    pub has_role: bool,
 }
 
 impl Seen {
@@ -33,8 +33,13 @@ impl Seen {
             id: member.user.id,
             joined_at: member.joined_at.map(|at| at.as_secs()),
             pending: member.pending,
-            skip: member.user.bot || member.roles.contains(&member_role),
+            bot: member.user.bot,
+            has_role: member.roles.contains(&member_role),
         }
+    }
+
+    pub(super) const fn skip(&self) -> bool {
+        self.bot || self.has_role
     }
 }
 
@@ -47,8 +52,8 @@ pub(super) fn start(db: &Connection, now: i64) -> rusqlite::Result<()> {
         params![questions::LINKS_TO_READ, now, FIRST_START],
     )?;
     db.execute(
-        "INSERT OR IGNORE INTO verification_marks (name, at) VALUES (?1, ?2)",
-        params![FIRST_START, now],
+        "INSERT OR IGNORE INTO verification_marks (name, at) VALUES (?1, ?3), (?2, ?3)",
+        params![FIRST_START, questions::MEMBERS_CHECKED, now],
     )?;
     // The bot stopped while sending the first two, so they may have arrived. The others were never
     // sent, because practice mode was on. It can be off now.
@@ -86,14 +91,8 @@ pub(super) fn forget_uncontacted(db: &Connection, who: Person) -> rusqlite::Resu
 }
 
 /// Notes people who are new, people who came back, and people who finished join screening. It does
-/// nothing for anyone else it already knows, so it is safe to repeat. `joined` says that Discord
-/// just reported that they joined.
-pub(super) fn note(
-    db: &mut Connection,
-    people: &[Seen],
-    joined: bool,
-    now: i64,
-) -> rusqlite::Result<()> {
+/// nothing for anyone else it already knows, so it is safe to repeat.
+pub(super) fn note(db: &mut Connection, people: &[Seen], now: i64) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     let first_start: Option<i64> = tx
         .query_row(
@@ -109,7 +108,7 @@ pub(super) fn note(
     for person in people {
         let id = sql(person.id);
         let new = person.joined_at.is_some_and(|at| at > first_start);
-        let stage = match (person.skip || !new, person.pending) {
+        let stage = match (person.skip() || !new, person.pending) {
             (true, _) => "seen",
             (false, true) => "waiting",
             (false, false) => "invite_due",
@@ -128,9 +127,7 @@ pub(super) fn note(
                 params![id, stage, now],
             )?;
         }
-        if !person.skip {
-            questions::came(&tx, person, joined || (met && new), now)?;
-        }
+        questions::saw(&tx, person, met, now)?;
     }
     tx.commit()
 }

@@ -14,10 +14,11 @@ The bot's database holds no names, no email addresses and no messages. Every row
 | Each request for a code: the time, a scrambled form of the address, and whether it counts towards the address's own limits | To limit codes | 30 days |
 | Your current code, scrambled, and the ID of its membership | To check the code you enter | It works for 10 minutes, counted from just before the email goes out. It is deleted as soon as you use it, or normally within about 6 hours after that |
 | Each wrong code: the time and a scrambled form of the address, not what you typed | To stop guessing | The address part for 30 days. The rest until deletion, or until you have verified, the address part is gone and the wrong code is a day old |
-| Once you verify, or once the website says that your account belongs to a membership: the ID of that membership, and when. If you come back, the time you joined again | To know that you are a member, and that one membership has one account | Until deletion |
+| Once you verify, or once the website says that your account belongs to a membership: the ID of that membership, and when | To know that you are a member, and that one membership has one account | Until deletion |
 | Each role the bot gives or takes away: the role, the time and the reason | So that officers can check the bot | Until deletion |
 | A role the bot still owes you: when it tries next | So that you get it even if Discord was down | Until you have it, or leave the server |
-| That the bot still has to ask the website about you, since when, and why: you joined, or you had the Member role when the bot lost its database. In the second case, also whether the website knew you | So that you get your role, or the bot learns your membership again, even if the website was down | Until the website has answered, or you leave the server. After a lost database, until it has answered about everyone |
+| That the bot still has to ask the website about you, since when, and why: you joined, or you had the Member role when the bot lost its database. In the second case, also whether the bot linked you again | So that you get your role, or the bot learns your membership again, even if the website was down | Until the website has answered, you have the Member role, or you leave the server. After a lost database, until it has answered about everyone, or you leave |
+| When you joined the server, if that was after the bot last checked the whole member list | So that each return gives you the role back only once | Until the next check, normally within about 6 hours, or until deletion |
 | Requests to officers about you: the role, which help button you pressed, and which officer decided | So that officers can answer | Until deletion |
 | That you entered the right code for a membership linked to another account | So that officers can help you | 30 days, or until you leave the server |
 | A notice about that to officers, if it cannot be sent at once: also the other account's Discord ID | So that officers still get it | Until it is sent, for 30 days, or until you leave the server |
@@ -55,11 +56,11 @@ The bot answers only in channels that the officer dashboard's owners or whoever 
 ## Who else gets some of it
 
 - **The cseed website** already has the membership list.
-  - When you join the server, the bot sends your Discord ID to the website, to learn whether it belongs to a membership. If it does, you get the Member role, and the bot stores that membership again, also if officers had deleted it. The website does not store the question.
+  - When you join the server and the bot does not know your membership, it sends your Discord ID to the website, to learn whether it belongs to one. If it does, and the bot has no other account for that membership, you get the Member role, and the bot stores the membership again, also if officers had deleted it. The website does not store the question.
   - When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing.
   - For **Use my cseed name**, it sends your membership ID, gets back your name, and sets that as your nickname.
   - It regularly sends linked memberships' IDs, to learn which still exist.
-  - If this is turned on, it sends your Discord ID and username once you have verified, and later a changed username, normally within about 6 hours. The website keeps them with your membership, so that officers can see which account is yours. They stay after you leave the server and after the bot has deleted its own data, until [you ask for that](#how-to-have-your-data-deleted).
+  - If this is turned on, it sends your Discord ID and username once you have verified, and later a changed username, normally within about 6 hours. The website keeps them with your membership, so that officers can see which account is yours. They stay after you leave the server and after the bot has deleted its own data, until [you ask for that](#how-to-have-your-data-deleted), another account verifies with your membership, or your membership is deleted.
 - **The officer dashboard** gives the bot the Launchpad list, by Discord ID, for the roles. The bot does not store that list.
   - The bot tells the dashboard its settings. If they let you see the officer channel by your Discord ID, they include it, also if it is only in the bot's own setup.
   - Your member card shows officers your Discord ID and username, copied from your membership once a day. Officers can find you by username, and export the member list with both as a file. If an officer connects an AI assistant to the dashboard, it can read them too.
@@ -88,7 +89,7 @@ This stays, also when the bot deletes your data because you left. Officers can d
 - **If you are an officer, your name on what you decided.** Messages in the officer channel about other people's requests can still say that you decided them.
 - **The bot's answers to your @mentions, and their threads.** Discord hides a thread after an hour without a message, but it stays public, maybe even if you delete your message.
 - **Emails at Resend**, for up to 30 days.
-- **Your account on your membership.** The bot's database has no backups. If it is ever lost, the bot asks the website once which membership belongs to each person with the Member role, and stores that again. This includes you if officers deleted the bot's data about you, but your Discord ID is still on your membership.
+- **Your account on your membership.** The bot's database has no backups. If it is ever lost, the bot asks the website which membership belongs to each person with the Member role, and stores what it learns. This includes you if officers deleted the bot's data about you, but your Discord ID is still on your membership.
 - **Your roles and your cseed membership**, with your Discord ID and username. If you are still in Launchpad but do not have the role, the bot gives it to you again and stores that.
 
 Questions? Write to questions@cseed.co.

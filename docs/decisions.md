@@ -33,7 +33,7 @@ Nobody copies the database. A bot with an empty one reads who verified back [fro
 
 ## The Member role is for life
 
-Whoever got it once gets it back when they return, without a code.
+A member whose account the bot or the website knows gets it back when they return, without a code.
 
 - (proposed) Leaving and returning is common, and a code proves nothing new.
 - **Reopen when** (proposed) memberships end.

@@ -10,7 +10,7 @@ use crate::{
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 const UNREADABLE: SendError = SendError::Temporary("the membership lookup's answer was unreadable");
 const TOO_MANY: &str = "the membership lookup got too many requests";
@@ -203,9 +203,15 @@ impl MemberLookup for Website {
                 })?;
             let links = answer.get("links").and_then(Value::as_array);
             let links: Option<Vec<_>> = links.ok_or(UNREADABLE)?.iter().map(link).collect();
-            links
-                .filter(|links| links.iter().all(|link| accounts.contains(&link.account)))
-                .ok_or(UNREADABLE)
+            let links = links.ok_or(UNREADABLE)?;
+            let known: BTreeSet<_> = links.iter().map(|link| link.account).collect();
+            let memberships: BTreeSet<_> = links.iter().map(|link| &link.membership).collect();
+            let once = known.len() == links.len() && memberships.len() == links.len();
+            if once && known.iter().all(|account| accounts.contains(account)) {
+                Ok(links)
+            } else {
+                Err(UNREADABLE)
+            }
         })
     }
 }
@@ -402,9 +408,14 @@ mod tests {
             json!({"links": [{"discordId": "400", "memberId": ""}]}),
             // Nobody asked about this one.
             json!({"links": [{"discordId": "401", "memberId": "m-1"}]}),
+            // Two memberships for one account, and two accounts for one membership.
+            json!({"links": [{"discordId": "400", "memberId": "m-1"},
+                             {"discordId": "400", "memberId": "m-2"}]}),
+            json!({"links": [{"discordId": "400", "memberId": "m-1"},
+                             {"discordId": "402", "memberId": "m-1"}]}),
         ] {
             let (website, _server) = website(vec![("/account-members", 200, answer)]).await;
-            let error = website.linked(&[Person::new(400)]).await.err();
+            let error = website.linked(&[400, 402].map(Person::new)).await.err();
             assert_eq!(error, Some(UNREADABLE));
         }
     }

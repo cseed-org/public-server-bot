@@ -6,7 +6,7 @@
 
 use super::{
     Verification,
-    codes::{Person, ROLE_REASON, person, sql},
+    codes::{Person, person, sql},
     jobs::Rounds,
     notices,
     people::{self, Seen},
@@ -20,6 +20,9 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 /// The mark of a new database, until everyone with the Member role is in `verification_questions`.
 pub(super) const LINKS_TO_READ: &str = "links_to_read";
+
+/// The mark of when the last complete check of the member list began, or this version first started.
+pub(super) const MEMBERS_CHECKED: &str = "members_checked";
 
 /// The website accepts this many accounts in one question, and 30 questions a minute. There is one
 /// in each round.
@@ -46,46 +49,58 @@ impl Asking {
     }
 }
 
-/// Handles someone without the Member role who may have joined since the bot last looked. If they
-/// are linked, they are owed the role; otherwise, `new` says whether to ask the website.
-pub(super) fn came(tx: &Transaction<'_>, who: &Seen, new: bool, now: i64) -> rusqlite::Result<()> {
+/// Handles someone in the server. Without the Member role, they are owed it if they joined since
+/// the last complete check of the member list and are linked; if they are not, the website is asked.
+/// Each join counts once, and not if they have had the role since: then officers took it.
+/// `met` says that the bot sees them for the first time.
+pub(super) fn saw(tx: &Transaction<'_>, who: &Seen, met: bool, now: i64) -> rusqlite::Result<()> {
+    if who.bot {
+        return Ok(());
+    }
     let id = sql(who.id);
-    let linked_at: Option<i64> = tx
-        .query_row(
-            "SELECT linked_at FROM members WHERE discord_id = ?1",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(linked_at) = linked_at else {
-        if new {
+    let joined = tx.execute(
+        "INSERT INTO verification_joins (discord_id, joined_at)
+         SELECT ?1, ?2 FROM verification_marks WHERE name = ?3 AND at < ?2
+         ON CONFLICT (discord_id) DO UPDATE SET joined_at = excluded.joined_at
+         WHERE joined_at < excluded.joined_at",
+        params![id, who.joined_at, MEMBERS_CHECKED],
+    )?;
+    if who.has_role {
+        for statement in [
+            "DELETE FROM verification_questions WHERE discord_id = ?1 AND had_role = 0",
+            "DELETE FROM verification_roles_due WHERE discord_id = ?1",
+        ] {
+            tx.execute(statement, [id])?;
+        }
+        if met && people::is_marked(tx, LINKS_TO_READ)? {
             tx.execute(
-                "INSERT INTO verification_questions (discord_id, had_role, since) VALUES (?1, 0, ?2)
-                 ON CONFLICT (discord_id) DO UPDATE SET had_role = 0, since = ?2, found = NULL",
+                "INSERT OR IGNORE INTO verification_questions (discord_id, had_role, since)
+                 VALUES (?1, 1, ?2)",
                 [id, now],
             )?;
         }
-        return Ok(());
-    };
-    let Some(joined_at) = who.joined_at.filter(|at| *at > linked_at) else {
-        return Ok(());
-    };
-    // Someone who had the role since they joined lost it to an officer.
-    let had_role: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM role_log WHERE discord_id = ?1 AND reason = ?2
-             AND status IN ('started', 'done') AND at >= ?3)",
-        params![id, ROLE_REASON, joined_at],
-        |row| row.get(0),
-    )?;
-    if had_role {
-        return Ok(());
+    } else if joined > 0 && people::is_linked(tx, who.id)? {
+        owe_role(tx, id, now)?;
+    } else if joined > 0 {
+        tx.execute(
+            "INSERT INTO verification_questions (discord_id, had_role, since) VALUES (?1, 0, ?2)
+             ON CONFLICT (discord_id) DO UPDATE SET had_role = 0, since = ?2, found = NULL",
+            [id, now],
+        )?;
     }
-    // This time is Discord's, like the one of the next join, so the bot's clock does not matter.
+    Ok(())
+}
+
+/// Records that the whole member list was read, starting at this time.
+pub(super) fn checked(db: &mut Connection, start: i64) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    people::unmark(&tx, LINKS_TO_READ)?;
+    people::mark(&tx, MEMBERS_CHECKED, 0, start)?;
     tx.execute(
-        "UPDATE members SET linked_at = ?2 WHERE discord_id = ?1",
-        [id, joined_at],
+        "DELETE FROM verification_joins WHERE joined_at <= ?1",
+        [start],
     )?;
-    owe_role(tx, id, now)
+    tx.commit()
 }
 
 /// The background job gives it. Until they have it, no invitation goes out.
@@ -101,21 +116,6 @@ fn owe_role(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<()> {
         [id],
     )?;
     Ok(())
-}
-
-/// Notes people with the Member role, if the database is new.
-pub(super) fn have_role(db: &mut Connection, people: &[Person], now: i64) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
-    for who in people {
-        tx.execute(
-            "INSERT OR IGNORE INTO verification_questions (discord_id, had_role, since)
-             SELECT ?1, 1, ?2
-             WHERE EXISTS (SELECT 1 FROM verification_marks WHERE name = ?3)
-                 AND NOT EXISTS (SELECT 1 FROM members WHERE discord_id = ?1)",
-            params![sql(*who), now, LINKS_TO_READ],
-        )?;
-    }
-    tx.commit()
 }
 
 fn unanswered(db: &mut Connection, now: i64) -> rusqlite::Result<Vec<Person>> {

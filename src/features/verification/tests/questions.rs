@@ -305,19 +305,46 @@ async fn whoever_joined_while_the_bot_was_off_gets_the_role() {
     assert_eq!((roles_given(&effects), messages(&effects)), (2, vec![]));
 }
 
+/// Also when officers' deletion of their data took the invitation along.
+#[tokio::test]
+async fn whoever_was_met_long_ago_and_returned_while_the_bot_was_off_gets_the_role() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    bot.stored(401, "m-1");
+    bot.send(left(401)).await.0.unwrap();
+    bot.forget(401).await;
+    bot.days(40).await;
+    bot.fakes.clock.advance(60);
+    bot.fakes.world.join(newcomer(401, 40 * DAY + 90));
+    bot.restart();
+    assert_eq!(roles_given(&bot.round().await), 1);
+}
+
+/// It is not known whether officers took their role.
+#[tokio::test]
+async fn whoever_returned_before_this_version_gets_nothing() {
+    let mut bot = Bot::new();
+    bot.run(
+        "INSERT INTO verification_marks VALUES ('first_start', 1799000000);
+         INSERT INTO members VALUES (401, 'm-1', 1799000000);",
+    )
+    .await;
+    bot.stored(402, "m-2");
+    for who in [401, 402] {
+        bot.fakes.world.join(newcomer(who, -60));
+    }
+    bot.days(2).await;
+    bot.restart();
+    bot.days(2).await;
+    assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
+    assert_eq!(bot.asked(), [[0; 0]; 0]);
+}
+
 /// The fake world does not change the member, so everyone here looks as if officers took it.
 #[tokio::test]
 async fn a_role_that_officers_took_is_not_given_back() {
     let mut bot = Bot::started().await;
-    // 401 came back and got the role before the bot gave it back by itself.
-    bot.run(
-        "INSERT INTO members VALUES (401, 'm-1', 0), (402, 'm-2', 0), (404, 'm-4', 1800000100);
-         INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
-         VALUES (1800000060, 401, 800, 'add', 'verified by email', 'done')",
-    )
-    .await;
-    bot.fakes.world.join(newcomer(401, 50));
-    bot.fakes.world.join(newcomer(404, 50));
+    bot.run("INSERT INTO members VALUES (402, 'm-2', 0)").await;
     bot.stored(403, "m-3");
     for who in [402, 403] {
         bot.joins(newcomer(who, 60)).await;
@@ -327,10 +354,70 @@ async fn a_role_that_officers_took_is_not_given_back() {
     for who in [402, 403] {
         bot.send(joined(&newcomer(who, 60))).await.0.unwrap();
     }
-    bot.days(2).await;
     bot.restart();
     bot.days(2).await;
+    for who in [402, 403] {
+        bot.send(joined(&newcomer(who, 60))).await.0.unwrap();
+    }
+    bot.days(2).await;
     assert_eq!(roles_given(&bot.fakes.world.effects()), 2);
+}
+
+impl Bot {
+    /// Officers give someone the role and take it again.
+    async fn officers_change_their_mind(&self, member: &Member) {
+        let mut verified = member.clone();
+        verified.roles.push(Id::new(MEMBER_ROLE));
+        for member in [&verified, member] {
+            self.fakes.world.join(member.clone());
+            self.send(updated(member)).await.0.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn nor_is_one_that_officers_gave_and_took_before_the_bot_could_give_it() {
+    let mut bot = Bot::started().await;
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0), (403, 'm-3', 0)")
+        .await;
+    bot.stored(402, "m-2");
+    bot.silence(BROKEN);
+    // The first is in join screening, and the website does not answer about the second.
+    let mut pending = newcomer(401, 60);
+    pending.pending = true;
+    bot.joins(pending.clone()).await;
+    bot.joins(newcomer(402, 60)).await;
+    bot.round().await;
+    bot.officers_change_their_mind(&pending).await;
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.officers_change_their_mind(&newcomer(402, 60)).await;
+    // The bot missed that the third one joined.
+    bot.officers_change_their_mind(&newcomer(403, 60)).await;
+    bot.answer_again();
+    bot.minutes(5).await;
+    bot.restart();
+    bot.days(2).await;
+    assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
+}
+
+#[tokio::test]
+async fn an_old_event_does_nothing_after_a_deletion_but_a_return_does() {
+    let mut bot = Bot::started().await;
+    bot.stored(401, "m-1");
+    bot.joins(newcomer(401, 60)).await;
+    assert_eq!(roles_given(&bot.round().await), 1);
+    bot.forget(401).await;
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    assert_eq!(roles_given(&bot.minutes(5).await), 0);
+    bot.restart();
+    bot.days(2).await;
+    assert_eq!(roles_given(&bot.fakes.world.effects()), 1);
+    assert_eq!(bot.number(HOLDERS).await, 0);
+
+    bot.send(left(401)).await.0.unwrap();
+    bot.fakes.clock.advance(60);
+    bot.joins(newcomer(401, 2 * DAY + 400)).await;
+    assert_eq!(roles_given(&bot.round().await), 1);
 }
 
 // ---- A start with an empty database ----
@@ -359,7 +446,7 @@ async fn an_empty_database_gets_the_links_back_once() {
         bot.stored(who, membership);
     }
     let effects = bot.round().await;
-    let others = " For 3 others the website knows no membership, for example because officers \
+    let others = " For 3 others the bot could not restore a link, for example because officers \
                   gave them the role.";
     assert_eq!(notices(&effects), [told("memberships of 3 people", others)]);
     assert_eq!(bot.asked(), [[401, 402, 403, 404, 405, 406]]);
@@ -374,7 +461,7 @@ async fn an_empty_database_gets_the_links_back_once() {
 
 #[tokio::test]
 async fn the_notice_counts_one_person_right() {
-    let one_other = " For 1 other the website knows no membership, for example because officers \
+    let one_other = " For 1 other the bot could not restore a link, for example because officers \
                      gave them the role.";
     for (people, stored, found, others) in [
         (1, 1, "membership of 1 person", ""),
@@ -444,13 +531,29 @@ async fn the_notice_waits_until_the_whole_list_was_read() {
     bot.fakes.context.members = Arc::new(FirstPage(bot.fakes.world.clone()));
     assert_eq!(notices(&bot.minutes(4).await), [""; 0]);
     bot.fakes.context.members = bot.fakes.world.clone();
-    let others = " For 1500 others the website knows no membership, for example because \
+    let others = " For 1500 others the bot could not restore a link, for example because \
                   officers gave them the role.";
     assert_eq!(
         notices(&bot.minutes(30).await),
         [told("memberships of 0 people", others)]
     );
     assert_eq!(bot.asked().concat().len(), 1500);
+}
+
+#[tokio::test]
+async fn a_deletion_during_the_reading_stands() {
+    let mut bot = Bot::new();
+    for who in 1..=1001 {
+        bot.fakes.world.join(holder(who));
+    }
+    bot.stored(1, "m-1");
+    bot.fakes.context.members = Arc::new(FirstPage(bot.fakes.world.clone()));
+    bot.round().await;
+    assert_eq!(bot.number(HOLDERS).await, 1);
+    bot.forget(1).await;
+    bot.fakes.context.members = bot.fakes.world.clone();
+    assert_eq!(notices(&bot.minutes(20).await).len(), 1);
+    assert_eq!(bot.number(HOLDERS).await, 0);
 }
 
 /// Discord answers only the first question about the list.

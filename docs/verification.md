@@ -19,13 +19,14 @@ One membership belongs to one Discord account. A right code for a membership tha
 
 ## Come back
 
-**A member who leaves the server and returns gets the Member role again**, without a code or an invitation, however long they were away.
+**A member who leaves the server and returns gets the Member role again**, without a code or an invitation, however long they were away, if the bot or the website still knows their account.
 
 - The bot looks in its own database, which forgets people 30 days after they leave, and then asks the website whether the account is [on a member card](#accounts-on-the-member-card). The website knows only accounts that the bot sent it.
+- Each return counts once, if the bot sees it or finds it at its next check of the member list: at each start and every 6 hours.
 - The role comes within about a minute, or after Discord's join screening.
-- If the website does not answer, the bot asks again every 2 minutes, and the invitation waits up to 10 minutes. If the website refuses, the invitation goes out at once, and the bot asks again after 6 hours or a restart. The role still comes once there is an answer.
+- If the website does not answer, the bot asks again every 2 minutes, and the invitation waits up to 10 minutes. If the website refuses, the invitation goes out at once, and the bot asks again after 6 hours or a restart. The role still comes once there is an answer, unless officers gave it meanwhile.
 - An account whose membership is linked to another one gets nothing by itself, and neither does one whose member has two accounts on the website. They get the usual invitation.
-- A role that officers took from someone who stayed in the server is not given back. If that person leaves and returns, it is.
+- A role that officers took from someone who stayed in the server is not given back. If that person leaves and returns, it is. The bot cannot know what officers gave and took while it was off.
 
 ## Limits
 
@@ -47,4 +48,4 @@ With `VERIFICATION_LINK_TOKEN_FILE`, the bot sends the website the Discord ID an
 
 **The bot never takes an account off the website**, not after `/roles-forget` and not after someone leaves. It stays until the membership is verified with another account, officers remove the member in the dashboard, or [someone deletes it](roles.md#delete-a-persons-data).
 
-**After a start with an empty database**, the bot asks the website once about everyone with the Member role, 100 people every 20 seconds, and links them again. Then it tells officers how many it found.
+**After a start with an empty database**, the bot asks the website about everyone with the Member role, 100 people every 20 seconds, and links those it can. Then it tells officers how many.

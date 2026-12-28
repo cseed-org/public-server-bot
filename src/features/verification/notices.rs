@@ -314,7 +314,7 @@ fn read_back_text(found: i64, others: i64) -> String {
             _ => format!("{others} others"),
         };
         text.push_str(&format!(
-            " For {others} the website knows no membership, for example because officers gave them \
+            " For {others} the bot could not restore a link, for example because officers gave them \
              the role."
         ));
     }
