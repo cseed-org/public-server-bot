@@ -17,8 +17,9 @@ use crate::{
     config::ConfigError,
     officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
-        Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp, OfficerNotices,
-        Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders, ServerMembers,
+        AccountList, Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp,
+        OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders,
+        ServerMembers,
     },
     store::Store,
     testing::{
@@ -1278,6 +1279,10 @@ async fn other_features_services_are_watched() {
         inner: Arc::new(NotSetUp),
         signals: signals.clone(),
     };
+    let accounts = Watched::<dyn AccountList> {
+        inner: Arc::new(NotSetUp),
+        signals: signals.clone(),
+    };
     let letter = Mail {
         to: "person@example.com".into(),
         subject: String::new(),
@@ -1288,15 +1293,34 @@ async fn other_features_services_are_watched() {
     assert!(lookup.find(&letter.to).await.is_err());
     assert!(lookup.existing(&[]).await.is_err());
     assert!(lookup.display_name("m-1").await.is_err());
+    assert!(accounts.save(&[]).await.is_err());
     alerts.report(&signals, &fakes.context).await;
     let failing = [
         Service::Email,
         Service::Membership,
         Service::MembershipCheck,
         Service::MemberName,
+        Service::Accounts,
     ];
     assert_eq!(alerts.failing(), failing);
     assert!(!format!("{:?}", fakes.world.effects()).contains("example.com"));
+}
+
+/// After the bot's settings changed, nothing would ever note that it works again.
+#[tokio::test]
+async fn a_service_that_is_not_set_up_any_more_is_not_failing() {
+    let fakes = Fakes::new();
+    let (signals, mut alerts) = (Signals::default(), Alerts::default());
+    let refused: Result<(), _> = Err(SendError::Refused("synthetic"));
+    signals.note(Service::Accounts, &refused);
+    signals.note(Service::Email, &refused);
+    alerts.report(&signals, &fakes.context).await;
+    assert_eq!(alerts.failing(), [Service::Email, Service::Accounts]);
+
+    let mut restarted = Alerts::default();
+    restarted.leave_out(Service::Accounts);
+    restarted.report(&signals, &fakes.context).await;
+    assert_eq!(restarted.failing(), [Service::Email]);
 }
 
 #[tokio::test]
@@ -1852,6 +1876,7 @@ fn quirks(rig: &mut Rig, fault: Fault) -> Arc<Quirks> {
         direct_messages: world.clone(),
         channels: world.clone(),
         mail: world.clone(),
+        accounts: world.clone(),
         roles: quirks.clone(),
         nicknames: world,
         officers: quirks.clone(),
@@ -2694,6 +2719,10 @@ async fn a_deletion_names_what_stays() {
         answer.contains("messages about second accounts"),
         "{answer}"
     );
+    assert!(
+        answer.contains("on their member card, it stays"),
+        "{answer}"
+    );
     assert!(answer.contains(&format!("<#{CHANNEL}>")), "{answer}");
     assert!(!answer.contains("this channel"), "{answer}");
 }
@@ -3009,6 +3038,7 @@ impl SmallDisk {
             direct_messages: world.clone(),
             channels: world.clone(),
             mail: world.clone(),
+            accounts: world.clone(),
             roles: self.clone(),
             nicknames: world.clone(),
             officers: world,

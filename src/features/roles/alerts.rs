@@ -7,7 +7,7 @@ use crate::{
     features::Context,
     health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
-    outbound::{Existing, Mail, MailSender, MemberLookup, Sent},
+    outbound::{AccountList, Existing, Mail, MailSender, MemberAccount, MemberLookup, Sent},
     store::Store,
 };
 use rusqlite::params;
@@ -32,6 +32,7 @@ pub enum Service {
     Membership,
     MembershipCheck,
     MemberName,
+    Accounts,
     Dashboard,
     MemberRole,
     BuilderRole,
@@ -43,7 +44,7 @@ pub enum Service {
 }
 
 impl Service {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Discord,
         Self::People,
         Self::Email,
@@ -51,6 +52,7 @@ impl Service {
         Self::Membership,
         Self::MembershipCheck,
         Self::MemberName,
+        Self::Accounts,
         Self::Dashboard,
         Self::MemberRole,
         Self::BuilderRole,
@@ -71,6 +73,7 @@ impl Service {
             Self::Membership => "The website's membership lookup",
             Self::MembershipCheck => "The website's check for lapsed memberships",
             Self::MemberName => "The website's name lookup",
+            Self::Accounts => "The website's list of Discord accounts",
             Self::Dashboard => "The officer dashboard",
             Self::MemberRole => "The Member role",
             Self::BuilderRole => "The Launchpad builder role",
@@ -198,6 +201,16 @@ impl MailSender for Watched<dyn MailSender> {
     }
 }
 
+impl AccountList for Watched<dyn AccountList> {
+    fn save<'a>(&'a self, accounts: &'a [MemberAccount]) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let result = self.inner.save(accounts).await;
+            self.signals.note(Service::Accounts, &result);
+            result
+        })
+    }
+}
+
 impl MemberLookup for Watched<dyn MemberLookup> {
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async move {
@@ -260,9 +273,16 @@ pub struct Alerts {
     waiting: BTreeSet<Service>,
     /// Work again, but practice mode kept officers from being told.
     solved: BTreeSet<Service>,
+    /// Not set up, so an earlier failure of it is over.
+    unused: Option<Service>,
 }
 
 impl Alerts {
+    /// Does not count this service as failing, whatever happened before the start.
+    pub const fn leave_out(&mut self, service: Service) {
+        self.unused = Some(service);
+    }
+
     /// Tells officers about new failures, long ones and recoveries.
     pub async fn report(&mut self, signals: &Signals, context: &Context) {
         if self.known.is_none() {
@@ -346,7 +366,9 @@ impl Alerts {
         let known = self.known.iter().flatten();
         known
             .filter(|(service, history)| {
-                history.failing_since.is_some() && !self.solved.contains(service)
+                history.failing_since.is_some()
+                    && !self.solved.contains(service)
+                    && self.unused != Some(**service)
             })
             .map(|(service, _)| *service)
             .collect()

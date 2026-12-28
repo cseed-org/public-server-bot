@@ -1,9 +1,10 @@
-//! The website's member lookups. `backend/README.md` in cseed-landing-page describes them.
+//! The website's member lookups, and its list of members' accounts. `backend/README.md` in
+//! cseed-landing-page describes them.
 
 use crate::{
     Boxed,
     error::SendError,
-    outbound::{Existing, MemberLookup},
+    outbound::{AccountList, Existing, MemberAccount, MemberLookup},
 };
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -55,6 +56,64 @@ impl Website {
             StatusCode::OK => response.json().await.map_err(|_| UNREADABLE),
             status => Err(refusal(status)),
         }
+    }
+}
+
+/// Sends members' Discord accounts, with a token that opens nothing else.
+pub(super) struct Accounts {
+    client: reqwest::Client,
+    /// Without a slash at the end.
+    base: String,
+    token: SecretString,
+}
+
+impl Accounts {
+    pub(super) const fn new(client: reqwest::Client, base: String, token: SecretString) -> Self {
+        Self {
+            client,
+            base,
+            token,
+        }
+    }
+}
+
+impl AccountList for Accounts {
+    /// Tries once. The background job tries again later.
+    fn save<'a>(&'a self, accounts: &'a [MemberAccount]) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            // The ID as text, because JavaScript rounds numbers that long.
+            let links = accounts.iter().map(|one| {
+                json!({
+                    "memberId": one.membership,
+                    "discordId": one.account.to_string(),
+                    "username": one.username,
+                })
+            });
+            let response = self
+                .client
+                .post(format!("{}/internal/discord-bot/links", self.base))
+                .bearer_auth(self.token.expose_secret())
+                .json(&json!({"links": links.collect::<Vec<_>>()}))
+                .send()
+                .await
+                .map_err(|_| SendError::Temporary("the website could not be reached"))?;
+            Err(match response.status() {
+                StatusCode::OK => return Ok(()),
+                StatusCode::UNAUTHORIZED => {
+                    SendError::Refused("the website refused the bot's token for this list")
+                }
+                StatusCode::NOT_FOUND => {
+                    SendError::Refused("the website has not turned this list on")
+                }
+                StatusCode::TOO_MANY_REQUESTS => {
+                    SendError::Temporary("the website got too many requests")
+                }
+                status if status.is_server_error() => {
+                    SendError::Temporary("the website is unavailable")
+                }
+                _ => SendError::Refused("the website refused the request"),
+            })
+        })
     }
 }
 
@@ -174,6 +233,52 @@ mod tests {
             );
             assert!(request.headers.contains("content-type: application/json"));
         }
+    }
+
+    #[tokio::test]
+    async fn accounts_are_sent_as_text_with_their_own_token() {
+        let server = FakeHttp::start(vec![("/links", 200, json!({"ok": true}))]).await;
+        let accounts = Accounts::new(client(), server.url.clone(), "synthetic-link-token".into());
+        let account = MemberAccount {
+            membership: "m-1".into(),
+            account: twilight_model::id::Id::new(1_234_567_890_123_456_789),
+            username: "synthetic.name".into(),
+        };
+        assert_eq!(accounts.save(&[account]).await, Ok(()));
+        let [request] = server.requests().try_into().unwrap();
+        assert_eq!(request.line, "POST /internal/discord-bot/links");
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        let link = json!({
+            "memberId": "m-1",
+            "discordId": "1234567890123456789",
+            "username": "synthetic.name",
+        });
+        assert_eq!(body, json!({"links": [link]}));
+        let token = "authorization: bearer synthetic-link-token";
+        assert!(request.headers.contains(token), "{}", request.headers);
+    }
+
+    #[tokio::test]
+    async fn accounts_wait_only_for_what_may_pass() {
+        for (status, passes) in [
+            (429, true),
+            (500, true),
+            (503, true),
+            (302, false),
+            (400, false),
+            (401, false),
+            (404, false),
+            (413, false),
+        ] {
+            let server = FakeHttp::start(vec![("/links", status, json!({}))]).await;
+            let accounts = Accounts::new(client(), server.url.clone(), TOKEN.into());
+            let error = accounts.save(&[]).await.unwrap_err();
+            assert_eq!(!error.is_lasting(), passes, "{status}: {error}");
+            assert_eq!(server.requests().len(), 1, "{status}");
+        }
+        let nowhere = Accounts::new(client(), "http://127.0.0.1:9".into(), TOKEN.into());
+        let error = nowhere.save(&[]).await.unwrap_err();
+        assert!(!error.is_lasting(), "{error}");
     }
 
     #[tokio::test]

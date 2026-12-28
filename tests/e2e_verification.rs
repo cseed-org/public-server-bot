@@ -205,9 +205,41 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     assert_eq!(app.discord.matching(ROLE_LINE).len(), 1);
     assert_eq!(app.discord.matching(&dm_line()).len(), 1);
     assert_eq!(services.resend.requests().len(), 1);
+    // Its secret is not set.
+    assert!(services.website.matching("/links").is_empty());
     assert_quiet(&app);
     app.assert_private(&[EMAIL, TYPED, "synthetic.person", &code]);
     assert!(app.history_reads().is_empty());
+}
+
+/// Someone who verified before the website had this list is sent at the next start.
+#[tokio::test]
+async fn the_website_learns_the_account_of_a_member() {
+    let services = Services::start(json!("m-1")).await;
+    services
+        .website
+        .answer(("/links", 200, json!({"ok": true})));
+    let mut setup = services.setup();
+    setup
+        .secrets
+        .push(("VERIFICATION_LINK_TOKEN_FILE", "synthetic-link-token"));
+    let mut app = TestApp::start(setup).await;
+    app.event("INTERACTION_CREATE", form("email", TYPED)).await;
+    let code = code(&services.resend, 1).await;
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    app.discord.wait_for(ROLE_LINE, 1).await;
+    app.discord
+        .answer(("GET /api/v10/guilds/200/members?", 200, json!([member(0)])));
+    app.restart().await;
+    let sent = services.website.wait_for("/links", 1).await;
+    app.stop().await;
+    let link = json!({"memberId": "m-1", "discordId": "400", "username": "user-400"});
+    assert_eq!(body(&sent), json!({"links": [link]}));
+    assert!(sent.headers.contains("bearer synthetic-link-token"));
+    for lookup in services.website.matching("/member-id") {
+        assert!(lookup.headers.contains("bearer synthetic-lookup-token"));
+    }
+    app.assert_private(&[EMAIL, TYPED, "user-400", &code]);
 }
 
 /// Waits until this many requests for a code have ended, with their lookup and email.

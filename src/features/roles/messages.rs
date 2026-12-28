@@ -335,7 +335,9 @@ pub fn forgotten(
          Member role or a Launchpad role that they should no longer have, take it away in Discord \
          now. The bot will not ask about it again, and another account can use their membership.\n\
          Not deleted: role log messages and messages about second accounts in <#{channel}>, and \
-         backups.",
+         backups.\n\
+         If the dashboard shows their Discord account on their member card, it stays there. If \
+         they want it taken off too, ask whoever manages the website's database.",
         forgotten.rows
     );
     if forgotten.marker {

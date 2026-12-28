@@ -56,6 +56,7 @@ Tell the owners and officers first. As soon as it is off:
 - **Reminders** that someone asked for and that are due go out too.
 - **Everyone on the Launchpad list** without their role gets it within minutes.
 - **Requests for help** that people made during practice reach the officers, at most 5 a minute.
+- **The Discord ID and username of everyone who has verified** go to the website within minutes, for the officer dashboard, if `VERIFICATION_LINK_TOKEN_FILE` is set. [PRIVACY.md](../PRIVACY.md) has to say so first.
 - People who were in the server before the new bot's first start get no message.
 
 Then:

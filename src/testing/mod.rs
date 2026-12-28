@@ -17,9 +17,10 @@ use crate::{
     error::SendError,
     features::Context,
     outbound::{
-        ChannelHistory, ChannelMessages, DirectMessages, Earlier, Existing, HISTORY_LIMIT,
-        InteractionReplies, Mail, MailSender, MemberLookup, Nicknames, OfficerNotices, Outbound,
-        Outgoing, RoleChange, RoleChanges, Senders, ServerMembers, check_private,
+        AccountList, ChannelHistory, ChannelMessages, DirectMessages, Earlier, Existing,
+        HISTORY_LIMIT, InteractionReplies, Mail, MailSender, MemberAccount, MemberLookup,
+        Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders,
+        ServerMembers, check_private,
     },
     store::Store,
 };
@@ -108,6 +109,8 @@ pub enum Effect {
         text: String,
         idempotency_key: String,
     },
+    /// Membership, account and username.
+    Accounts(Vec<(String, u64, String)>),
     Role(RoleChange),
     Nickname(Id<UserMarker>, String),
     OfficerNotice(Outgoing),
@@ -292,6 +295,16 @@ impl MailSender for FakeWorld {
     }
 }
 
+impl AccountList for FakeWorld {
+    fn save<'a>(&'a self, accounts: &'a [MemberAccount]) -> Boxed<'a, Result<(), SendError>> {
+        let accounts = accounts.iter().map(|one| {
+            let (membership, username) = (one.membership.clone(), one.username.clone());
+            (membership, one.account.get(), username)
+        });
+        self.record(Effect::Accounts(accounts.collect()))
+    }
+}
+
 impl RoleChanges for FakeWorld {
     fn change<'a>(
         &'a self,
@@ -420,6 +433,7 @@ impl Fakes {
             direct_messages: world.clone(),
             channels: world.clone(),
             mail: world.clone(),
+            accounts: world.clone(),
             roles: world.clone(),
             nicknames: world.clone(),
             officers: world.clone(),

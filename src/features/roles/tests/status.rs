@@ -187,6 +187,7 @@ async fn news_of_a_recovery_that_fails_does_not_hide_a_new_failure() {
         direct_messages: world.clone(),
         channels: world.clone(),
         mail: world.clone(),
+        accounts: world.clone(),
         roles: world.clone(),
         nicknames: world.clone(),
         officers: Arc::new(FailsMeanwhile(signals.clone())),

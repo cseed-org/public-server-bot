@@ -445,6 +445,41 @@ async fn an_approved_person_is_done_with_verification() {
     assert_eq!(reminders(true).await, 0);
 }
 
+/// The list of accounts failed, and then its secret was taken out of the settings.
+#[tokio::test]
+async fn the_summary_names_the_list_of_accounts_only_while_it_is_set_up() {
+    for is_set_up in [true, false] {
+        let services = Services::start().await;
+        let mut setup = services.setup();
+        if is_set_up {
+            let secret = ("VERIFICATION_LINK_TOKEN_FILE", "synthetic-link-token");
+            setup.secrets.push(secret);
+        }
+        let mut app = TestApp::start(setup).await;
+        app.stop().await;
+        app.sql(
+            "INSERT INTO roles_alerts (service, failing_since) VALUES
+                 ('Email', 1800000000), ('The website''s list of Discord accounts', 1800000000)",
+        );
+        app.restart_stopped().await;
+        // Until the bot has read what failed before.
+        let mut summary = String::new();
+        for count in 1..=100 {
+            let command = by_officer(command_json("roles-summary"));
+            app.event("INTERACTION_CREATE", command).await;
+            summary = app.discord.wait_for("/callback", count).await.body;
+            if summary.contains("Email") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        app.stop().await;
+        assert!(summary.contains("Email"), "{summary}");
+        let named = summary.contains("The website's list of Discord accounts");
+        assert_eq!(named, is_set_up, "{summary}");
+    }
+}
+
 #[tokio::test]
 async fn deletion_leaves_only_that_the_bot_met_the_person() {
     let services = Services::start().await;

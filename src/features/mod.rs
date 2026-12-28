@@ -13,7 +13,8 @@ use crate::{
     health::Vitals,
     officer_channel::Audience,
     outbound::{
-        ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound, ServerMembers,
+        AccountList, ChannelHistory, InteractionReplies, MailSender, MemberLookup, Outbound,
+        ServerMembers,
     },
     services::Services,
     settings,
@@ -64,6 +65,8 @@ pub struct Registry {
     pub mail: Option<Arc<dyn MailSender>>,
     /// Looks up memberships. Without one, a lookup fails with a clear error.
     pub member_lookup: Option<Arc<dyn MemberLookup>>,
+    /// Takes members' Discord accounts. Without one, sending them fails with a clear error.
+    pub account_list: Option<Arc<dyn AccountList>>,
     /// Tells officers when the bot cannot answer in threads, and when it can again. Set by the
     /// feature that owns the officers' alerts.
     pub thread_alert: Option<ThreadAlert>,

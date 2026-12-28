@@ -1,5 +1,7 @@
 //! The feature against fakes: every button and form, the limits, restarts and failing services.
 
+mod links;
+
 use super::*;
 use crate::{
     error::SendError,
@@ -39,6 +41,10 @@ const DAY: i64 = 24 * 60 * 60;
 const BROKEN: SendError = SendError::Temporary("synthetic");
 
 fn feature() -> Verification {
+    feature_with(None)
+}
+
+fn feature_with(links: Option<Links>) -> Verification {
     Verification(Arc::new(Settings {
         member_role: Id::new(MEMBER_ROLE),
         officer_role: Id::new(OFFICER_ROLE),
@@ -48,6 +54,7 @@ fn feature() -> Verification {
         ),
         texts: Texts::load(None, PRIVACY_URL).unwrap(),
         deliveries: Deliveries::default(),
+        links,
     }))
 }
 
@@ -179,6 +186,7 @@ fn senders(world: &Arc<FakeWorld>) -> Senders {
         direct_messages: world.clone(),
         channels: world.clone(),
         mail: world.clone(),
+        accounts: world.clone(),
         roles: world.clone(),
         nicknames: world.clone(),
         officers: world.clone(),
@@ -2448,6 +2456,10 @@ fn it_is_on_with_all_settings_and_off_with_none() {
     assert_eq!(problems, NO_PROBLEMS);
     assert_eq!(registry.features.len(), 1);
     assert!(registry.mail.is_some() && registry.member_lookup.is_some());
+    assert!(registry.account_list.is_none(), "its secret is optional");
+    let (registry, problems) = register_with(&[("VERIFICATION_LINK_TOKEN_FILE", "file:link")]);
+    assert_eq!(problems, NO_PROBLEMS);
+    assert!(registry.account_list.is_some());
 
     let nothing = |_: &str| None;
     let mut reader = Reader::new(&nothing);
@@ -2464,6 +2476,7 @@ fn bad_settings_are_named() {
         ("VERIFICATION_OFFICER_ROLE_ID", "wrong"),
         ("VERIFICATION_LOOKUP_URL", "http://example.com"),
         ("VERIFICATION_LOOKUP_TOKEN_FILE", "missing"),
+        ("VERIFICATION_LINK_TOKEN_FILE", "missing"),
         ("VERIFICATION_RESEND_KEY_FILE", ""),
         ("VERIFICATION_EMAIL_FROM", "wrong"),
         ("VERIFICATION_CODE_KEY_FILE", "file:short"),

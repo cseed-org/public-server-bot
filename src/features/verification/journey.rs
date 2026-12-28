@@ -306,9 +306,10 @@ impl Verification {
         context: &Context,
     ) -> Result<Outgoing, Failure> {
         let texts = &self.0.texts;
-        if let Err(answer) = self.check(who, context).await? {
-            return Ok(answer);
-        }
+        let member = match self.check(who, context).await? {
+            Ok(member) => member,
+            Err(answer) => return Ok(answer),
+        };
         // Text that cannot be a code counts as a wrong one, like any other.
         let code = ui::typed(from).and_then(keys::typed_code);
         let code = code.unwrap_or_default();
@@ -338,6 +339,7 @@ impl Verification {
                 ui::message(&texts.other_account, &[ui::HELP_SECOND_ACCOUNT])
             }
             Entry::Linked => {
+                self.link_soon(&member.user);
                 // A failure is not this person's problem: they are linked, and the background job
                 // tries again.
                 let has_role = self.give_role(who, context).await.unwrap_or_else(|error| {

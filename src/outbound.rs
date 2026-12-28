@@ -210,6 +210,20 @@ pub trait MemberLookup: Send + Sync {
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>>;
 }
 
+/// The Discord account of someone who verified. No `Debug`, because it says who a member is.
+#[derive(Clone)]
+pub struct MemberAccount {
+    pub membership: String,
+    pub account: Id<UserMarker>,
+    pub username: String,
+}
+
+/// The website's list of its members' Discord accounts.
+pub trait AccountList: Send + Sync {
+    /// Adds or updates these. At most 50 at a time. Memberships that do not exist are left out.
+    fn save<'a>(&'a self, accounts: &'a [MemberAccount]) -> Boxed<'a, Result<(), SendError>>;
+}
+
 /// Reads the server's current members.
 pub trait ServerMembers: Send + Sync {
     /// `None` when the person is not in the server.
@@ -269,6 +283,12 @@ impl MailSender for NotSetUp {
     }
 }
 
+impl AccountList for NotSetUp {
+    fn save<'a>(&'a self, _: &'a [MemberAccount]) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async { Err(SendError::Refused("the list of accounts is not set up")) })
+    }
+}
+
 const NO_LOOKUP: SendError = SendError::Refused("the membership lookup is not set up");
 
 impl MemberLookup for NotSetUp {
@@ -322,6 +342,7 @@ pub struct Senders {
     pub direct_messages: Arc<dyn DirectMessages>,
     pub channels: Arc<dyn ChannelMessages>,
     pub mail: Arc<dyn MailSender>,
+    pub accounts: Arc<dyn AccountList>,
     pub roles: Arc<dyn RoleChanges>,
     pub nicknames: Arc<dyn Nicknames>,
     pub officers: Arc<dyn OfficerNotices>,
@@ -486,6 +507,14 @@ impl Outbound {
 
     pub async fn mail(&self, mail: &Mail) -> Result<Sent, SendError> {
         self.send("an email", || self.senders.mail.send(mail)).await
+    }
+
+    /// Tells the website which accounts its members have. At most 50 at a time.
+    pub async fn save_accounts(&self, accounts: &[MemberAccount]) -> Result<Sent, SendError> {
+        self.send("members' Discord accounts to the website", || {
+            self.senders.accounts.save(accounts)
+        })
+        .await
     }
 
     pub async fn set_nickname(

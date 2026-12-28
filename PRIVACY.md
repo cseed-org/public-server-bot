@@ -47,18 +47,20 @@ The bot answers only in channels where officers turned this on, and in their thr
 
 ## Who else gets some of it
 
-- **The cseed website** already has the membership list. When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing. For **Use my cseed name**, it sends your membership ID and gets back your name, which it then sets as your nickname. The bot also regularly sends it the IDs of linked memberships, to learn which still exist. It never sends your Discord ID there.
-- **The officer dashboard** gives the bot the list of people in Launchpad, by Discord ID, so that they get their roles. The bot does not store that list. The bot tells the dashboard which settings it uses, so that owners can see them there. If officers allow you to see the officer channel by your Discord ID, that includes this ID, also if it is only in the bot's own setup.
+- **The cseed website** already has the membership list. When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing. For **Use my cseed name**, it sends your membership ID and gets back your name, which it then sets as your nickname. The bot also regularly sends it the IDs of linked memberships, to learn which still exist. Once you have verified, the bot also sends the website your Discord ID and username, and your new username when you change it. The website keeps them with your membership, so that officers can see which Discord account is yours. They stay there after you leave the server, and after the bot has deleted its own data about you. "How to have your data deleted" below says how to get them deleted.
+- **The officer dashboard** gives the bot the list of people in Launchpad, by Discord ID, so that they get their roles. The bot does not store that list. The bot tells the dashboard which settings it uses, so that owners can see them there. If officers allow you to see the officer channel by your Discord ID, that includes this ID, also if it is only in the bot's own setup. The dashboard also shows officers your Discord ID and username on your member card. It copies them from your membership once a day. Officers can find you by your username, and can export the list of members, with both, as a file. If an officer connects an AI assistant to the dashboard, it can read them too.
 - **Resend** sends the emails. If your address belongs to a member, Resend gets the address, your Discord username and the code. It [keeps emails for 30 days](https://resend.com/docs/knowledge-base/account-quotas-and-limits), and we cannot delete a single one sooner. If the address belongs to nobody, Resend gets nothing.
 - **Discord** carries everything you do with the bot, and has [its own privacy policy](https://discord.com/privacy).
 
 ## What others in the server can see
 
-Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers see requests for help, role changes and notices about a second account in their channel. The server's owner, its administrators, and anyone whom officers or owners allow with a setting can see that channel too.
+Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers also see your Discord ID and username on your member card in the officer dashboard. They see requests for help, role changes and notices about a second account in their channel. The server's owner, its administrators, and anyone whom officers or owners allow with a setting can see that channel too.
 
 ## How to have your data deleted
 
 Ask any officer, or write to questions@cseed.co. You don't have to give a reason. An officer can then delete everything in the table above that is about you.
+
+**This does not take your Discord account off your membership.** Your Discord ID and username stay there, and officers still see them. If you want those deleted too, say so when you ask. They are then taken off without ending your membership, and you keep your Member role. If you verify again later, they come back. The dashboard can still show them until it copies the memberships again, normally within a day. They also stay in backups until those are deleted, and in files that officers exported before.
 
 This remains afterwards, and also when the bot deletes your data because you left:
 
@@ -68,6 +70,6 @@ This remains afterwards, and also when the bot deletes your data because you lef
 - **The bot's answers to your @mentions, and the threads it started for them.** Discord hides such a thread after an hour without a message, but it stays public. They may stay even if you delete your message. Officers can delete them by hand.
 - **Emails at Resend**, for up to 30 days.
 - **Backups.** There are none yet. Once there are, deleted data can stay in one until that backup is deleted. This page will then say for how long.
-- **Your roles and your cseed membership.** Deleting the bot's data does not change them. If you are still in Launchpad, the bot gives you those roles again and stores that.
+- **Your roles and your cseed membership**, with your Discord ID and username. Deleting the bot's data does not change them. If you are still in Launchpad, the bot gives you those roles again and stores that.
 
 Questions? Write to questions@cseed.co.

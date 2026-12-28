@@ -76,6 +76,8 @@ impl Roles {
             Service::MentorRole,
             Service::People,
         ];
+        // Without the list of accounts, everything works for the members themselves. If it fails,
+        // officers get an alert.
         let website = [
             Service::Membership,
             Service::MembershipCheck,
