@@ -77,26 +77,43 @@ async fn practice_mode_does_not_say_that_a_nickname_was_set() {
 }
 
 #[test]
-fn every_text_but_the_email_must_fit_discord() {
+fn every_text_but_the_email_must_fit_discord_as_it_is_sent() {
     let built_in = include_str!("../messages.txt").replace("\r\n", "\n");
+    let texts = Texts::load(None, PRIVACY_URL).unwrap();
+    let length = |text: &str| text.encode_utf16().count();
     let names: Vec<_> = built_in
         .lines()
         .filter_map(|line| line.strip_prefix("=== ")?.strip_suffix(" ==="))
+        .filter(|name| *name != "email")
         .collect();
     assert!(names.len() > 20, "{names:?}");
-    for name in names {
+
+    let load = |name: &str, text: &str| {
         let title = format!("=== {name} ===\n");
-        // The email's first line is its subject.
-        let (before, after) = built_in.split_once(&title).unwrap();
-        let long = format!("{before}{title}{}\n{after}", "x".repeat(2000));
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(&mut file, long.as_bytes()).unwrap();
-        let loaded = Texts::load(file.path().to_str(), PRIVACY_URL);
-        if name == "email" {
-            assert!(loaded.is_ok());
-        } else {
-            let error = loaded.expect_err(name);
-            assert!(error.contains("too long"), "{name}: {error}");
-        }
+        let (before, rest) = built_in.split_once(&title).unwrap();
+        let after = rest.split_once("\n=== ").map_or("", |(_, after)| after);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), format!("{before}{title}{text}\n\n=== {after}")).unwrap();
+        Texts::load(file.path().to_str(), PRIVACY_URL)
+    };
+    for name in names {
+        // What the text ends with, and how much is sent besides the rest of it.
+        let (end, more) = match name {
+            "invite" | "channel" => ("{privacy_link}", length(PRIVACY_URL) + 2),
+            "wrong_code" => ("{left}", 1),
+            "verified" | "role_delayed" => ("", 2 + length(&texts.welcome)),
+            "welcome" => {
+                let first = length(&texts.verified).max(length(&texts.role_delayed));
+                ("", first + 2)
+            }
+            _ => ("", 0),
+        };
+        // The emoji counts as two.
+        let text = |sent: usize| format!("🎉{}{end}", "x".repeat(sent - more - 2));
+        assert!(load(name, &text(2000)).is_ok(), "{name}");
+        let error = load(name, &text(2001)).map(drop).expect_err(name);
+        assert!(error.contains("too long"), "{name}: {error}");
     }
+    let email = format!("Subject\n{}{{code}}{{username}}", "x".repeat(2001));
+    assert!(load("email", &email).is_ok());
 }

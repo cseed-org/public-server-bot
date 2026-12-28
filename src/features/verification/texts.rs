@@ -124,8 +124,8 @@ impl Texts {
         if !body.contains("{code}") || !body.contains("{username}") {
             return Err("names a file whose email lacks {code} or {username}");
         }
-        // Discord counts UTF-16. The welcome guide follows one of the other two.
-        let length = |text: &str| text.encode_utf16().count();
+        // As it is sent. Discord counts UTF-16. The welcome guide follows one of the other two.
+        let length = |text: &str| text.replace("{left}", "4").encode_utf16().count();
         let welcome =
             length(&self.verified).max(length(&self.role_delayed)) + 2 + length(&self.welcome);
         if welcome > LONGEST || self.messages().any(|text| length(text) > LONGEST) {
