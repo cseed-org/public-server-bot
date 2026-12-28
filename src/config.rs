@@ -73,12 +73,6 @@ impl Config {
 
 const DATABASE: &str = "data/bot.sqlite3";
 
-/// The import from the old bot needs only this path.
-pub fn database_file(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    let path = Reader::new(get).text("DATABASE_FILE");
-    path.unwrap_or_else(|| DATABASE.into()).into()
-}
-
 /// The health check needs only this path, so it works without the other settings.
 pub fn health_file(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     Reader::new(get)
@@ -362,7 +356,7 @@ mod tests {
             .collect()
     }
 
-    /// With another name, the bot would start with an empty volume, and the import would fill it.
+    /// With another name, the bot would start with an empty volume.
     #[test]
     fn the_volume_keeps_its_name() {
         let compose = include_str!("../compose.yaml");

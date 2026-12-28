@@ -234,41 +234,6 @@ pub(super) fn decline(db: &Connection, who: Person, now: i64) -> rusqlite::Resul
     Ok(())
 }
 
-/// Takes over someone whom the old bot had met, so that they are never invited. Returns whether
-/// they are new to this bot. Doing it again changes nothing.
-pub(crate) fn take_over(
-    db: &Connection,
-    who: Person,
-    opted_out: bool,
-    now: i64,
-) -> rusqlite::Result<bool> {
-    let new = meet(db, who)?;
-    if opted_out {
-        // A reminder comes only if they asked this bot for it, which is newer.
-        db.execute(
-            "UPDATE verification_people SET stage = 'declined' WHERE discord_id = ?1
-             AND stage NOT IN ('reminder_due', 'reminder_practiced', 'reminding', 'reminded')",
-            [sql(who)],
-        )?;
-        // For anyone else without a row, officers deleted their data since. It stays deleted, and
-        // having met them is enough.
-        if new {
-            db.execute(
-                "INSERT OR IGNORE INTO verification_people (discord_id, stage, due_at)
-                 VALUES (?1, 'declined', ?2)",
-                [sql(who), now],
-            )?;
-        }
-    } else {
-        db.execute(
-            "UPDATE verification_people SET stage = 'seen' WHERE discord_id = ?1
-             AND stage IN ('waiting', 'invite_due', 'invite_practiced')",
-            [sql(who)],
-        )?;
-    }
-    Ok(new)
-}
-
 /// Takes someone who is owed the role. If this try fails or the bot stops, the next one comes
 /// after a delay that grows.
 pub(super) fn claim_role(db: &mut Connection, now: i64) -> rusqlite::Result<Option<Person>> {
