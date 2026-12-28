@@ -111,6 +111,26 @@ const LIMITED: &[Limited] = &[
     },
 ];
 
+/// The most lines that a Rust file may have.
+const MOST_LINES: usize = 800;
+
+/// Files that already had more, and how many lines each has now. They may only shrink: never add a
+/// file or raise a number.
+const LONG_FILES: &[(&str, usize)] = &[
+    ("src/discord/rest.rs", 913),
+    ("src/features/mentions/knowledge.rs", 1011),
+    ("src/features/mentions/safety.rs", 1390),
+    ("src/features/roles/state.rs", 1026),
+    ("src/features/roles/tests.rs", 3783),
+    ("src/features/roles/tests/left.rs", 1242),
+    ("src/features/verification/tests.rs", 3686),
+    ("src/settings/mod.rs", 972),
+    ("src/settings/tests.rs", 1298),
+    ("tests/gateway.rs", 926),
+    ("tests/mentions.rs", 1067),
+    ("tests/outbound.rs", 960),
+];
+
 /// A name, a number, `::` or another single character, and its line.
 type Word<'a> = (usize, &'a str);
 
@@ -341,6 +361,42 @@ fn feature_problems(files: &[File], exceptions: &[(&str, &str, &str)]) -> Vec<St
     problems
 }
 
+fn size_problems(files: &[File], long: &[(&str, usize)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for File { path, text } in files {
+        let lines = text.lines().count();
+        let listed = long.iter().find(|(file, _)| file == path);
+        match listed.map(|(_, most)| *most) {
+            None if lines > MOST_LINES => problems.push(format!(
+                "{path} has {lines} lines, and the limit is {MOST_LINES}. Move a part of it to a \
+                 file of its own, and do not add it to LONG_FILES in tests/architecture.rs."
+            )),
+            Some(most) if lines > most => problems.push(format!(
+                "{path} has {lines} lines, and may only shrink from {most}. Put what is new in \
+                 another file, or move as much out of this one, and do not raise its number in \
+                 LONG_FILES in tests/architecture.rs."
+            )),
+            Some(_) if lines <= MOST_LINES => problems.push(format!(
+                "{path} is down to {lines} lines, so the usual limit of {MOST_LINES} is enough. \
+                 Remove its line from LONG_FILES in tests/architecture.rs."
+            )),
+            Some(most) if lines < most => problems.push(format!(
+                "{path} shrank from {most} lines to {lines}. So that it cannot grow back, change \
+                 its line in LONG_FILES in tests/architecture.rs to `(\"{path}\", {lines}),`."
+            )),
+            _ => {}
+        }
+    }
+    for (path, _) in long {
+        if !files.iter().any(|file| file.path == *path) {
+            problems.push(format!(
+                "{path} is gone. Remove its line from LONG_FILES in tests/architecture.rs."
+            ));
+        }
+    }
+    problems
+}
+
 #[test]
 fn features_do_not_use_each_other() {
     check(&feature_problems(&files(&["src"], ".rs"), FEATURE_USES));
@@ -349,6 +405,11 @@ fn features_do_not_use_each_other() {
 #[test]
 fn changes_outside_the_bot_go_through_outbound() {
     check(&limited_problems(&files(&["src"], ".rs"), LIMITED));
+}
+
+#[test]
+fn files_stay_short() {
+    check(&size_problems(&files(&["src", "tests"], ".rs"), LONG_FILES));
 }
 
 #[test]
