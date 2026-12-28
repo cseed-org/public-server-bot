@@ -32,6 +32,11 @@ Report vulnerabilities in the bot and its supported deployment, including:
 - Changes made while practice mode is on. Three kinds are intended: the bot sets its own slash commands on the server, because officers need them to practice, it tells the officer dashboard which settings it uses, and it answers the person who pressed a button or used a command. A new answer in a channel is private, but a button can also update the message it belongs to, and everyone who sees that message sees the change.
 - The container's isolation, and the GitHub Actions workflows.
 
+### The older bot's Member role
+
+Someone's Member role may come from the older bot, which did not check as strictly. Do not
+protect anything sensitive with this role.
+
 ## Out of scope
 
 General support and feature requests, vulnerabilities solely in third-party

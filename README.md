@@ -1,6 +1,6 @@
 # public-server-bot
 
-The bot of cseed's public Discord server.
+The bot of cseed's public Discord server. An [older bot](https://github.com/cseed-org/public-server-bot/tree/f1388e460746dca13ccfcd86aa866aab0a276724) runs there until this one replaces it.
 
 - **Verification.** It invites new people to verify. They enter their school address, get a code by email, and then the Member role.
 - **Roles.** It gives the Builder and Mentor roles to the people whom the officer dashboard lists for Launchpad. Officers get requests for help and decide about them with buttons in their channel.
@@ -11,7 +11,7 @@ The bot of cseed's public Discord server.
 
 ## Set it up
 
-This sets up everything in one pass, on a Raspberry Pi with a 64-bit system (`uname -m` says `aarch64`) or any other Linux computer with Docker and Docker Compose. Replacing cseed's old bot? Follow [docs/go-live.md](docs/go-live.md), which sends you here for some steps.
+This sets up everything in one pass, on a Raspberry Pi with a 64-bit system (`uname -m` says `aarch64`) or any other Linux computer. Git and [Docker with Docker Compose](https://docs.docker.com/engine/install/) must be installed, and your user needs the right to use Docker. Otherwise, put `sudo` before each `docker` command. Replacing cseed's old bot? Follow [docs/go-live.md](docs/go-live.md), which sends you here for some steps.
 
 ### 1. Prepare Discord
 
@@ -43,6 +43,7 @@ The digest names exactly one image, so nothing changes until you change this lin
 ```sh
 gh attestation verify oci://ghcr.io/cseed-org/public-server-bot@sha256:<digest> \
   --repo cseed-org/public-server-bot \
+  --source-ref refs/tags/v<version> \
   --signer-workflow cseed-org/public-server-bot/.github/workflows/release.yml
 ```
 

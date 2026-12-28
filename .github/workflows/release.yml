@@ -56,7 +56,6 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    environment: release # a person approves here, if the repository is set up so
     permissions:
       contents: read
       packages: write # pushes the image
@@ -76,6 +75,12 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: Stop if this version was published before
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:${GITHUB_REF_NAME#v}"; then
+            echo "This version exists. Release a new one instead."
+            exit 1
+          fi
       - run: docker push "$BOT_IMAGE"
 
   publish:

@@ -35,6 +35,8 @@ Do these right after each other. People who join in between are not invited.
    docker compose logs --tail 100
    ```
 
+   Look at the log again after 10 minutes, because the dashboard's settings can arrive a few minutes after the start.
+
 ## 3. Practice for a day
 
 First check in the dashboard that the bot is connected and that practice mode is on there. If nothing could be saved there before, turn it on now.
@@ -44,6 +46,7 @@ Neither bot messages anyone or gives a role on this day. Look at `/roles-summary
 - Would the right people get the right roles? The log also says if the bot could not give one.
 - Does the log show errors, or that the officer channel can be seen by others?
 - Is the bot still `healthy`?
+- Are the roles in the settings the right ones? Check them before practice mode goes off for the first time. Roles that were only used in practice mode are not protected from being mixed up.
 
 ## 4. Turn practice mode off
 
@@ -63,7 +66,21 @@ Then:
 
 People who got the Member role from the old bot keep it. The old bot only compared names, so this role does not prove that they are members.
 
-Keep the old folder and the old bot's volume as long as you may still go back. The volume also holds members' names and email addresses, so do not keep it for longer. Delete it only when the bot's owner has agreed.
+## 5. Until the old bot is gone for good
+
+Keep the old folder, the old container with its image, and the old volume as long as you may still go back. Until then, **never run `docker system prune`**: it deletes the stopped container.
+
+The old volume holds Discord IDs, and members' names and email addresses. If someone asks for their data to be deleted, `/roles-forget` does not reach it. While the old bot is stopped, also do this, with the old volume's name and the person's Discord ID (`sudo apt install sqlite3` if needed):
+
+```sh
+old="$(docker volume inspect --format '{{.Mountpoint}}' public-server-bot_bot-state)"
+sudo sqlite3 "$old/state.sqlite3" "DELETE FROM users WHERE user_id = '<Discord ID>'; VACUUM"
+sudo sh -c 'rm -f "$1"/members.sqlite3*' sh "$old"
+```
+
+The last line deletes the old bot's copy of all members' names and addresses, which it downloads again if it ever starts. If this person said STOP to the old bot, that is deleted too, so it would message them again if you go back. Do all this **before** you repeat the import. Otherwise the import brings their ID back, and you have to use `/roles-forget` again.
+
+Once you are sure that you will not go back, ask the bot's owner. Only when the owner agrees, delete the old container, volume and folder.
 
 ## Emergency stop
 

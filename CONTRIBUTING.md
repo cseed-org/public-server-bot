@@ -58,6 +58,8 @@ BOT_IMAGE=public-server-bot docker compose up --detach
 2. Once it is on `main` and CI, Security and CodeQL have passed there, tag that commit: `git tag v1.2.3 <commit>`, then `git push origin v1.2.3`.
 3. The Release workflow refuses a commit that is not on `main` or has not passed. It builds and tests the image for x64 and ARM64, publishes it with proof of where it was built, and shows the line with its digest on the run's page.
 
+After the very first release, an owner has to make the package `public-server-bot` public in its settings on GitHub. Otherwise the computer that runs the bot cannot download it.
+
 Releasing deploys nothing. The [README](README.md#update) says how to update the bot.
 
 ## Privacy check
