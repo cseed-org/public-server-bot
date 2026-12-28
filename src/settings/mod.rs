@@ -951,7 +951,9 @@ const fn explain(problem: NoAnswer) -> &'static str {
         NoAnswer::BadToken => "the dashboard's token for the bot expired or was revoked",
         NoAnswer::MissingScope => "the dashboard's token for the bot lacks the scope bot:settings",
         NoAnswer::SignIn => "Cloudflare Access refused the bot's credentials",
-        NoAnswer::Failed => "the dashboard reported an error, or does not offer settings yet",
+        NoAnswer::Invalid | NoAnswer::Failed => {
+            "the dashboard reported an error, or does not offer settings yet"
+        }
         NoAnswer::Unreadable => "the dashboard's answer could not be read",
     }
 }

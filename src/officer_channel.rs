@@ -1,6 +1,6 @@
 //! Holds officer notices back unless the officer channel is known to be private.
 
-use crate::{Boxed, error::SendError};
+use crate::{Boxed, error::SendError, health::Use};
 use std::{
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -104,6 +104,8 @@ struct State {
     disconnected: bool,
     /// Since when notices are held back.
     closed_since: Option<Instant>,
+    /// How posting there went.
+    posts: Option<Use>,
 }
 
 impl State {
@@ -160,6 +162,7 @@ impl OfficerChannel {
                 next_check: None,
                 disconnected: true,
                 closed_since: Some(Instant::now()),
+                posts: None,
             }),
             changed: Notify::new(),
             opened: Notify::new(),
@@ -215,6 +218,18 @@ impl OfficerChannel {
             Some(Ok(())) | None => HELD_BACK.into(),
         };
         Some((since.elapsed(), reason))
+    }
+
+    /// A notice was posted, or failed with this error.
+    pub fn note_post(&self, error: Option<SendError>) {
+        let mut state = self.state();
+        state.posts = Some(Use::again(state.posts, error.map(SendError::is_lasting)));
+    }
+
+    /// Whether posting works. `None` before the first post.
+    #[must_use]
+    pub fn posting_works(&self) -> Option<bool> {
+        self.state().posts.map(Use::works)
     }
 
     /// Resolves when notices may go out again. Only one job can wait for it.

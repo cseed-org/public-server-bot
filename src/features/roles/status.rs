@@ -1,12 +1,8 @@
 //! Tells the officer dashboard every minute how the bot is doing: only what the bot knows already,
 //! and no text, names or IDs.
 
-use super::{
-    Roles,
-    alerts::{PATIENCE, Service},
-    dashboard::explain,
-};
-use crate::{dashboard::NoAnswer, features::Context, officer_channel::NotPrivate};
+use super::{Roles, alerts::Service, dashboard::explain};
+use crate::{dashboard::NoAnswer, features::Context, health::PATIENCE, officer_channel::NotPrivate};
 use serde_json::{Value, json};
 use std::time::Duration;
 use twilight_model::util::Timestamp;
@@ -43,25 +39,28 @@ impl Roles {
         let problem = answer.err().filter(|why| *why != NoAnswer::Unreadable);
         let before = std::mem::replace(known, problem);
         let Some(problem) = *known else { return EVERY };
-        let refused = match problem {
-            NoAnswer::BadToken => {
-                // The list of Launchpad roles needs the same token.
-                let error = Err::<(), _>(explain(problem));
-                self.signals.note(Service::Dashboard, &error);
-                true
+        if problem == NoAnswer::BadToken {
+            // The list of Launchpad roles needs the same token.
+            let error = Err::<(), _>(explain(problem));
+            self.signals.note(Service::Dashboard, &error);
+        }
+        let (wait, why) = match problem {
+            NoAnswer::BadToken | NoAnswer::Refused | NoAnswer::MissingScope | NoAnswer::SignIn => {
+                (REFUSED, "it or Cloudflare Access refused the bot's keys")
             }
-            NoAnswer::Refused | NoAnswer::MissingScope | NoAnswer::SignIn => true,
-            NoAnswer::Unreachable | NoAnswer::Failed | NoAnswer::Unreadable => false,
+            NoAnswer::Invalid => (
+                EVERY,
+                "it does not accept what the bot sends, which is a mistake in the bot",
+            ),
+            NoAnswer::Unreachable | NoAnswer::Failed | NoAnswer::Unreadable => (
+                EVERY,
+                "it could not be reached, had a problem, or is older than this",
+            ),
         };
         if before != Some(problem) {
-            let why = if refused {
-                "it or Cloudflare Access refused the bot's keys"
-            } else {
-                "it could not be reached, had a problem, or is older than this"
-            };
             tracing::warn!("the dashboard did not take how the bot is doing: {why}");
         }
-        if refused { REFUSED } else { EVERY }
+        wait
     }
 
     pub(super) fn status(&self, context: &Context, started: i64) -> Value {
@@ -108,7 +107,6 @@ impl Roles {
             let may_pass = matches!(reason, NotPrivate::Unknown(error) if !error.is_lasting());
             may_pass && time < PATIENCE
         });
-        let posted = self.signals.last_worked(&[Service::Discord]);
-        Some(private && posted != Some(false))
+        Some(private && channel.posting_works() != Some(false))
     }
 }

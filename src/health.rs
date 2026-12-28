@@ -12,6 +12,42 @@ use tokio::time::Instant;
 pub const INTERVAL: Duration = Duration::from_secs(15);
 const MAX_AGE: Duration = Duration::from_secs(60);
 
+/// A failure that may pass by itself counts once it has lasted this long.
+pub const PATIENCE: Duration = Duration::from_secs(5 * 60);
+
+/// How something did since the bot started, up to its last use.
+#[derive(Clone, Copy, Debug)]
+pub struct Use {
+    pub last: Instant,
+    /// Since when it has been failing.
+    failing: Option<Instant>,
+    lasting: bool,
+}
+
+impl Use {
+    /// It was used again. `lasting` is `None` if that worked, and otherwise says whether the
+    /// failure will not pass by itself.
+    #[must_use]
+    pub fn again(before: Option<Self>, lasting: Option<bool>) -> Self {
+        let now = Instant::now();
+        // Only a success ends a failure.
+        let before = before.filter(|_| lasting.is_some());
+        let since = before.and_then(|one| one.failing).unwrap_or(now);
+        Self {
+            last: now,
+            failing: lasting.map(|_| since),
+            lasting: lasting == Some(true) || before.is_some_and(|one| one.lasting),
+        }
+    }
+
+    /// Time alone changes nothing: without another try, nobody knows whether it still fails.
+    #[must_use]
+    pub fn works(self) -> bool {
+        let failed_for = self.failing.map(|since| self.last.duration_since(since));
+        !self.lasting && failed_for.is_none_or(|time| time < PATIENCE)
+    }
+}
+
 /// What the health check last saw of the connection and the database, for the officer dashboard.
 #[derive(Debug)]
 pub struct Vitals(Mutex<Seen>);

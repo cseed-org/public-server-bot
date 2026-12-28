@@ -5,6 +5,7 @@ use crate::{
     Boxed,
     error::{Failure, SendError},
     features::Context,
+    health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
     outbound::{Existing, Mail, MailSender, MemberLookup, Sent},
     store::Store,
@@ -14,17 +15,13 @@ use secrecy::SecretString;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
 };
-use tokio::time::Instant;
 
 const HOUR: i64 = 60 * 60;
 /// While something keeps failing, officers hear about it again this often.
 const REPEAT: i64 = 24 * HOUR;
 /// When something fails, recovers and fails again, they hear about it at most this often.
 const QUIET: i64 = HOUR;
-/// A failure that may pass by itself is reported once it has lasted this long.
-pub const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -104,22 +101,6 @@ pub struct Question {
     pub people: i64,
 }
 
-/// How a service did since the bot started.
-#[derive(Clone, Copy, Debug)]
-struct Use {
-    last: Instant,
-    /// Since when it has been failing.
-    failing: Option<Instant>,
-    lasting: bool,
-}
-
-impl Use {
-    fn works(self) -> bool {
-        let long = self.failing.is_some_and(|at| at.elapsed() >= PATIENCE);
-        !self.lasting && !long
-    }
-}
-
 /// What was last seen of each service. Anything may note a result; [`Alerts::report`] tells
 /// officers later.
 #[derive(Debug, Default)]
@@ -131,17 +112,10 @@ pub struct Signals {
 
 impl Signals {
     fn set(&self, service: Service, trouble: Option<Trouble>) {
-        let now = Instant::now();
+        let lasting = trouble.as_ref().map(|trouble| trouble.lasting);
         let mut uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = uses.get(&service).and_then(|one| one.failing);
-        let failing = trouble.as_ref().map(|_| before.unwrap_or(now));
-        let lasting = trouble.as_ref().is_some_and(|trouble| trouble.lasting);
-        let latest = Use {
-            last: now,
-            failing,
-            lasting,
-        };
-        uses.insert(service, latest);
+        let before = uses.get(&service).copied();
+        uses.insert(service, Use::again(before, lasting));
         drop(uses);
         self.new
             .lock()
@@ -340,7 +314,7 @@ impl Alerts {
                         tracing::error!("officers could not be told about a failure: {error}");
                         // Keep that they do not know, or that they were not told of the recovery.
                         if trouble.is_none() {
-                            signals.works(service);
+                            signals.put_back(service, None);
                             continue;
                         }
                     }

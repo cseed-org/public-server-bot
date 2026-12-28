@@ -44,7 +44,9 @@ pub(super) const fn explain(problem: NoAnswer) -> SendError {
              who created it may no longer give it",
         ),
         NoAnswer::SignIn => SendError::Refused("Cloudflare Access refused the bot's credentials"),
-        NoAnswer::Failed => SendError::Temporary("the dashboard reported an error"),
+        NoAnswer::Invalid | NoAnswer::Failed => {
+            SendError::Temporary("the dashboard reported an error")
+        }
         NoAnswer::Unreadable => UNREADABLE,
     }
 }
