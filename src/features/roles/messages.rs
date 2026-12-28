@@ -345,6 +345,10 @@ pub fn forgotten(
             "\nThe bot keeps only their Discord ID, to know that it must not invite them again.",
         );
     }
+    if forgotten.decided {
+        message
+            .push_str("\nMessages on requests they decided can still name them. Delete by hand.");
+    }
     if !forgotten.unsure.is_empty() {
         let _ = write!(
             message,

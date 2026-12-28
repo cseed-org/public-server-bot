@@ -1055,6 +1055,8 @@ async fn an_officer_can_delete_a_person_from_every_table() {
         .await
         .unwrap();
     let answer = rig.last_edit().text;
+    let names_officer = "requests they decided can still name them";
+    assert!(!answer.contains(names_officer), "{answer}");
     for expected in [
         "Deleted 5 stored records",
         "limits, such as failed codes, start again",
@@ -1093,6 +1095,8 @@ async fn an_officer_can_delete_a_person_from_every_table() {
     rig.press(&officer(&format!("forget:{OFFICER}")))
         .await
         .unwrap();
+    let answer = rig.last_edit().text;
+    assert!(answer.contains(names_officer), "{answer}");
     let officers: i64 = rig
         .sql(|db| {
             db.query_row("SELECT count(officer_id) FROM roles_requests", [], |row| {
@@ -1724,6 +1728,7 @@ fn messages_fit_discords_limits() {
     let forgotten = state::Forgotten {
         rows: usize::MAX,
         unsure: vec![i64::MAX; 30],
+        decided: true,
         marker: true,
     };
     let forgotten = messages::forgotten(person, &forgotten, person.cast());

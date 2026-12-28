@@ -930,6 +930,9 @@ pub struct Forgotten {
     /// Requests that Discord may have shown more often than it confirmed. The bot does not know
     /// where those messages are.
     pub unsure: Vec<i64>,
+    /// Whether messages about other people's requests can name this person as the officer who
+    /// decided.
+    pub decided: bool,
     /// Whether a bare marker says that the bot has met this person. Without it they would look
     /// new, and be invited to verify again.
     pub marker: bool,
@@ -1021,10 +1024,11 @@ fn delete_person(transaction: &Transaction<'_>, person: i64) -> rusqlite::Result
         }
     }
     // An officer can ask to be forgotten too.
-    transaction.execute(
+    let decided = transaction.execute(
         "UPDATE roles_requests SET officer_id = NULL WHERE officer_id = ?1",
         [person],
     )?;
+    forgotten.decided = decided > 0;
     // Ids of deleted rows at the end of role_log are used again: they must count as neither
     // shown nor tried.
     transaction.execute(
