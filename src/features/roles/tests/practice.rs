@@ -57,6 +57,40 @@ async fn role_changes_that_wait_are_shown_after_practice_mode() {
     assert_eq!(rig.notices_with("<@2>"), 0, "{notices:?}");
 }
 
+/// The bot stopped before it could note how a role change ended.
+#[tokio::test]
+async fn an_unfinished_role_change_is_only_shown_if_it_was_real() {
+    for (practice_mode, told) in [(true, 0), (false, 1)] {
+        let rig = Rig::new(builders([])).await;
+        let rig = rig.restart_with(practice_mode).await;
+        rig.sql(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER stopped BEFORE UPDATE ON role_log
+                 BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+            )
+        })
+        .await;
+        let change = RoleChange {
+            member: Id::new(PERSON),
+            role: Id::new(MEMBER),
+            action: RoleAction::Add,
+            reason: "synthetic",
+        };
+        let sent = rig.fakes.context.outbound.change_role(change).await;
+        assert_eq!(sent == Ok(Sent::Practice), practice_mode, "{sent:?}");
+        rig.sql(|db| db.execute_batch("DROP TRIGGER stopped")).await;
+
+        let rig = rig.restart_with(false).await;
+        rig.minutes(15).await;
+        let notices = rig.notices();
+        assert_eq!(rig.notices_with("so check it"), told, "{notices:?}");
+        // Whether the role counts as given out.
+        let store = &rig.fakes.context.store;
+        let given = state::given(store, change.role, true).await.unwrap();
+        assert_eq!(given.len(), told, "{practice_mode}");
+    }
+}
+
 #[tokio::test]
 async fn what_officers_have_to_look_for_waits_for_the_end_of_practice_mode() {
     let rig = Rig::new(builders([])).await;

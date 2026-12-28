@@ -477,10 +477,11 @@ async fn practice_mode_stops_a_role_change_that_was_still_being_checked() {
     };
     let store = fakes.context.store.clone();
     let outbound = Outbound::new(senders, false, store, fakes.clock.clone());
-    let held = server.hold().await;
+    // The last thing that the check asks for.
+    let last = "/members/100";
+    let held = server.hold(last).await;
     let turns_on = async {
-        // Discord was asked about the role, but has not answered yet.
-        server.wait_for("/roles", 1).await;
+        server.wait_for(last, 1).await;
         outbound.practice_from_now_on();
         drop(held);
     };
