@@ -5,8 +5,8 @@ use public_server_bot::{
     features::officer_command,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, MESSAGE_GONE, Mail,
-        MemberAccount, Nicknames, NonceFor, OfficerNotices, Outbound, Outgoing, PRACTICE_MODE_ON,
-        RoleAction, RoleChange, RoleChanges, Senders, Sent, ServerMembers, nonce,
+        MemberAccount, NOT_SENT, Nicknames, NonceFor, OfficerNotices, Outbound, Outgoing,
+        PRACTICE_MODE_ON, RoleAction, RoleChange, RoleChanges, Senders, Sent, ServerMembers, nonce,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -321,6 +321,20 @@ async fn failures_say_whether_to_try_again() {
         nowhere.fetch(Id::new(1)).await,
         Err(SendError::Temporary(_))
     ));
+}
+
+#[tokio::test]
+async fn only_a_direct_message_that_was_not_tried_is_certainly_not_sent() {
+    let open = "POST /api/v10/users/@me/channels";
+    let server = FakeHttp::start(vec![(open, 503, error(0))]).await;
+    let rest = rest(&server);
+    let send = async || rest.send(Id::new(PERSON), &note()).await;
+    assert_eq!(send().await, Err(NOT_SENT));
+    server.answer((open, 200, json!({"id": "301", "type": 1})));
+    server.answer(("/messages", 503, error(0)));
+    let unclear = send().await.unwrap_err();
+    assert!(matches!(unclear, SendError::Temporary(_)));
+    assert_ne!(unclear, NOT_SENT);
 }
 
 /// After Discord refuses the token once, the library stops sending and gives its own error.
@@ -715,6 +729,10 @@ async fn slash_commands_are_for_officers_by_default() {
     let failing = FakeHttp::start(vec![]).await;
     let result = rest(&failing).set_commands(vec![]).await;
     assert!(matches!(result, Err(SendError::Refused(_))));
+
+    server.answer(("PUT ", 503, json!({"code": 0, "message": "synthetic"})));
+    let result = rest(&server).set_commands(vec![]).await;
+    assert!(matches!(result, Err(SendError::Temporary(_))));
 }
 
 #[tokio::test]
