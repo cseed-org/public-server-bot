@@ -1,55 +1,31 @@
 # Security policy
 
-## Supported versions
-
-Only the `main` branch receives security fixes. Forks are not supported.
+Only the `main` branch gets security fixes. Forks are not supported.
 
 ## Report privately
 
-Use [GitHub private vulnerability reporting](https://github.com/cseed-org/public-server-bot/security/advisories/new).
-Do not publish exploit details, credentials or personal data in public issues.
-If private reporting is unavailable, ask a maintainer for a private channel
-without disclosing the vulnerability publicly.
+Use [GitHub private vulnerability reporting](https://github.com/cseed-org/public-server-bot/security/advisories/new). Never put exploit details, credentials or personal data in a public issue. If the link fails, ask a maintainer for a private channel, without details.
 
-Include the affected commit, impact, reproduction steps, a minimal proof of
-concept and any relevant redacted logs. Share secrets only through the private
-report, and avoid collecting other people's data.
+Include the commit, the impact, steps to reproduce with a minimal proof of concept, and redacted logs. Do not collect other people's data.
 
-We aim to acknowledge reports within **3 business days**, provide an initial
-assessment within **7 business days**, and update confirmed reports at least every
-**14 days** until resolution. These are targets, not guarantees. We will agree on
-remediation and coordinated disclosure timing with the reporter based on severity.
+We aim to acknowledge a report within **3 business days**, assess it within **7 business days**, and send updates every **14 days** until it is resolved. These are targets, not guarantees. We agree on the fix and the time of disclosure with you.
 
 ## Scope
 
-Report vulnerabilities in the bot and its supported deployment, including:
-
-- Getting a role without being entitled to it, or a role with admin or moderation powers.
-- Learning whether someone is a member, or any other personal data, from the bot.
+- Getting a role without being entitled to it, or one with admin or moderation powers.
+- Learning from the bot whether someone is a member, or other personal data.
 - Reading, logging or storing messages that do not directly @mention the bot.
 - Tokens, keys, emails or codes in logs, errors, the database or the image.
-- Making the bot ping people, or send messages or emails to people who did not ask for them.
-- Changes made while practice mode is on. Three kinds are intended: the bot sets its own slash commands on the server, because officers need them to practice, it tells the officer dashboard which settings it uses and how it is doing, and it answers the person who pressed a button or used a command. A new answer in a channel is private, but a button can also update the message it belongs to, and everyone who sees that message sees the change.
+- Making the bot ping people, or write to people who did not ask for it.
+- Changes made in practice mode, except the [three that are intended](docs/configuration.md#practice-mode). A button may update the message it belongs to, for everyone who sees it.
 - The container's isolation, and the GitHub Actions workflows.
 
-### The older bot's Member role
+**Someone's Member role may come from the older bot, which did not check as strictly. Do not protect anything sensitive with this role.**
 
-Someone's Member role may come from the older bot, which did not check as strictly. Do not
-protect anything sensitive with this role.
+Out of scope: support, feature requests, other services' vulnerabilities, and missing hardening without a shown impact.
 
-## Out of scope
-
-General support and feature requests, vulnerabilities solely in third-party
-services (report those to their owners), and unsupported forks are outside this
-project's response scope. Missing optional hardening without demonstrated impact
-may be treated as a suggestion. Do not perform denial-of-service, social engineering,
-physical attacks, credential stuffing or tests against other people's accounts.
-Test locally or in an environment where you have explicit authorization.
+Test locally or where you have explicit permission. No denial of service, social engineering, physical attacks, credential stuffing, or tests against other people's accounts.
 
 ## Safe harbor
 
-CSEED will not pursue legal action for good-faith research consistent with this
-policy: minimize access, stop if sensitive data is encountered, keep findings
-private while coordinating a fix, and report promptly. This commitment covers
-only CSEED's rights; it cannot authorize testing of third-party systems or waive
-others' rights. There is no promised bounty.
+CSEED will not pursue legal action for good-faith research that follows this policy: minimize access, stop if you meet sensitive data, keep findings private while we coordinate a fix, and report promptly. This covers only CSEED's rights. It cannot authorize testing of third-party systems or waive others' rights. There is no promised bounty.
