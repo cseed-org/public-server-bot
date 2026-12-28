@@ -1,4 +1,4 @@
-# Only for the "Test strength" run, see docs/testing.md.
+# Only for the "Test strength" run, see docs/development.md.
 [profile.mutants]
 # A test that takes this long never ends, because the code was broken on purpose. The slowest one
 # needs about 32 seconds while two runs share the computer.
