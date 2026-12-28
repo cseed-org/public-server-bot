@@ -216,6 +216,8 @@ pub struct Mentions {
     pub read_earlier: bool,
     pub knowledge: Knowledge,
     help: Arc<Help>,
+    /// Apart, so that mentions do not use up the button that they lead to.
+    help_presses: Arc<Help>,
     threads: Threads,
 }
 
@@ -245,9 +247,15 @@ fn message(text: &Entry, offers: &[&Entry]) -> Outgoing {
     }
 }
 
-/// Dispatch logs errors. Report a failed write the same way whether or not we sent help.
-fn handled(claim: Result<Claim, StoreError>, event: &'static str) -> Result<(), Failure> {
+/// Dispatch logs the error. A failed claim comes first: only help is sent after one, so a failed
+/// reply would say that someone may be at risk.
+fn handled(
+    claim: Result<Claim, StoreError>,
+    sent: Result<(), SendError>,
+    event: &'static str,
+) -> Result<(), Failure> {
     claim?;
+    sent?;
     tracing::info!("{event}");
     Ok(())
 }
@@ -264,6 +272,7 @@ impl Mentions {
             read_earlier,
             knowledge,
             help: Arc::default(),
+            help_presses: Arc::default(),
             threads: Threads::default(),
         }
     }
@@ -296,15 +305,15 @@ impl Mentions {
             Claim::Answer => self.choose(mention, at_risk, context).await,
             Claim::Refuse | Claim::Ignore if help() => self.choose(mention, at_risk, context).await,
             Claim::Refuse => message(&self.knowledge.too_many, &[]),
-            Claim::Ignore | Claim::Repeated => return handled(saved, HANDLED),
+            Claim::Ignore | Claim::Repeated => return handled(saved, Ok(()), HANDLED),
         };
-        if mention.channel == parent {
-            self.reply_in_new_thread(mention, &reply, context).await?;
+        let sent = if mention.channel == parent {
+            self.reply_in_new_thread(mention, &reply, context).await
         } else {
             self.reply_in_same_thread(mention, parent, &reply, context)
-                .await?;
-        }
-        handled(saved, HANDLED)
+                .await
+        };
+        handled(saved, sent, HANDLED)
     }
 
     /// Starts a thread from the mention and answers there. If that is refused, answers in the
@@ -444,13 +453,15 @@ impl Mentions {
         let now = context.clock.now();
         let saved = limits::claim_press(&context.store, press.id, person, now).await;
         let claim = saved.as_ref().copied().unwrap_or(Claim::Ignore);
-        let help =
-            || entry.is_some_and(Entry::is_safety) && self.help.claim(person, press.id.cast(), now);
+        let help = || {
+            entry.is_some_and(Entry::is_safety)
+                && self.help_presses.claim(person, press.id.cast(), now)
+        };
         let text = match claim {
             Claim::Answer => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse | Claim::Ignore if help() => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse => &self.knowledge.too_many,
-            Claim::Ignore | Claim::Repeated => return handled(saved, HANDLED_PRESS),
+            Claim::Ignore | Claim::Repeated => return handled(saved, Ok(()), HANDLED_PRESS),
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -460,8 +471,8 @@ impl Mentions {
                 ..InteractionResponseData::default()
             }),
         };
-        context.interactions.respond(press, &response).await?;
-        handled(saved, HANDLED_PRESS)
+        let sent = context.interactions.respond(press, &response).await;
+        handled(saved, sent, HANDLED_PRESS)
     }
 }
 
@@ -501,10 +512,11 @@ impl Feature for Mentions {
             );
         }
         let (store, clock) = (context.store.clone(), context.clock.clone());
-        let help = self.help.clone();
+        let (help, help_presses) = (self.help.clone(), self.help_presses.clone());
         let forget = async move {
             loop {
                 help.forget(clock.now());
+                help_presses.forget(clock.now());
                 if let Err(error) = limits::forget(&store, clock.now()).await {
                     tracing::error!("old questions could not be deleted: {error}");
                 }
@@ -575,7 +587,9 @@ Alpha.
         let knowledge = Knowledge::parse(&approved()).unwrap();
         let mentions = Mentions::new(BTreeSet::new(), false, knowledge);
         let now = fakes.context.clock.now();
+        let counts = || [mentions.help.count(), mentions.help_presses.count()];
         assert!(mentions.help.claim(Id::new(1), Id::new(2), now));
+        assert!(mentions.help_presses.claim(Id::new(1), Id::new(2), now));
         let job = tokio::spawn(mentions.tasks(&fakes.context).remove(0));
         // Paused time jumps ahead. The database does not, so wait for the job's part in it.
         let next_hour = async || {
@@ -583,14 +597,14 @@ Alpha.
             fakes.context.store.call(|_| Ok(())).await.unwrap();
         };
         next_hour().await;
-        assert_eq!(mentions.help.count(), 1);
+        assert_eq!(counts(), [1, 1]);
         fakes.clock.advance(60 * 60);
         // Not every minute: the check of the channels waits as long, and asks Discord.
         tokio::time::sleep(Duration::from_secs(59 * 60)).await;
-        assert_eq!(mentions.help.count(), 1);
+        assert_eq!(counts(), [1, 1]);
         next_hour().await;
         next_hour().await;
-        assert_eq!(mentions.help.count(), 0);
+        assert_eq!(counts(), [0, 0]);
         assert!(!job.is_finished());
         job.abort();
     }

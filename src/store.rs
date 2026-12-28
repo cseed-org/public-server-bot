@@ -111,6 +111,8 @@ pub enum StoreError {
     NotOurs,
     /// The database thread could not start, or a job ended it.
     Stopped,
+    /// The caller stopped waiting. The job may still finish.
+    TooSlow,
 }
 
 impl fmt::Display for StoreError {
@@ -121,6 +123,7 @@ impl fmt::Display for StoreError {
             Self::TooNew => f.write_str("the database was written by a newer version of the bot"),
             Self::NotOurs => f.write_str("the database belongs to another program"),
             Self::Stopped => f.write_str("the database is not running"),
+            Self::TooSlow => f.write_str("the database took too long"),
         }
     }
 }

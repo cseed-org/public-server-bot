@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use std::{
     collections::VecDeque,
     sync::{Mutex, PoisonError},
+    time::Duration,
 };
 use twilight_model::id::{
     Id,
@@ -24,8 +25,15 @@ pub const PER_DAY: u32 = 15;
 pub const ALL_PER_DAY: u32 = 200;
 /// Button presses of one person.
 pub const PRESSES_PER_HOUR: u32 = 20;
-/// How often one person who is over a limit is still pointed to help.
+/// How often one person is still pointed to help when they are over a limit, or when the claim
+/// failed. Presses of the help button have the same limit of their own.
 pub const HELP_PER_HOUR: usize = 5;
+
+/// How long a claim may take. The database can hang, or be busy with other work, and help must not
+/// wait for that.
+const MENTION_LIMIT: Duration = Duration::from_secs(10);
+/// Discord takes the answer to a press only within 3 seconds.
+const PRESS_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Claim {
@@ -42,9 +50,8 @@ pub(super) enum Claim {
 pub(super) async fn claim(store: &Store, mention: &Mention, now: i64) -> Result<Claim, StoreError> {
     let message_id = mention.message.get().cast_signed();
     let person = mention.author.get().cast_signed();
-    store
-        .call(move |db| decide(db, message_id, person, now))
-        .await
+    let claim = store.call(move |db| decide(db, message_id, person, now));
+    within(MENTION_LIMIT, claim).await
 }
 
 /// Decides about a button press, and counts it before anything is sent.
@@ -55,13 +62,21 @@ pub(super) async fn claim_press(
     now: i64,
 ) -> Result<Claim, StoreError> {
     let (press, person) = (press.get().cast_signed(), person.get().cast_signed());
-    store
-        .call(move |db| decide_press(db, press, person, now))
-        .await
+    let claim = store.call(move |db| decide_press(db, press, person, now));
+    within(PRESS_LIMIT, claim).await
 }
 
-/// Whom the bot pointed to help although they were over a limit. This is only in memory: a row
-/// in the database would say that this person may be at risk.
+/// A claim that is late may still be saved. Then it counts, and a repeated event is known.
+async fn within(
+    limit: Duration,
+    claim: impl Future<Output = Result<Claim, StoreError>>,
+) -> Result<Claim, StoreError> {
+    let claim = tokio::time::timeout(limit, claim).await;
+    claim.unwrap_or(Err(StoreError::TooSlow))
+}
+
+/// Whom the bot pointed to help although they were over a limit or the claim failed. This is only
+/// in memory: a row in the database would say that this person may be at risk.
 #[derive(Debug, Default)]
 pub(super) struct Help(Mutex<VecDeque<Helped>>);
 

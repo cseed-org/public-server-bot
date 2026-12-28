@@ -362,7 +362,7 @@ async fn a_repeated_event_is_answered_once() {
 }
 
 /// The daily limits count on these rows, so none may go too early.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn who_asked_is_forgotten_after_a_day_and_not_before() {
     let fakes = Fakes::new();
     let feature = feature(false);
@@ -376,6 +376,7 @@ async fn who_asked_is_forgotten_after_a_day_and_not_before() {
     fakes.clock.advance(22 * HOUR);
     let store = &fakes.context.store;
     let mut tasks = feature.tasks(&fakes.context);
+    tokio::time::pause();
     let task = tokio::spawn(tasks.remove(0));
     // Paused time jumps ahead, so this takes no real time.
     for _ in 0..100 {
@@ -449,6 +450,23 @@ async fn press(feature: &Mentions, fakes: &Fakes, id: u64, custom_id: &str) -> V
         data.content.unwrap()
     })
     .collect()
+}
+
+/// For tests with paused time. Time runs until the claim is saved, because paused time would jump
+/// past the limit for that.
+async fn handle_paused(feature: &Mentions, fakes: &Fakes, event: Incoming) -> Result<(), Failure> {
+    tokio::time::resume();
+    let mut handled = feature.handle(event, &fakes.context);
+    let saved = tokio::select! {
+        biased;
+        result = &mut handled => Some(result),
+        _ = fakes.context.store.call(|_| Ok(())) => None,
+    };
+    tokio::time::pause();
+    match saved {
+        Some(result) => result,
+        None => handled.await,
+    }
 }
 
 async fn say(feature: &Mentions, fakes: &Fakes, id: u64, text: &str) -> String {
@@ -701,6 +719,102 @@ async fn read_only_help_is_limited_in_memory_for_an_hour() {
     assert_eq!(replies(&fakes).len(), HELP_PER_HOUR + 1);
 }
 
+/// If sending fails too, the log must not tell help from any other mention or press.
+#[tokio::test]
+async fn read_only_and_failed_replies_report_only_the_database() {
+    let (fakes, feature) = (Fakes::new(), feature(false));
+    read_only(&fakes).await;
+    add_thread(&fakes);
+    let safety = feature.knowledge.safety().unwrap().id();
+    let press = payloads::button(&format!("mentions:show-{safety}"), true);
+    // The thread's channel is known from now on.
+    let known = mention_in(THREAD, 910, PERSON, "alpha");
+    assert_eq!(
+        feature.handle(known, &fakes.context).await,
+        Err(WRITE_FAILED)
+    );
+    fakes.world.fail_with(Some(SendError::Refused("synthetic")));
+    for event in [
+        mention(500, PERSON, "alpha"),
+        mention(501, PERSON, AT_RISK),
+        mention_in(THREAD, 911, PERSON, AT_RISK),
+        Incoming::Interaction(Arc::new(press)),
+    ] {
+        assert_eq!(
+            feature.handle(event, &fakes.context).await,
+            Err(WRITE_FAILED)
+        );
+    }
+    assert_eq!(fakes.world.effects(), []);
+}
+
+#[tokio::test]
+async fn read_only_mentions_do_not_use_up_the_presses() {
+    let (fakes, feature) = (Fakes::new(), feature(false));
+    read_only(&fakes).await;
+    for id in (500..).take(HELP_PER_HOUR) {
+        let event = mention(id, PERSON, AT_RISK);
+        assert_eq!(
+            feature.handle(event, &fakes.context).await,
+            Err(WRITE_FAILED)
+        );
+    }
+    let (_, safety) = buttons(&fakes).remove(0);
+    let before = fakes.world.effects().len();
+    for id in (700..).take(HELP_PER_HOUR + 1) {
+        let mut press = payloads::button(&safety, true);
+        press.id = Id::new(id);
+        let event = Incoming::Interaction(Arc::new(press));
+        assert_eq!(
+            feature.handle(event, &fakes.context).await,
+            Err(WRITE_FAILED)
+        );
+    }
+    assert_eq!(fakes.world.effects().len(), before + HELP_PER_HOUR);
+}
+
+/// Discord takes the answer to a press only within 3 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_database_that_hangs_does_not_hold_back_help() {
+    let (fakes, feature) = (Fakes::new(), feature(false));
+    let safety = feature.knowledge.safety().unwrap().id();
+    let press = payloads::button(&format!("mentions:show-{safety}"), true);
+    let press = Incoming::Interaction(Arc::new(press));
+    let (release, hang) = std::sync::mpsc::channel::<()>();
+    let busy = fakes.context.store.call(move |_| {
+        let _ = hang.recv();
+        Ok(())
+    });
+    // The job runs on once it is sent.
+    tokio::select! {
+        biased;
+        _ = busy => panic!("the database did not hang"),
+        () = std::future::ready(()) => {}
+    }
+    let help = mention(501, PERSON, AT_RISK);
+    for (event, seconds, answers) in [
+        (mention(500, PERSON, "alpha"), 30, 0),
+        // A new thread, and the reply in it.
+        (help.clone(), 30, 2),
+        (press.clone(), 3, 1),
+    ] {
+        let before = fakes.world.effects().len();
+        let limit = std::time::Duration::from_secs(seconds);
+        let handled = tokio::time::timeout(limit, feature.handle(event, &fakes.context));
+        assert_eq!(handled.await.expect("too late"), Err(WRITE_FAILED));
+        assert_eq!(fakes.world.effects().len(), before + answers);
+    }
+    // What the database still saves later keeps a repeated event from being answered again.
+    drop(release);
+    assert_eq!(rows(&fakes.context.store).await, 2);
+    tokio::time::resume();
+    let before = fakes.world.effects().len();
+    for event in [help, press] {
+        feature.handle(event, &fakes.context).await.unwrap();
+    }
+    assert_eq!(fakes.world.effects().len(), before);
+}
+
 #[tokio::test]
 async fn someone_at_risk_is_only_pointed_to_help() {
     let fakes = Fakes::new();
@@ -876,8 +990,7 @@ async fn a_thread_counts_only_if_its_channel_is_allowed() {
         assert_eq!(fakes.world.effects(), []);
     }
     assert_eq!(rows(&fakes.context.store).await, 0);
-    feature
-        .handle(ask(THREAD, 910), &fakes.context)
+    handle_paused(&feature, &fakes, ask(THREAD, 910))
         .await
         .unwrap();
     assert_eq!(sent(&fakes).len(), 1);
@@ -988,7 +1101,7 @@ async fn lost_answers_never_give_two_threads_or_two_replies() {
         *fakes.world.lost_messages.lock().unwrap() = lost_messages;
         let mention = mention(500, PERSON, "when does alpha start?");
         let (feature, alerts) = feature_with_alerts();
-        let result = feature.handle(mention, &fakes.context).await;
+        let result = handle_paused(&feature, &fakes, mention).await;
         let case = format!("{lost_threads} {lost_messages}");
         assert_eq!(*alerts.lock().unwrap(), [], "{case}");
         assert_eq!(result.is_ok(), works, "{case}");
@@ -1011,7 +1124,8 @@ async fn an_outage_without_a_thread_gives_a_reply_in_the_channel_and_no_alert() 
         .lock()
         .unwrap()
         .insert(Id::new(500), unknown);
-    say(&feature, &fakes, 500, "when does alpha start?").await;
+    let ask = mention(500, PERSON, "when does alpha start?");
+    handle_paused(&feature, &fakes, ask).await.unwrap();
     assert_eq!(
         sent(&fakes),
         [(CHANNEL, "Alpha starts at noon.".to_owned())]
@@ -1052,11 +1166,13 @@ async fn a_problem_that_the_check_cannot_see_lasts_until_a_thread_opens() {
     let (feature, alerts) = feature_with_alerts();
     let full = SendError::Refused("too many threads");
     *fakes.world.no_threads.lock().unwrap() = Some(full);
-    say(&feature, &fakes, 500, "alpha").await;
+    let ask = mention(500, PERSON, "alpha");
+    handle_paused(&feature, &fakes, ask).await.unwrap();
     check_channels(&feature, &fakes).await;
     assert_eq!(*alerts.lock().unwrap(), [Err(full)]);
     *fakes.world.no_threads.lock().unwrap() = None;
-    say(&feature, &fakes, 501, "alpha").await;
+    let ask = mention(501, PERSON, "alpha");
+    handle_paused(&feature, &fakes, ask).await.unwrap();
     check_channels(&feature, &fakes).await;
     assert_eq!(alerts.lock().unwrap().get(1), Some(&Ok(())));
 }
