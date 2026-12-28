@@ -28,6 +28,8 @@ pub enum NoAnswer {
     MissingScope,
     /// Cloudflare Access sent the bot to its sign-in page.
     SignIn,
+    /// It does not accept what the bot sent, which is a mistake in the bot.
+    Invalid,
     /// Any other status, such as 404 from a dashboard that is older than the bot.
     Failed,
     /// Not JSON, or too long.
@@ -77,6 +79,7 @@ impl Dashboard {
             }
             // Cloudflare Access sends a request it does not accept to its sign-in page.
             status if status.is_redirection() => Err(NoAnswer::SignIn),
+            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Err(NoAnswer::Invalid),
             _ => Err(NoAnswer::Failed),
         }
     }

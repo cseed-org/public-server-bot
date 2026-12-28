@@ -532,7 +532,11 @@ impl Outbound {
                     if channel.is_some_and(|channel| !channel.is_open()) {
                         return Err(HELD_BACK);
                     }
-                    let _ = id.set(self.senders.officers.notify(message, marker).await?);
+                    let posted = self.senders.officers.notify(message, marker).await;
+                    if let Some(channel) = channel {
+                        channel.note_post(posted.err());
+                    }
+                    let _ = id.set(posted?);
                     Ok(())
                 })
             })

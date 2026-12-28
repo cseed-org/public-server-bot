@@ -26,6 +26,14 @@ pub enum SendError {
     Temporary(&'static str),
 }
 
+impl SendError {
+    /// Whether it will not pass by itself.
+    #[must_use]
+    pub const fn is_lasting(self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Limited)
+    }
+}
+
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Failure::from(*self).fmt(f)

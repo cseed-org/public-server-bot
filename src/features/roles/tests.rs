@@ -2,6 +2,7 @@
 
 mod left;
 mod practice;
+mod status;
 
 use super::{
     alerts::{Alerts, Question, Service, Signals, Trouble, Watched},
@@ -388,7 +389,20 @@ async fn an_unusable_answer_from_the_dashboard_is_an_error() {
         (200, json!([good]), false),
         (200, json!({"roles": [good, {"discordId": "1"}]}), false),
         (200, json!({"roles": [good, {"kind": "builder"}]}), false),
-        (200, json!({"roles": [good, entry(2, "owner")]}), false),
+        // Nobody knows whether these are builders or mentors.
+        (200, json!({"roles": [good, "text"]}), false),
+        (
+            200,
+            json!({"roles": [good, {"discordId": "2", "kind": 1}]}),
+            false,
+        ),
+        (
+            200,
+            json!({"roles": [good, {"discordId": 2, "kind": "mentor"}]}),
+            false,
+        ),
+        // It would look as if everyone had left.
+        (200, json!({"roles": [entry(2, "owner")]}), false),
         (200, json!({"roles": [good, entry(0, "builder")]}), false),
     ] {
         let (roles, _server) = roles(status, answer.clone()).await;
@@ -408,6 +422,33 @@ async fn an_unusable_answer_from_the_dashboard_is_an_error() {
 async fn a_long_list_from_the_dashboard_is_read_whole() {
     let (roles, _server) = roles(200, builders(1..=2000)).await;
     assert_eq!(roles.dashboard.launchpad().await.unwrap().len(), 2000);
+}
+
+#[tokio::test]
+async fn a_newer_dashboard_can_add_kinds_and_fields() {
+    let mut builder = entry(1, "builder");
+    builder["cohort"] = json!({"number": 3, "active": true});
+    let newer = json!({"kind": "judge", "discordId": null});
+    let list = json!({"roles": [builder, entry(2, "judge"), newer], "version": 2});
+    let (roles, _server) = roles(200, list).await;
+    let only = BTreeSet::from([(Id::new(1), dashboard::Kind::Builder)]);
+    assert_eq!(roles.dashboard.launchpad().await, Ok(only));
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_is_told_to_officers_and_reviews_nobody() {
+    let rig = Rig::new(builders([1])).await;
+    rig.join(1, &[]);
+    rig.tick().await;
+    rig.join(1, &[BUILDER]);
+    let unknown = json!({"roles": [entry(1, "judge")]});
+    let rig = rig.restart(200, unknown).await;
+    rig.next_day().await;
+    rig.fakes.clock.advance(LAUNCHPAD_EVERY);
+    rig.tick().await;
+    assert_eq!(rig.notices_with("could not be read"), 1);
+    assert_eq!(rig.requests().await, [""; 0]);
+    assert_eq!(rig.changes().len(), 1);
 }
 
 // Removal reviews.
