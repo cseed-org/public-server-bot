@@ -1222,7 +1222,7 @@ async fn nothing_goes_out_while_a_revision_with_practice_mode_is_checked() {
     following.abort();
 }
 
-/// So it is no protection to turn practice mode on in the files. `CONTRIBUTING.md` warns of that.
+/// So it is no protection to turn practice mode on in the files. `docs/settings.md` warns of that.
 #[tokio::test]
 async fn a_saved_false_wins_over_the_files_without_the_dashboard() {
     let rig = Rig::new(&[("PRACTICE_MODE", "true")]).await;

@@ -33,7 +33,7 @@ jobs:
       - name: The image and Cargo.toml use the pinned Rust version
         run: |
           version="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          grep -q "^FROM rust:$version-" Dockerfile.rust
+          grep -q "^FROM rust:$version-" Dockerfile
           grep -q "^rust-version = \"${version%.*}\"" Cargo.toml
 
   clippy:
@@ -139,20 +139,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build --file Dockerfile.rust --tag public-server-bot-rust .
+      - run: docker build --tag public-server-bot .
       - run: scripts/smoke-test-image.sh
-
-  # Remove with the Python bot.
-  python:
-    name: python
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-      - run: pip install --requirement requirements.txt
-      - run: python -m unittest discover -s tests -v

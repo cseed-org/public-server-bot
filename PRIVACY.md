@@ -1,6 +1,6 @@
 # Privacy
 
-This page says what the cseed Discord bot knows about you. It is written for the new version of the bot, which is replacing an older one. What the older one does is in the [README](README.md).
+This page says what the cseed Discord bot knows about you. It is written for the new version of the bot. Until that one starts, an older one runs, and [its own page](https://github.com/cseed-org/public-server-bot/blob/f1388e460746dca13ccfcd86aa866aab0a276724/README.md#data-boundary) says what it does with your data.
 
 ## What the bot stores
 

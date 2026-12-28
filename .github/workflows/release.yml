@@ -1,0 +1,115 @@
+name: Release
+
+# Publishes the image of a version. Nothing deploys it: someone puts its digest in .env on the Pi.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/cseed-org/public-server-bot
+
+jobs:
+  check:
+    name: check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # reads the results of the other workflows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on main, and the tag is the version in Cargo.toml
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          [ "$GITHUB_REF_NAME" = "v$version" ]
+      - name: Every check passed on this commit of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for workflow in ci.yml security.yml codeql.yml; do
+            result="$(gh run list --workflow "$workflow" --commit "$GITHUB_SHA" --branch main \
+              --limit 1 --json conclusion --jq '.[0].conclusion')"
+            echo "$workflow: ${result:-not finished}"
+            [ "$result" = success ]
+          done
+
+  image:
+    name: publish the image (${{ matrix.arch }})
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    environment: release # a person approves here, if the repository is set up so
+    permissions:
+      contents: read
+      packages: write # pushes the image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "BOT_IMAGE=$IMAGE:${GITHUB_REF_NAME#v}-$ARCH" >> "$GITHUB_ENV"
+          docker build --tag "$IMAGE:${GITHUB_REF_NAME#v}-$ARCH" .
+      - run: scripts/smoke-test-image.sh
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: docker push "$BOT_IMAGE"
+
+  publish:
+    name: publish the version
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write # pushes the list of both images, and their provenance
+      id-token: write # signs the provenance
+      attestations: write # stores the provenance
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Join both images into one
+        id: join
+        run: |
+          tag="$IMAGE:${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create --tag "$tag" "$tag-amd64" "$tag-arm64"
+          digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.join.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Show the line for .env
+        env:
+          DIGEST: ${{ steps.join.outputs.digest }}
+        run: |
+          printf 'The line for `.env` on the Pi:\n\n```\nBOT_IMAGE=%s@%s\n```\n' "$IMAGE" "$DIGEST" \
+            >> "$GITHUB_STEP_SUMMARY"
