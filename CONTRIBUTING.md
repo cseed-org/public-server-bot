@@ -24,6 +24,7 @@ docker build --tag public-server-bot .
 scripts/smoke-test-image.sh
 scripts/unchecked-workflows.test.sh
 scripts/mutation-report.test.sh
+scripts/release-by-tag.test.sh
 ```
 
 It also runs gitleaks, zizmor and CodeQL, and on pull requests a test with the real dashboard. A failure on `main` opens an issue.
