@@ -3403,14 +3403,14 @@ async fn a_full_disk_is_never_taken_for_success() {
         total: 1,
         missing: vec![],
     };
-    let list = state::question_list(&store, List::Launchpad, shape, now).await;
-    assert_eq!(list.unwrap(), Some(now));
+    let question = state::question_list(&store, List::Launchpad, shape, now).await;
+    let question = question.unwrap().unwrap();
 
     // Without room for the next change.
     state::clear_log(&store).await;
     disk.fill();
     state::next_unposted(&store, now).await.unwrap_err();
-    for action in ["yes:1", "no:1", &format!("accept:launchpad:{now}")] {
+    for action in ["yes:1", "no:1", &format!("accept:launchpad:{question}")] {
         rig.press(&officer(action)).await.unwrap_err();
         let (_, text, private) = rig.last_response();
         assert_eq!((text.as_str(), private), (messages::FAILED, true));
