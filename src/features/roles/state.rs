@@ -498,17 +498,12 @@ pub async fn release(store: &Store, id: i64) -> Result<bool, Failure> {
 }
 
 /// Whether an officer's decision is still being carried out, and the person was not deleted.
-pub async fn is_claimed(store: &Store, id: i64) -> Result<bool, Failure> {
-    let claimed = store
-        .call(move |db| {
-            db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM roles_requests WHERE id = ?1 AND status = 'claimed')",
-                [id],
-                |row| row.get(0),
-            )
-        })
-        .await?;
-    Ok(claimed)
+pub fn is_claimed(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM roles_requests WHERE id = ?1 AND status = 'claimed')",
+        [id],
+        |row| row.get(0),
+    )
 }
 
 /// Whether the request is still stored. If not, the person's data was deleted.

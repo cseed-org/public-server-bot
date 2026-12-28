@@ -593,23 +593,13 @@ impl Outbound {
 
     /// Changes a role and records it in `role_log`, before and after.
     pub async fn change_role(&self, change: RoleChange) -> Result<Sent, SendError> {
-        self.try_role_change(change, &mut false).await
-    }
-
-    /// The same. Also sets `touched` if the role may have changed, which an error alone does not
-    /// say: Discord's answer can get lost.
-    pub(crate) async fn try_role_change(
-        &self,
-        change: RoleChange,
-        touched: &mut bool,
-    ) -> Result<Sent, SendError> {
         let (at, status) = (self.clock.now(), self.first_status());
         let id = self
             .store
             .call(move |db| log_role_change(db, change, at, status))
             .await
             .map_err(Failure::from)?;
-        self.logged_role_change(change, id, touched).await
+        self.logged_role_change(change, id, &mut false).await
     }
 
     /// The same, but only if the change is still `due` when its log entry is written, in one
@@ -619,10 +609,22 @@ impl Outbound {
         change: RoleChange,
         due: fn(&Connection, Id<UserMarker>) -> rusqlite::Result<bool>,
     ) -> Result<Option<Sent>, SendError> {
+        let due = move |db: &Connection| due(db, change.member);
+        self.try_role_change(change, due, &mut false).await
+    }
+
+    /// The same. Also sets `touched` if the role may have changed, which an error alone does not
+    /// say: Discord's answer can get lost.
+    pub(crate) async fn try_role_change(
+        &self,
+        change: RoleChange,
+        due: impl FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
+        touched: &mut bool,
+    ) -> Result<Option<Sent>, SendError> {
         let (at, status) = (self.clock.now(), self.first_status());
         let logged = self.store.call(move |db| {
             let tx = db.transaction()?;
-            if !due(&tx, change.member)? {
+            if !due(&tx)? {
                 return Ok(None);
             }
             let id = log_role_change(&tx, change, at, status)?;
@@ -630,10 +632,7 @@ impl Outbound {
             Ok(Some(id))
         });
         match logged.await.map_err(Failure::from)? {
-            Some(id) => {
-                let sent = self.logged_role_change(change, id, &mut false).await;
-                sent.map(Some)
-            }
+            Some(id) => self.logged_role_change(change, id, touched).await.map(Some),
             None => Ok(None),
         }
     }

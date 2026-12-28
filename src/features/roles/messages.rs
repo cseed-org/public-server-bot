@@ -400,32 +400,13 @@ pub fn taken_out(request: i64) -> Outgoing {
     ))
 }
 
-/// Replaces a question that an officer decided while the person's data was deleted.
-pub fn redacted(request: i64) -> Outgoing {
-    text(format!(
-        "**Request {request}** is closed: the person's data was deleted."
-    ))
-}
-
-/// The same, when the decision changed their role.
-pub fn redacted_late(request: i64) -> Outgoing {
-    let mut message = redacted(request);
-    message
-        .text
-        .push_str(" Their role was changed at the same moment, so check it in Discord.");
-    message
-}
-
-/// The same, when what the decision stored could not be deleted. `touched` says whether the role may
-/// have changed.
-pub fn delete_again(request: i64, touched: bool) -> Outgoing {
-    let mut message = format!(
-        "**Request {request}** is closed: the person's data was being deleted at the same moment. \
-         Some of it may still be stored. Ask the officer who deleted it to run `/roles-forget` \
-         for them again once the bot's database works."
-    );
+/// Replaces a question that an officer decided while the person's data was deleted. `touched` says
+/// whether the role may have changed.
+pub fn redacted(request: i64, touched: bool) -> Outgoing {
+    let mut message = format!("**Request {request}** is closed: the person's data was deleted.");
     if touched {
-        message.push_str(" Their role may have changed too, so check it in Discord.");
+        message
+            .push_str(" Their role may have changed at the same moment, so check it in Discord.");
     }
     text(message)
 }

@@ -1678,10 +1678,7 @@ enum Fault {
 }
 
 const CANNOT_SAVE: &str = "PRAGMA query_only = 1";
-/// Every deletion of a person writes this.
-const CANNOT_DELETE: &str = "CREATE TRIGGER fails BEFORE INSERT ON roles_state
-    WHEN NEW.name = 'last-deleted-request' BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
-const REPAIR: &str = "PRAGMA query_only = 0; DROP TRIGGER IF EXISTS fails";
+const REPAIR: &str = "PRAGMA query_only = 0";
 /// Saving a decision finds no request, as if it was settled, and reading requests fails after that.
 const CANNOT_CHECK: &str = "ALTER TABLE roles_requests RENAME TO requests;
     CREATE TABLE broken (value INTEGER);
@@ -2457,7 +2454,12 @@ async fn a_role_taken_by_an_officer_is_no_longer_the_bots() {
 
 #[tokio::test]
 async fn a_deletion_during_an_approval_leaves_nothing_behind() {
-    for (fault, changes) in [(Fault::DeletedAtResponse, 0), (Fault::DeletedAtFetch, 1)] {
+    // Only at the last point has Discord been asked to change the role.
+    for (fault, changes) in [
+        (Fault::DeletedAtResponse, 0),
+        (Fault::DeletedAtFetch, 0),
+        (Fault::DeletedAtChange, 1),
+    ] {
         let mut rig = waiting_help().await;
         quirks(&mut rig, fault);
         rig.press(&officer("yes:1")).await.unwrap();
@@ -2470,48 +2472,48 @@ async fn a_deletion_during_an_approval_leaves_nothing_behind() {
     }
 }
 
+/// The person comes back between the deletion and the end of the decision.
 #[tokio::test]
-async fn officers_are_told_if_a_deletion_during_a_decision_is_not_complete() {
-    for (decision, at_lookup, sql, stored_again) in [
-        ("yes:1", false, CANNOT_DELETE, false),
-        ("no:1", false, CANNOT_DELETE, false),
-        // The role changes after the deletion, and that is stored.
-        ("yes:1", true, CANNOT_DELETE, true),
-        // Not even the decision can be saved.
-        ("yes:1", true, CANNOT_SAVE, false),
-        ("no:1", false, CANNOT_SAVE, false),
-    ] {
+async fn a_late_decision_keeps_what_was_stored_after_a_deletion() {
+    for (decision, at_lookup) in [("no:1", false), ("yes:1", false), ("yes:1", true)] {
         let mut rig = waiting_help().await;
         let fault = Fault::Breaks {
             deleted: true,
             at_lookup,
-            sql,
+            sql: "INSERT INTO roles_requests (id, kind, discord_id, role_id, reason, created_at)
+                  VALUES (2, 'help', 400, 801, 'asked', 0);
+                  INSERT INTO members VALUES (400, 'm-new', 0)",
         };
         quirks(&mut rig, fault);
-        rig.sql(|db| db.execute("UPDATE roles_requests SET message_id = 500", []))
-            .await;
-        rig.press(&officer(decision)).await.unwrap_err();
-        let told = rig.last_edit();
-        let what = format!("{decision} {fault:?}: {}", told.text);
-        assert!(told.text.contains("for them again"), "{what}");
-        assert!(!told.text.contains(&PERSON.to_string()), "{what}");
-        let check = told.text.contains("check it in Discord");
-        assert_eq!(check, stored_again, "{what}");
-        assert!(told.components.is_empty(), "{what}");
-        assert_eq!(rig.rows_about(PERSON).await > 0, stored_again, "{what}");
-
-        // Nothing replaces that text later.
-        rig.sql(|db| db.execute_batch(REPAIR)).await;
-        rig.minutes(5).await;
-        assert_eq!(officer_edits(&rig), [], "{what}");
-        assert_eq!(rig.sql(count_redactions).await, 0, "{what}");
-
-        rig.press(&officer("forget:400")).await.unwrap();
-        assert_eq!(rig.rows_about(PERSON).await, 0, "{what}");
+        rig.press(&officer(decision)).await.unwrap();
+        let what = format!("{decision} {at_lookup}");
+        let new = [format!("help {PERSON} open")];
+        assert_eq!(rig.requests().await, new, "{what}");
+        assert_eq!(rig.rows_about(PERSON).await, 2, "{what}");
+        assert_eq!(rig.changes(), [], "{what}");
+        let text = rig.last_edit().text;
+        assert!(!text.contains(&PERSON.to_string()), "{what}: {text}");
     }
 }
 
-/// After a restart, the bot no longer knows that something may still be stored.
+#[tokio::test]
+async fn an_unsaved_decision_about_a_deleted_person_does_not_name_them() {
+    for (decision, at_lookup) in [("yes:1", true), ("no:1", false)] {
+        let mut rig = waiting_help().await;
+        let fault = Fault::Breaks {
+            deleted: true,
+            at_lookup,
+            sql: CANNOT_SAVE,
+        };
+        quirks(&mut rig, fault);
+        rig.press(&officer(decision)).await.unwrap_err();
+        assert_eq!(rig.last_edit(), messages::redacted(1, false), "{decision}");
+        assert_eq!(rig.changes(), [], "{decision}");
+        assert_eq!(rig.rows_about(PERSON).await, 0, "{decision}");
+    }
+}
+
+/// After a restart, the bot no longer knows whether the deletion was complete.
 #[tokio::test]
 async fn a_late_clean_up_does_not_say_that_everything_was_deleted() {
     let mut rig = waiting_help().await;
@@ -3633,8 +3635,8 @@ async fn a_deletion_during_a_role_change_leaves_nothing_behind() {
             assert_eq!(sent, Ok(Some(Sent::Yes)));
         } else {
             let mut touched = false;
-            let sent = outbound.try_role_change(change, &mut touched).await;
-            assert_eq!((sent, touched), (Ok(Sent::Yes), true));
+            let sent = outbound.try_role_change(change, |_| Ok(true), &mut touched);
+            assert_eq!((sent.await, touched), (Ok(Some(Sent::Yes)), true));
         }
         let entries = "SELECT group_concat(discord_id || ' ' || status) FROM role_log";
         let entries: String = rig
