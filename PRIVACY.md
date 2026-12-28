@@ -83,6 +83,7 @@ This stays, also when the bot deletes your data because you left:
 - **Your Discord ID**, in the list of people the bot has met. Without it, the bot would invite you again.
 - **Your Discord ID in the list of people who may see the officer channel**, if owners put you on it. Only an owner can take you off that list, in the dashboard. The bot then takes that over, normally within about 5 minutes. If your ID is in the bot's own setup, whoever runs the bot has to remove it there.
 - **Messages in the officer channel** about your role changes or a second account. Officers can delete those by hand. The bot takes your name out of help requests there itself, or asks officers to delete them.
+- **If you are an officer, your name on what you decided.** Messages in the officer channel about other people's requests can still say that you decided them. Officers can delete those by hand.
 - **The bot's answers to your @mentions, and the threads it started for them.** Discord hides such a thread after an hour without a message, but it stays public. They may stay even if you delete your message. Officers can delete them by hand.
 - **Emails at Resend**, for up to 30 days.
 - **Backups.** There are none yet. Once there are, deleted data can stay in one until that backup is deleted. This page will then say for how long.

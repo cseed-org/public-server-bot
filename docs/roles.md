@@ -48,6 +48,7 @@ It does not reach:
 
 - The bare Discord ID in the list of people the bot has met, without which it would invite them again.
 - Role log messages and notices about second accounts in the officer channel.
+- Messages there about other people's requests that an officer decided. They can still name that officer.
 - [The account on the member card](verification.md#accounts-on-the-member-card).
 - Emails at Resend, which stay for 30 days.
 
