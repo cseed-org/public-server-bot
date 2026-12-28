@@ -925,6 +925,27 @@ async fn an_answer_or_a_list_that_is_too_large_is_not_used() {
     }
 }
 
+/// Whatever else the dashboard allows in the same answer.
+#[tokio::test]
+async fn the_largest_settings_can_turn_practice_mode_on() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let first = 10_000_000_000_000_000_000_u64;
+    let ids = first..first + LIST_MAX;
+    let ids: Vec<_> = ids.map(|id| id.to_string()).collect();
+    let mut settings = json!({"practiceMode": true});
+    for field in &FIELDS {
+        match field.kind {
+            Kind::Id => settings[field.name] = json!(ids[0]),
+            Kind::Ids => settings[field.name] = json!(ids),
+            Kind::Flag => {}
+        }
+    }
+    rig.save(1, settings);
+    assert!(follower.check().await);
+    assert!(practice(&follower));
+}
+
 /// The Discord library asks again and again after this answer, and never says so.
 #[tokio::test]
 async fn too_many_requests_to_discord_do_not_hold_up_practice_mode() {

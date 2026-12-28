@@ -2020,7 +2020,10 @@ async fn an_invitation_waits_for_join_screening() {
     bot.send(updated(&newcomer(401, 60))).await.0.unwrap();
     assert_eq!(messages(&bot.round().await), invite(401));
     assert_eq!(messages(&bot.round().await), []);
-    bot.fakes.clock.advance(6 * 60 * 60);
+    // The whole list of members is read every 6 hours, not more often.
+    bot.fakes.clock.advance(6 * 60 * 60 - 180);
+    assert_eq!(messages(&bot.round().await), []);
+    bot.fakes.clock.advance(60);
     assert_eq!(messages(&bot.round().await), invite(402));
 }
 

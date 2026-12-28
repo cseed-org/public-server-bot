@@ -449,6 +449,7 @@ mod tests {
             ("sponsor", "sponosr", true),
             ("sponsor", "spomser", false),
             ("sponsor", "spons", false),
+            ("planet", "pallet", false),
         ] {
             assert_eq!(one_slip(one, other), same, "{one} {other}");
         }

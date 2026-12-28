@@ -910,7 +910,11 @@ async fn the_question_ends_when_the_list_is_right_again() {
     rig.later(COMPARE_EVERY).await;
     rig.tick().await;
     members.pages(Pages::Right);
-    rig.later(REVIEW_RETRY).await;
+    // The question can wait for days, and the whole list is not read every minute meanwhile.
+    rig.later(HOUR - 60).await;
+    rig.tick().await;
+    assert_eq!(rig.notices_with("Solved"), 0);
+    rig.later(60).await;
     rig.tick().await;
     assert_eq!(rig.notices_with("Solved"), 1);
 }
