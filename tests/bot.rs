@@ -78,7 +78,7 @@ async fn a_crash_logs_only_its_place() {
     match std::env::var(CRASH).as_deref() {
         Ok("bot") => {
             let check = ["healthcheck".to_owned()];
-            drop(app::main(&check, Arc::new(nothing)).await);
+            let _ = app::main(&check, Arc::new(nothing)).await;
         }
         Ok("privacy_check") => drop(privacy_check::main(&nothing).await),
         _ => {
