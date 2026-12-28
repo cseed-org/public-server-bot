@@ -1,6 +1,6 @@
 # Architecture
 
-The bot is one program with one Discord connection, one SQLite file and no open ports.
+One program with one Discord connection, one SQLite file and no open ports. [Decisions](decisions.md) says why.
 
 ```text
 Discord ──> discord::run ──bounded queues─> feature handlers ──> Outbound ──> Discord, email, website
@@ -10,56 +10,61 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 | Path | What it holds |
 | --- | --- |
 | `src/app.rs` | Start-up, logging and shutdown |
-| `src/config.rs` | `Config`, and the `Reader` that features read their own settings with |
+| `src/config.rs` | `Config`, and the `Reader` that features read their settings with |
 | `src/discord/` | The connection, the @mention filter, sign-in limits, event dispatch and Discord's HTTP API |
-| `src/features/` | One directory per feature, the `Feature` trait and the `Context` that features work with |
-| `src/officer_channel.rs` | Holds officer notices back while others can see their channel |
+| `src/features/` | One directory per feature, the `Feature` trait, and the `Registry` and `Context` that features work with |
 | `src/outbound.rs` | The traits for everything outside the bot, and `Outbound`, which sends |
-| `src/dashboard.rs` | Requests to the officer dashboard |
+| `src/officer_channel.rs` | Holds officer notices back while others can see their channel |
 | `src/settings/` | Settings that owners change in the dashboard |
-| `src/old_bot.rs` | The import of whom the old bot had met, a command that an operator runs once |
-| `src/services.rs` | Where outside services are, so that a test can replace them |
-| `src/store.rs` | The database thread and the migrations |
-| `src/testing/` | Fakes. Compiled only for tests, by the `testing` Cargo feature |
+| `src/dashboard.rs`, `src/services.rs` | Requests to the dashboard, and where outside services are |
+| `src/store.rs`, `migrations/` | The database thread, the migrations, and the tables that all features share |
+| `src/health.rs` | What the container's health check reads |
+| `src/testing/` | Fakes, compiled only for tests |
 
-## Add to a feature
+[AGENTS.md](../AGENTS.md) has the steps for adding a setting, a command, a migration or a feature.
 
-The features are `verification`, `roles` and `mentions`. To change one, change only `src/features/<name>/`:
+## Features
 
-- **Registration.** `register(reader, registry)` reads the feature's settings and pushes an `Arc<dyn Feature>` to `registry.features`. It may also set `registry.mail`, `registry.member_lookup`, `registry.account_list` or `registry.officer_channel`. Each has one owner: verification sets the first three, and roles sets the last, together with `registry.officer_audience`. Roles also sets `registry.thread_alert`.
-- **Settings.** Read them with `reader.secret`, `reader.id` or `reader.text`, and report a bad one with `reader.problem`. Start each name with the feature's name, as in `ROLES_BUILDER_ID`. A problem is fixed text and never repeats a value.
-- **Buttons and forms.** Build each `custom_id` with `custom_id(NAME, action)`. The text before the first `:` decides which feature gets the interaction.
-- **Slash commands.** Return them from `commands`, built with `officer_command`. Name each one `<name>-<action>`: the text before the first `-` decides which feature gets it. By default only people with Manage Roles see them, but server admins can change that, so the handler must check the officer role too. They are set on the server at every start, in practice mode as well.
-- **Events.** `handle` receives interactions for this feature, and every mention, join, member update and leave. It runs outside the gateway loop, at the same time as other handlers. Interactions have their own queue and 16 places, so joins and updates cannot delay them. Each queue holds 256 events and drops new ones when full, so a feature must be able to catch up.
-- **Intents.** Return only what the feature needs from `intents`. `GUILDS` is always on. Those in `FORBIDDEN_INTENTS` are removed even if a feature asks for them.
-- **Long-running jobs.** Return them from `tasks`. They must never end: the bot stops if one does. When the bot stops, they are dropped at once. Work that must not be lost can end in `finish`, which gets 8 seconds after the handlers. Whatever takes longer is lost: someone who waits for a verification code then gets none, and hears nothing more. Their request still counts.
-- **Migrations.** Add an SQL file to the feature's directory and to its `MIGRATIONS`. Each feature has its own numbering, so parallel branches cannot collide. Start every table and index name with `<name>_`. Refer only to the base tables, never to another feature's. Never edit a migration that is on `main`. Call a column with a person's Discord ID `discord_id`, in every table: deletion finds people only by that name. A test fails if another column looks like one.
+- A feature changes only its own directory. Changing the base tables (`members`, `role_log`, `identifies`) or a shared trait affects all of them.
+- `register` reads the feature's settings, pushes an `Arc<dyn Feature>` and may fill the registry's shared fields. Each has one owner: verification sets `mail`, `member_lookup` and `account_list`. Roles sets `officer_channel`, `officer_audience`, `officer_role`, `dashboard` and `thread_alert`.
+- The text before the first `:` of a `custom_id`, or before the first `-` of a command, decides which feature gets an interaction.
+- `handle` runs outside the gateway loop, at the same time as others, for at most 2 minutes. Interactions have their own queue and 16 places, so joins cannot delay them. Each queue holds 256 events and **drops new ones when full**, so a feature must be able to catch up.
+- `tasks` are dropped at once when the bot stops. Work that must not be lost can end in `finish`, which gets 8 seconds after the handlers. Whatever takes longer is lost: someone waiting for a code then gets none, and hears nothing more.
+- `intents` asks for live events beyond `GUILDS`. Those in `FORBIDDEN_INTENTS`, such as message content, are removed even if a feature asks.
 
-`migrations/` holds the base tables that all features share: `members`, `role_log` and `identifies`. Changing them, or a shared trait, affects every branch, so agree on it first.
+## Rules that the shared code keeps
 
-## Rules the shared code keeps
+**Sending**
 
-- **Practice mode** is on unless `PRACTICE_MODE=false`, or the dashboard says so. What the dashboard says wins. `Outbound` enforces it, and `Context` has no other way to send. In practice mode, DMs, channel messages, new threads, nicknames, emails, role changes, members' accounts for the website and officer notices are logged but not sent, and `Sent::Practice` tells the feature so. It does not count as sent: what waited for officers from before stays stored, and goes out after practice mode. For a role, the log also says if the bot would refuse to give it. Answers to the person who pressed a button still go out, the slash commands are still set, and the dashboard still hears which settings are in use and how the bot is doing. If it is turned on while the bot runs, nothing new goes out, but a request that is already on its way still does. A role change reads it once more after the role was checked. Add any new kind of outside change to `Outbound` through its `send` method.
-- **Settings** come from files on the computer, which are always complete: the bot starts and works with them alone. If the roles feature is set up, owners can change some in the dashboard, and those win, field by field. `src/settings/mod.rs` lists them. The bot asks for a new revision before it connects and then every 5 minutes. It puts the revision together with the files and checks the result like the files, and in Discord: that the roles and channels exist, that the bot can give the roles and use the channels, and who can see the officer channel. If Discord does not answer, it decides later. For the files, it only logs such a problem and starts. If all is well, it saves the revision and stops, and Docker starts it again with it. Otherwise it keeps what it has and tells officers once. A clear `practiceMode: true` is the exception: it counts at once, even if the rest is refused, and the bot restarts for it only once that is saved. It ends with an accepted revision that says `false`, or that leaves the field empty while the files say `false`. The bot remembers which roles it gave out and which made officers, and never lets one become the other. If the dashboard is down, its answer is unclear or its revision is 0 again, nothing changes. If saved settings no longer fit the files, or no dashboard is set up any more, the bot uses the files, in practice mode, and is unhealthy. After the start and after each accepted or refused revision, it reports to the dashboard which settings are in use and what the files say: IDs only. If that fails, it tries again at the next request, and nothing else changes.
-- **Status.** If the roles feature is set up, the bot tells the dashboard right after the start and then every minute that it runs, its version, when it started, whether practice mode is on, and which of its parts work: Discord, the database, the list of Launchpad roles, the officer channel, the roles, the website and email. It only says what it knows already, and leaves out what it has not used since the start. A failure counts at once if it will not pass by itself, and otherwise only if a later try, 5 minutes or more after the first failure, fails too. The next success ends it. For the officer channel, every notice that the bot posts there counts too. For Discord, that is a minute without a connection. The status holds no text, names or IDs. An older dashboard refuses it, and the bot works the same. The bot also repeats once a day which settings it uses, in case the dashboard's database was restored. See `src/features/roles/status.rs`.
-- **One server.** The database notes the first server it is used with. With another `DISCORD_GUILD_ID`, the bot stays up, unhealthy, and does nothing.
-- **Members' accounts.** With `VERIFICATION_LINK_TOKEN_FILE`, verification sends the website each linked membership with its Discord ID and username, at most 25 every 20 seconds. It does so after someone verified, and for everyone who is linked and in the server at every start and every 6 hours, from the member list that it reads then anyway. So changed usernames, and whatever was missed, need nothing extra, and the bot stores no usernames. If the website is down, verification still works, and the bot tries again after 5 minutes. The website changes only what is different. The bot never takes an account off there, not after `/roles-forget` or 30 days after someone left either: the account stays until the same membership is verified with another one, officers remove the member in the dashboard, or whoever manages the website's database deletes that one row. `backend/README.md` in cseed-landing-page says how. Run `/roles-forget` before that: it ends the link, so the bot does not send the account again. A username that the website would not accept is left out, because one of them would make it refuse the whole request. See `src/features/verification/links.rs`.
-- **Role changes** are written to `role_log` before and after they are sent. The bot gives out a role only if all its permissions are on a list of harmless ones in `src/discord/rest.rs`, and otherwise says which kind is the problem. It cannot see what a channel's own settings add to a role. The role must also be below the bot's highest role, and the bot needs Manage Roles. `Outbound::check_role` asks the same question without changing anything, in practice mode too. The feature must fetch the member and check them again just before a change.
-- **Officer channel.** Officer notices name people, so they go out only while the officer channel is known to be private: only `registry.officer_audience`, the bot (by itself or the role that Discord made for it), the server's owner and roles with the Administrator permission can see it. For the roles feature, that is the officer role and what `ROLES_OFFICER_CHANNEL_VIEWERS` adds: role and user IDs with commas between them. Everyone and the Member, Builder and Mentor roles can never be added. Anyone else who is let in by name counts too, even an officer. The bot checks this at the start, when Discord reports a change to the channel or a role, when the bot has reconnected, and every 30 minutes. Without a connection, notices are held back. Until a check has succeeded, `officer_notice` fails with `HELD_BACK`, the bot is unhealthy, and the log says why once, with the IDs of the roles that can see it, but not of people. `/roles-summary` tells officers who can. A feature must keep its notice then and try again. `edit_officer_notice` still works, because it only takes text away.
-- **Threads.** `Outbound::open_thread` starts a public thread from a message, or returns the one that the message already has, so it can be tried again. `Outbound::post_once` takes a marker, so trying it again within a few minutes posts nothing twice. `Outbound::check_channel` says which permission for this is missing, also in practice mode. A feature that needs it reports the result to `registry.thread_alert`, which roles sets. Discord sends `THREAD_*` events because of `GUILDS`. The bot drops them by name, like every event that is not in `EVENTS`. Starting a thread needs no other intent.
-- **People who leave.** 30 days after someone left, roles deletes what every feature stores about them, exactly as `/roles-forget` does, and tells officers only about messages that they have to delete by hand, once it can. Tables whose name ends in `_met` stay. The 30 days start with Discord's event, or when a comparison with the member list, every 6 hours, finds someone missing and Discord confirms it for that one person. They end when the person is back. They start again for everyone if the bot saw no complete member list for 12 hours, because it was off or could not read one, or because the clock moved: someone may have come back and left again meanwhile. The log says for how many people. A clock up to an hour behind the last list does not count as moved. Thirteen hours are added at the end, for smaller jumps of the clock. `/roles-summary` says how many people wait, and why, if one waits for over 60 days. If the list cannot be read to its end or is empty, nothing starts. If it is much shorter than before, officers have to confirm it first. Just before deleting, the bot asks Discord about the person again. It waits if the answer is unclear, or if a role change or an officer's decision about them is under way.
-- **Practice mode and deletion.** Deletion works in practice mode too, because it changes only the bot's own database. The messages in the officer channel that name the person are changed once practice mode is off.
-- **No pings.** Every message is sent with all mentions turned off.
-- **Private answers.** A new message that answers an interaction in a server channel must be private (ephemeral), or `respond` refuses it. The fakes refuse it too.
-- **Privacy.** A message reaches a feature only if a person in the server typed an @mention of the bot itself. All others are dropped before anything can log or store them. The feature gets a `Mention`: the message, channel and author IDs, and the text that person typed. Replied-to and forwarded messages inside it are left out, because their authors did not mention the bot.
-- **Errors** are `Failure` or `SendError`, which hold fixed text only. Library errors can quote messages, emails or tokens, so never log one.
-- **Sign-ins** are counted in the database and spaced out, because Discord resets the bot's token after 1000 in a day. If Discord refuses the token or the intents, the bot stays up and unhealthy instead of restarting.
-- **Silence.** The bot exits after 5 minutes without hearing from Discord, and Docker restarts it.
-- **Database.** If its thread ends, for example because a query panicked, the bot exits and Docker restarts it. If it does not answer for 45 to 60 seconds, or a write fails because the disk is full, read-only or failing, the file is damaged, or another program keeps it locked, the bot becomes unhealthy but keeps reading events. It then tries a small write every 15 seconds, and is healthy again once one works. A database that takes 30 to 45 seconds for each answer may go unnoticed. While all is well, the check only reads. Before it deletes people's data, the bot checks the whole file, because deleting skips rows that a damaged index lacks. If the file is damaged, it deletes nothing and says that the file needs a repair.
-- **Writes that return rows**, with `RETURNING`, need a transaction and `commit()?`. `query_row` alone hides it when saving fails, for example on a full disk.
-- **Crashes** log only their file and line, because the text of a panic can hold anything.
-- **HTTP clients** come from `registry.services.client()`, which sets timeouts, requires HTTPS and refuses redirects. Get a fixed address from `registry.services.url("https://...")`, so that a test can point it at a local server.
+- `Outbound` enforces [practice mode](configuration.md#practice-mode), and `Context` has no other way to send. Every new kind of outside change goes through its `send` method.
+- `Sent::Practice` does not count as sent: what waited stays stored and goes out later. If practice mode is turned on while the bot runs, a request already on its way still goes out.
+- All mentions are turned off in every message.
+- A new message that answers an interaction in a server channel must be private, or `respond` refuses it.
+- `open_thread` and `post_once` can be tried again without posting twice.
+- HTTP clients come from `services.client()`, which sets timeouts, requires HTTPS and refuses redirects. Fixed addresses come from `services.url(…)`, so that tests can replace them.
 
-## Test a feature
+**People and privacy**
 
-[testing.md](testing.md) explains the layers and the fakes.
+- A message reaches a feature only if a person in the server typed an @mention of the bot. All others are dropped before anything can log or store them. The feature gets what that person typed, without replied-to or forwarded messages.
+- `Failure` and `SendError` hold fixed text only. Library errors can quote messages, emails or tokens, so never log one. A crash logs only its file and line.
+- `officer_notice` fails with `HELD_BACK` until the [officer channel](roles.md#the-officer-channel) is known to be private. A feature must keep its notice and try again. `edit_officer_notice` still works, because it only takes text away.
+- Deletion covers every table with a `discord_id` column, except those whose name ends in `_met`.
+
+**Roles**
+
+- The bot gives a role only if all its permissions are on the list of harmless ones in `src/discord/rest.rs`, and the role is below its own. `Outbound::check_role` asks the same without changing anything.
+- A change is written to `role_log` before and after it is sent. Fetch the member and check them again just before a change.
+
+**Settings**
+
+- The files are always complete: the bot starts and works with them alone. [Dashboard settings](configuration.md#change-settings-in-the-dashboard) win field by field, and go through the same checks.
+- If the dashboard is down, unclear, or back at revision 0, nothing changes.
+- After the start and each accepted or refused revision, the bot reports which settings it uses, as IDs only. Once a minute it reports its version, practice mode and which connections work, with no text, names or IDs.
+
+**Staying up**
+
+- Sign-ins are counted in the database and spaced out, because Discord resets the token after 1000 in a day. If Discord refuses the token or the intents, the bot stays up and unhealthy instead of restarting.
+- It exits, and Docker restarts it, after 5 minutes without hearing from Discord, or if a job or the database thread ends.
+- If the database does not answer for 45 to 60 seconds, or cannot save, the bot is unhealthy but keeps reading events. It tries a small write every 15 seconds until one works. One that takes 30 to 45 seconds for each answer may go unnoticed.
+- Before deleting people's data, the bot checks the whole file, because deleting skips rows that a damaged index lacks. If it is damaged, nothing is deleted.
+- Writes with `RETURNING` need a transaction and `commit()?`: `query_row` alone hides it when saving fails.
