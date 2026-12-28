@@ -61,6 +61,7 @@ Put each secret alone in its own file. Use an editor, as in `nano secrets/discor
 | --- | --- |
 | `discord_token` | The bot's token, from the **Bot** page in the Developer Portal |
 | `lookup_token` | The token that the website's membership service expects from the bot |
+| `link_token` | Optional. The website's second token for the bot. With it, the bot tells the website which Discord account each verified member has, so that officers see it in the dashboard. Also fill in `VERIFICATION_LINK_TOKEN_FILE` in `bot.env` |
 | `resend_key` | An API key from [Resend](https://resend.com/api-keys) that can only send, for the one domain |
 | `dashboard_token` | A token from the officer dashboard with the scopes `bot:launchpad-roles` and `bot:settings` |
 | `access_id`, `access_secret` | The client ID and secret of a Cloudflare Access service token that may open the dashboard |

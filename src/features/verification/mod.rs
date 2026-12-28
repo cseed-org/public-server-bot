@@ -6,6 +6,7 @@
 //! | `VERIFICATION_OFFICER_ROLE_ID` | Who may use `/verification-button` |
 //! | `VERIFICATION_LOOKUP_URL` | The website's membership Worker, starting with `https://` |
 //! | `VERIFICATION_LOOKUP_TOKEN_FILE` | The same value as its `DISCORD_BOT_LOOKUP_TOKEN` |
+//! | `VERIFICATION_LINK_TOKEN_FILE` | Optional. The same value as its `DISCORD_BOT_LINK_TOKEN`. Without it, the website does not hear which accounts members have |
 //! | `VERIFICATION_RESEND_KEY_FILE` | A Resend key that can only send |
 //! | `VERIFICATION_EMAIL_FROM` | The sender, on a domain verified in Resend |
 //! | `VERIFICATION_EMAIL_REPLY_TO` | Optional. Where answers to the email go |
@@ -27,6 +28,7 @@ mod deliveries;
 mod jobs;
 mod journey;
 mod keys;
+mod links;
 mod notices;
 mod people;
 mod resend;
@@ -40,6 +42,7 @@ use super::{Context, Feature, Incoming, Registry, officer_command, parse_custom_
 use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
 use deliveries::Deliveries;
 use keys::Keys;
+use links::Links;
 use people::Seen;
 use resend::Resend;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -54,7 +57,7 @@ use twilight_model::{
     id::{Id, marker::RoleMarker},
 };
 use ui::action;
-use website::Website;
+use website::{Accounts, Website};
 
 pub(crate) use people::take_over;
 
@@ -77,11 +80,15 @@ const KEY_LENGTH: usize = 32;
 /// Where people can read what the bot stores.
 const PRIVACY_URL: &str = "https://github.com/cseed-org/public-server-bot/blob/main/PRIVACY.md";
 
-const SETTINGS: [&str; 11] = [
+/// Its own secret, so that whoever has the one for lookups cannot change anything.
+const LINK_TOKEN: &str = "VERIFICATION_LINK_TOKEN_FILE";
+
+const SETTINGS: [&str; 12] = [
     "VERIFICATION_MEMBER_ROLE_ID",
     "VERIFICATION_OFFICER_ROLE_ID",
     "VERIFICATION_LOOKUP_URL",
     "VERIFICATION_LOOKUP_TOKEN_FILE",
+    LINK_TOKEN,
     "VERIFICATION_RESEND_KEY_FILE",
     "VERIFICATION_EMAIL_FROM",
     "VERIFICATION_EMAIL_REPLY_TO",
@@ -106,6 +113,8 @@ struct Settings {
     keys: Keys,
     texts: Texts,
     deliveries: Deliveries,
+    /// `None` if the website is not told about members' accounts.
+    links: Option<Links>,
 }
 
 #[derive(Clone)]
@@ -130,6 +139,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     let texts = Texts::load(messages.as_deref(), privacy_url)
         .map_err(|problem| reader.problem("VERIFICATION_MESSAGES_FILE", problem));
     services(reader, registry);
+    let links = registry.account_list.as_ref().map(|_| Links::default());
     if let (Some(member_role), Some(officer_role), Some(keys), Ok(texts)) =
         (member_role, officer_role, keys, texts)
     {
@@ -141,6 +151,7 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
                 keys,
                 texts,
                 deliveries: Deliveries::default(),
+                links,
             }))));
     }
 }
@@ -168,12 +179,14 @@ fn keys(reader: &mut Reader<'_>) -> Option<Keys> {
     Some(Keys::new(&codes, &addresses))
 }
 
-/// Sets up the website's lookups and Resend.
+/// Sets up the website and Resend.
 fn services(reader: &mut Reader<'_>, registry: &mut Registry) {
     let url = reader.text("VERIFICATION_LOOKUP_URL");
     let from = reader.text("VERIFICATION_EMAIL_FROM");
     let reply_to = reader.text("VERIFICATION_EMAIL_REPLY_TO");
     let token = reader.secret("VERIFICATION_LOOKUP_TOKEN_FILE");
+    let link_token = reader.text(LINK_TOKEN);
+    let link_token = link_token.and_then(|_| reader.secret(LINK_TOKEN));
     let key = reader.secret("VERIFICATION_RESEND_KEY_FILE");
     if !url.as_ref().is_some_and(|url| url.starts_with("https://")) {
         reader.problem("VERIFICATION_LOOKUP_URL", "must start with https://");
@@ -188,9 +201,15 @@ fn services(reader: &mut Reader<'_>, registry: &mut Registry) {
             return;
         }
     };
-    if let (Some(url), Some(token)) = (url, token) {
+    if let Some(url) = url {
         let base = registry.services.url(url.trim_end_matches('/'));
-        registry.member_lookup = Some(Arc::new(Website::new(client.clone(), base, token)));
+        if let Some(token) = link_token {
+            let accounts = Accounts::new(client.clone(), base.clone(), token);
+            registry.account_list = Some(Arc::new(accounts));
+        }
+        if let Some(token) = token {
+            registry.member_lookup = Some(Arc::new(Website::new(client.clone(), base, token)));
+        }
     }
     if let (Some(from), Some(key)) = (from, key) {
         let resend = Resend::new(

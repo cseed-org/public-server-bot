@@ -10,6 +10,7 @@ impl Rig {
             direct_messages: world.clone(),
             channels: world.clone(),
             mail: world.clone(),
+            accounts: world.clone(),
             roles: world.clone(),
             nicknames: world.clone(),
             officers: world.clone(),

@@ -148,6 +148,10 @@ pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
         let signals = signals.clone();
         Arc::new(Watched { inner, signals }) as _
     });
+    registry.account_list = registry.account_list.take().map(|inner| {
+        let signals = signals.clone();
+        Arc::new(Watched { inner, signals }) as _
+    });
     registry.thread_alert = Some(thread_alert(signals.clone()));
     registry
         .features

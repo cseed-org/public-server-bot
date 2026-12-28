@@ -5,8 +5,8 @@ use public_server_bot::{
     features::officer_command,
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, InteractionReplies, MESSAGE_GONE, Mail,
-        Nicknames, NonceFor, OfficerNotices, Outbound, Outgoing, PRACTICE_MODE_ON, RoleAction,
-        RoleChange, RoleChanges, Senders, Sent, ServerMembers, nonce,
+        MemberAccount, Nicknames, NonceFor, OfficerNotices, Outbound, Outgoing, PRACTICE_MODE_ON,
+        RoleAction, RoleChange, RoleChanges, Senders, Sent, ServerMembers, nonce,
     },
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
@@ -51,6 +51,14 @@ fn mail() -> Mail {
     }
 }
 
+fn account() -> MemberAccount {
+    MemberAccount {
+        membership: "m-1".into(),
+        account: Id::new(PERSON),
+        username: "synthetic.name".into(),
+    }
+}
+
 async fn log_statuses(fakes: &Fakes) -> Vec<String> {
     fakes
         .context
@@ -83,6 +91,8 @@ async fn practice_mode_changes_nothing_outside() {
     let thread = outbound.open_thread(channel, Id::new(500), "name").await;
     assert_eq!(thread, Ok(None));
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Practice));
+    let saved = outbound.save_accounts(&[account()]).await;
+    assert_eq!(saved, Ok(Sent::Practice));
     assert_eq!(
         outbound.set_nickname(person, "Name").await,
         Ok(Sent::Practice)
@@ -115,6 +125,8 @@ async fn outside_practice_mode_everything_is_sent() {
         Ok(Sent::Yes)
     );
     assert_eq!(outbound.mail(&mail()).await, Ok(Sent::Yes));
+    let saved = outbound.save_accounts(&[account()]).await;
+    assert_eq!(saved, Ok(Sent::Yes));
     assert_eq!(outbound.set_nickname(person, "Name").await, Ok(Sent::Yes));
     assert_eq!(outbound.officer_notice(&note()).await, Ok(Sent::Yes));
     assert_eq!(outbound.change_role(CHANGE).await, Ok(Sent::Yes));
@@ -133,6 +145,7 @@ async fn outside_practice_mode_everything_is_sent() {
                 text: "text".into(),
                 idempotency_key: "key-1".into(),
             },
+            Effect::Accounts(vec![("m-1".into(), PERSON, "synthetic.name".into())]),
             Effect::Nickname(person, "Name".into()),
             Effect::OfficerNotice(note()),
             Effect::Role(CHANGE),
@@ -472,6 +485,7 @@ async fn practice_mode_stops_a_role_change_that_was_still_being_checked() {
         direct_messages: world.clone(),
         channels: world.clone(),
         mail: world.clone(),
+        accounts: world.clone(),
         roles: Arc::new(rest(&server)),
         nicknames: world.clone(),
         officers: world.clone(),

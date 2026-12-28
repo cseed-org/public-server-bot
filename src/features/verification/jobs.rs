@@ -1,5 +1,5 @@
 //! The background job: finds new people, sends invitations and reminders, and gives roles that
-//! are still owed.
+//! are still owed. It also sends members' accounts to the website.
 
 use super::{
     Verification, codes,
@@ -91,6 +91,10 @@ impl Verification {
             "a message could not be sent",
             self.next_message(context).await,
         );
+        report(
+            "Discord accounts will be sent to the website later",
+            self.send_links(context).await,
+        );
         tracing::debug!("a round of verification has ended");
     }
 
@@ -112,6 +116,7 @@ impl Verification {
                 .store
                 .call(move |db| people::note(db, &seen, now))
                 .await?;
+            self.link_again(&page, context).await?;
             if page.len() < PAGE {
                 return Ok(());
             }

@@ -7,7 +7,7 @@ use crate::{
     features::Context,
     health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
-    outbound::{Existing, Mail, MailSender, MemberLookup, Sent},
+    outbound::{AccountList, Existing, Mail, MailSender, MemberAccount, MemberLookup, Sent},
     store::Store,
 };
 use rusqlite::params;
@@ -32,6 +32,7 @@ pub enum Service {
     Membership,
     MembershipCheck,
     MemberName,
+    Accounts,
     Dashboard,
     MemberRole,
     BuilderRole,
@@ -43,7 +44,7 @@ pub enum Service {
 }
 
 impl Service {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Discord,
         Self::People,
         Self::Email,
@@ -51,6 +52,7 @@ impl Service {
         Self::Membership,
         Self::MembershipCheck,
         Self::MemberName,
+        Self::Accounts,
         Self::Dashboard,
         Self::MemberRole,
         Self::BuilderRole,
@@ -71,6 +73,7 @@ impl Service {
             Self::Membership => "The website's membership lookup",
             Self::MembershipCheck => "The website's check for lapsed memberships",
             Self::MemberName => "The website's name lookup",
+            Self::Accounts => "The website's list of Discord accounts",
             Self::Dashboard => "The officer dashboard",
             Self::MemberRole => "The Member role",
             Self::BuilderRole => "The Launchpad builder role",
@@ -193,6 +196,16 @@ impl MailSender for Watched<dyn MailSender> {
         Box::pin(async move {
             let result = self.inner.send(mail).await;
             self.signals.note(Service::Email, &result);
+            result
+        })
+    }
+}
+
+impl AccountList for Watched<dyn AccountList> {
+    fn save<'a>(&'a self, accounts: &'a [MemberAccount]) -> Boxed<'a, Result<(), SendError>> {
+        Box::pin(async move {
+            let result = self.inner.save(accounts).await;
+            self.signals.note(Service::Accounts, &result);
             result
         })
     }
