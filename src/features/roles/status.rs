@@ -2,7 +2,9 @@
 //! and no text, names or IDs.
 
 use super::{Roles, alerts::Service, dashboard::explain};
-use crate::{dashboard::NoAnswer, features::Context, health::PATIENCE, officer_channel::NotPrivate};
+use crate::{
+    dashboard::NoAnswer, features::Context, health::PATIENCE, officer_channel::NotPrivate,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use twilight_model::util::Timestamp;
