@@ -340,9 +340,9 @@ async fn a_much_shorter_member_list_needs_an_officers_word() {
     let question = notices.last().unwrap();
     let text = "People whose data would be deleted 30 days later, unless they are back by then: 6.";
     assert!(question.text.contains(text), "{}", question.text);
-    assert_eq!(buttons(question), ["roles:accept:server:1"]);
+    assert_eq!(buttons(question), rig.questions("server"));
 
-    rig.press(&officer("accept:server:1")).await.unwrap();
+    rig.accept("server", 1).await.unwrap();
     rig.later(60).await;
     assert_eq!(rig.counting().await.len(), 6);
     rig.tick().await;
@@ -878,7 +878,7 @@ async fn an_officers_yes_is_kept_while_discord_does_not_answer() {
         let (rig, members) = shorter_list(1..=6).await;
         rig.later(COMPARE_EVERY).await;
         rig.tick().await;
-        rig.press(&officer("accept:server:1")).await.unwrap();
+        rig.accept("server", 1).await.unwrap();
         members.one(Some(one));
         members.unsure(unsure);
         rig.later(60).await;
@@ -899,7 +899,7 @@ async fn an_officers_yes_to_a_wrong_list_starts_nothing() {
     members.one(None);
     rig.later(COMPARE_EVERY).await;
     rig.tick().await;
-    rig.press(&officer("accept:server:1")).await.unwrap();
+    rig.accept("server", 1).await.unwrap();
     rig.later(60).await;
     assert_eq!(rig.counting().await, []);
 }

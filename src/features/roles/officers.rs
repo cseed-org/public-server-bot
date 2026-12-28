@@ -5,7 +5,7 @@ use super::{
     alerts::Service,
     left, messages,
     review::{Outcome, service, try_change},
-    state::{self, Decision, Filed, Kind, List, Request},
+    state::{self, Decision, Filed, Kind, List, Press, Request},
 };
 use crate::{
     error::Failure,
@@ -13,6 +13,7 @@ use crate::{
     outbound::{Outgoing, RoleAction, RoleChange},
     store::NEEDS_REPAIR,
 };
+use rusqlite::Connection;
 use std::sync::PoisonError;
 use twilight_model::{
     application::interaction::{
@@ -24,6 +25,10 @@ use twilight_model::{
 
 pub const SUMMARY: &str = "roles-summary";
 pub const FORGET: &str = "roles-forget";
+
+/// How a help request ends if the owner has chosen another Member role since.
+const OTHER_ROLE: &str = "The Member role has changed since this request, so no role was given. Ask \
+                          them to request help again. Closed";
 
 /// A button's action, read from its `custom_id`. Treat it as something a stranger wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,12 +300,21 @@ impl Roles {
     ) -> Result<(), Failure> {
         let store = &context.store;
         let now = context.clock.now();
-        let claimed = state::claim(store, id, officer, now).await;
-        let Some(request) = told(press, claimed, context).await? else {
-            let answer =
-                messages::private_text("Another officer already handled this, or it was closed.");
-            context.interactions.respond(press, &answer).await?;
-            return Ok(());
+        let shown = press.message.as_ref().map(|message| message.id);
+        let claimed = state::claim(store, id, shown, officer, now).await;
+        let answer = match told(press, claimed, context).await? {
+            Press::Claimed(request) => Ok(request),
+            Press::UnknownMessage => Err(messages::private(messages::unknown_message(id))),
+            Press::Settled => Err(messages::private_text(
+                "Another officer already handled this, or it was closed.",
+            )),
+        };
+        let request = match answer {
+            Ok(request) => request,
+            Err(answer) => {
+                context.interactions.respond(press, &answer).await?;
+                return Ok(());
+            }
         };
         let later = messages::replace_later();
         if let Err(error) = context.interactions.respond(press, &later).await {
@@ -320,63 +334,43 @@ impl Roles {
                 },
             )),
         };
-        let changed = matches!(result, Ok((Decision::Yes, _)));
         let mut problem = None;
-        let message = match result {
+        let (saved, message) = match result {
             Ok((decision, outcome)) => {
                 let text = format!("**{outcome}** by <@{officer}>.");
-                let finished = state::finish(store, id, decision, now).await;
-                finished.map(|done| done.then(|| messages::settled(&request, &text)))
+                let saved = state::finish(store, id, decision, now).await;
+                (saved, messages::settled(&request, &text))
             }
             Err(error) => {
                 let text = problem.insert(format!("Not done: {error}."));
-                let released = state::release(store, id).await;
-                released.map(|done| done.then(|| messages::try_again(&request, text)))
+                let message = messages::try_again(&request, text);
+                (state::release(store, id).await, message)
             }
         };
-        let unsaved = match message {
-            Ok(Some(message)) => {
+        // A deletion takes the person out of this message, so no edit that names them may come after
+        // it. If the bot cannot check that, the message stays as it is: it may still be needed.
+        let _turn = self.edits.lock().await;
+        let exists = state::exists(store, id).await?;
+        let (message, result) = match saved {
+            // The person's data was deleted meanwhile, so do not name them again.
+            _ if !exists => {
+                let message = messages::redacted(id, touched);
                 context.interactions.edit(press, &message).await?;
+                if let Some(shown) = &press.message {
+                    state::redacted(store, shown.id).await?;
+                }
                 return Ok(());
             }
-            Ok(None) => None,
-            Err(error) => Some(error),
-        };
-        let forgotten = match (state::exists(store, id).await, unsaved) {
+            Ok(true) => (message, Ok(())),
             // Another officer took it over and settled it.
-            (Ok(true), None) => return Ok(()),
-            // The person's data was deleted meanwhile. Delete what this decision stored since, and
-            // do not name them again.
-            (Ok(false), _) => state::forget(store, request.person).await,
-            (_, Some(error)) => {
+            Ok(false) => return Ok(()),
+            Err(error) => {
                 let message = messages::not_saved(&request, officer, problem.as_deref(), touched);
-                context.interactions.edit(press, &message).await?;
-                return Err(error);
+                (message, Err(error))
             }
-            (Err(error), None) => {
-                let message = messages::not_checked(id);
-                context.interactions.edit(press, &message).await?;
-                return Err(error);
-            }
-        };
-        if let Err(error) = forgotten {
-            if let Some(shown) = &press.message {
-                self.delete_again().insert(shown.id);
-            }
-            let message = messages::delete_again(id, touched);
-            context.interactions.edit(press, &message).await?;
-            return Err(error);
-        }
-        let message = if changed {
-            messages::redacted_late(id)
-        } else {
-            messages::redacted(id)
         };
         context.interactions.edit(press, &message).await?;
-        if let Some(shown) = &press.message {
-            state::redacted(store, shown.id).await?;
-        }
-        Ok(())
+        result
     }
 
     /// Gives or takes the role, and sets `touched` if it may have changed. On an error, the request
@@ -397,16 +391,19 @@ impl Roles {
             action,
             reason,
         };
+        if request.kind == Kind::Help && request.role != self.settings.member {
+            return Ok((Decision::Closed, OTHER_ROLE));
+        }
         // The list is read once a day, so they may have renewed since.
         if request.kind == Kind::Review && self.is_back(request, context).await? {
             return Ok((Decision::Closed, "They are on the list again. Closed"));
         }
-        if !state::is_claimed(&context.store, request.id).await? {
-            return Ok((Decision::Closed, "Closed"));
-        }
-        match try_change(context, change, touched).await? {
+        let id = request.id;
+        let due = move |db: &Connection| state::is_claimed(db, id);
+        match try_change(context, change, due, touched).await? {
             Outcome::Changed => Ok((Decision::Yes, done)),
             Outcome::Already => Ok((Decision::Yes, "Nothing left to change. Closed")),
+            Outcome::NotDue => Ok((Decision::Closed, "Closed")),
             Outcome::Left => Ok((Decision::Closed, "They left the server. Closed")),
             Outcome::Practice => Err(Failure("practice mode is on")),
             Outcome::Screening => Err(Failure("they have not finished join screening")),
