@@ -232,7 +232,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             for status in [500, 403] {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut stream = crate::testing::local::accept(&listener).await;
                 let mut request = Vec::new();
                 while !request.ends_with(b"}") {
                     request.push(stream.read_u8().await.unwrap());

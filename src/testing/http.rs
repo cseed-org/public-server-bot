@@ -1,6 +1,6 @@
 //! A fake HTTP server. Give its `host` to `Rest`, or its `url` to a client from [`client`].
 
-use super::until;
+use super::{local, until};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -105,6 +105,9 @@ async fn answer(
     routes: Arc<Mutex<Vec<Route>>>,
     held: Held,
 ) {
+    if local::is_stray(&stream).await {
+        return;
+    }
     // The bot gives up a request when it stops.
     let Some(request) = read(&mut stream).await else {
         return;

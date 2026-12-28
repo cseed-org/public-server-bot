@@ -9,11 +9,17 @@ use public_server_bot::{
     },
     testing::{
         Effect, Fakes,
+        gateway::FakeGateway,
         http::{self, FakeHttp},
         payloads::{button, command, form, member},
+        within,
     },
 };
 use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+};
 use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::Id,
@@ -124,4 +130,40 @@ async fn the_http_server_records_requests() {
             .headers
             .contains("user-agent: public-server-bot/")
     );
+}
+
+/// Sends `HEAD /` to the server at `address`, asking for `host`.
+async fn head(address: &str, host: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Another program on this computer looks at every new port.
+async fn look_at(address: &str) {
+    drop(TcpStream::connect(address).await.unwrap());
+    let port = address.rsplit_once(':').unwrap().1;
+    head(address, &format!("localhost:{port}")).await;
+}
+
+#[tokio::test]
+async fn the_http_server_ignores_other_programs() {
+    let server = FakeHttp::start(vec![]).await;
+    look_at(&server.host).await;
+    let mut wrong = head(&server.host, &server.host).await;
+    within(wrong.read_to_end(&mut Vec::new())).await.unwrap();
+    let requests = server.requests();
+    let lines: Vec<_> = requests.iter().map(|request| &request.line).collect();
+    assert_eq!(lines, ["HEAD /"]);
+}
+
+#[tokio::test]
+#[should_panic(expected = "WrongHttpMethod")]
+async fn the_gateway_ignores_other_programs_but_no_wrong_request() {
+    let server = FakeGateway::start().await;
+    let address = server.url.strip_prefix("ws://").unwrap();
+    look_at(address).await;
+    let _wrong = head(address, address).await;
+    within(server.accept()).await;
 }

@@ -7,6 +7,7 @@
 pub mod app;
 pub mod gateway;
 pub mod http;
+pub mod local;
 pub mod payloads;
 pub mod privacy;
 

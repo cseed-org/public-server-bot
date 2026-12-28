@@ -22,7 +22,7 @@ The full-disk tests fill a small file system for real, and need its path in `SMA
 
 - No sleeps, and no dependence on speed. Move time with `FakeClock`. Wait for something to happen with `until` or `FakeHttp::wait_for`, which give up after 20 seconds.
 - Collect logs with `Logs::collect` or `TestApp`, never with `tracing::subscriber::set_default` alone: while tests run in parallel, that can miss lines, and a check for leaks would then pass wrongly.
-- Let the system choose ports.
+- Let the system choose ports. If a test listens on one by itself, take connections with `testing::local::accept`: other programs on the computer may look at every new port.
 - For each bug, add a test that fails without the fix.
 - Make sure an important test can fail: break the code on purpose once and watch it.
 - Never ignore or retry a test.
