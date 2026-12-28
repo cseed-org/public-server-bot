@@ -5,7 +5,7 @@ use super::{
     alerts::Service,
     left, messages,
     review::{Outcome, service, try_change},
-    state::{self, Decision, Filed, Kind, List, Request},
+    state::{self, Decision, Filed, Kind, List, Press, Request},
 };
 use crate::{
     error::Failure,
@@ -296,12 +296,21 @@ impl Roles {
     ) -> Result<(), Failure> {
         let store = &context.store;
         let now = context.clock.now();
-        let claimed = state::claim(store, id, officer, now).await;
-        let Some(request) = told(press, claimed, context).await? else {
-            let answer =
-                messages::private_text("Another officer already handled this, or it was closed.");
-            context.interactions.respond(press, &answer).await?;
-            return Ok(());
+        let shown = press.message.as_ref().map(|message| message.id);
+        let claimed = state::claim(store, id, shown, officer, now).await;
+        let answer = match told(press, claimed, context).await? {
+            Press::Claimed(request) => Ok(request),
+            Press::UnknownMessage => Err(messages::private(messages::unknown_message(id))),
+            Press::Settled => Err(messages::private_text(
+                "Another officer already handled this, or it was closed.",
+            )),
+        };
+        let request = match answer {
+            Ok(request) => request,
+            Err(answer) => {
+                context.interactions.respond(press, &answer).await?;
+                return Ok(());
+            }
         };
         let later = messages::replace_later();
         if let Err(error) = context.interactions.respond(press, &later).await {

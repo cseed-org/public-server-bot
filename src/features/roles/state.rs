@@ -274,7 +274,8 @@ pub async fn launchpad_has_people(store: &Store) -> Result<(), Failure> {
 }
 
 /// Asks officers whether a list that looks wrong is right. Returns the question's number, or
-/// `None` if an officer has just said yes to exactly this.
+/// `None` if an officer has just said yes to exactly this. A new number is at least the time, so
+/// that an old button does not fit a question of a later database.
 pub async fn question_list(
     store: &Store,
     list: List,
@@ -310,13 +311,14 @@ pub async fn question_list(
                     Some(_) => {}
                 }
             }
+            let question = now.max(question + 1);
             transaction.execute(
-                "UPDATE roles_lists SET question = question + 1, asked_total = ?2,
-                 asked_missing = ?3, confirmed_at = NULL WHERE name = ?1",
-                params![list.name(), shape.total, shape.missing],
+                "UPDATE roles_lists SET question = ?4, asked_total = ?2, asked_missing = ?3,
+                 confirmed_at = NULL WHERE name = ?1",
+                params![list.name(), shape.total, shape.missing, question],
             )?;
             transaction.commit()?;
-            Ok(Some(question + 1))
+            Ok(Some(question))
         })
         .await?;
     Ok(question)
@@ -434,33 +436,56 @@ pub async fn close_reviews(
     Ok(())
 }
 
+/// What an officer's press on a request comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// This officer decides it now.
+    Claimed(Request),
+    /// It is undecided, but the bot did not record the pressed message as the one about it. The
+    /// message may be from before the database was replaced, and about someone else.
+    UnknownMessage,
+    /// Someone else decides or decided it, or it is gone.
+    Settled,
+}
+
 /// Takes a request for one officer. Only one of several presses at the same time gets it.
 pub async fn claim(
     store: &Store,
     id: i64,
+    message: Option<Id<MessageMarker>>,
     officer: Id<UserMarker>,
     now: i64,
-) -> Result<Option<Request>, Failure> {
-    let claimed = store
+) -> Result<Press, Failure> {
+    let press = store
         .call(move |db| {
             let transaction = db.transaction()?;
-            let claimed = transaction
+            let shown: Option<Option<i64>> = transaction
                 .query_row(
-                    &format!(
-                    "UPDATE roles_requests SET status = 'claimed', officer_id = ?2, decided_at = ?3
-                     WHERE id = ?1
-                     AND (status = 'open' OR (status = 'claimed' AND decided_at <= ?3 - ?4))
-                     {RETURNING}"
-                ),
-                    params![id, stored(officer), now, CLAIM_SECONDS],
-                    request,
+                    "SELECT message_id FROM roles_requests WHERE id = ?1
+                     AND (status = 'open' OR (status = 'claimed' AND decided_at <= ?2))",
+                    [id, now - CLAIM_SECONDS],
+                    |row| row.get(0),
                 )
                 .optional()?;
+            let Some(shown) = shown else {
+                return Ok(Press::Settled);
+            };
+            if shown.is_none() || shown != message.map(stored) {
+                return Ok(Press::UnknownMessage);
+            }
+            let claimed = transaction.query_row(
+                &format!(
+                    "UPDATE roles_requests SET status = 'claimed', officer_id = ?2, decided_at = ?3
+                     WHERE id = ?1 {RETURNING}"
+                ),
+                params![id, stored(officer), now],
+                request,
+            )?;
             transaction.commit()?;
-            Ok(claimed)
+            Ok(Press::Claimed(claimed))
         })
         .await?;
-    Ok(claimed)
+    Ok(press)
 }
 
 /// Records the officer's decision. Returns `false` if the request was deleted meanwhile.

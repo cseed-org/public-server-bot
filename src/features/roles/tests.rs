@@ -9,12 +9,13 @@ use super::{
     messages,
     officers::Action,
     review::{sharp_drop, too_many},
-    state::{self, Decision, Kind, LogEntry},
+    state::{self, Decision, Kind, LogEntry, Press},
     *,
 };
 use crate::{
     clock::Clock as _,
     config::ConfigError,
+    features::parse_custom_id,
     officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
         AccountList, Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp,
@@ -125,10 +126,42 @@ impl Rig {
             .remove(&Id::new(id));
     }
 
+    /// A decision is pressed on the message about its request, unless the test chose another one.
     async fn press(&self, interaction: &Interaction) -> Result<(), Failure> {
-        self.roles
-            .interaction(interaction, &self.fakes.context)
-            .await
+        let mut press = interaction.clone();
+        let action = parse_custom_id(&press).and_then(|(_, action)| Action::parse(action));
+        if let Some(Action::Decide(request, _)) = action
+            && let Some(message) = &mut press.message
+            && message.id == Id::new(500)
+            && let Some(shown) = self.shown(request).await
+        {
+            message.id = shown;
+        }
+        self.roles.interaction(&press, &self.fakes.context).await
+    }
+
+    /// The message that the bot recorded for a request.
+    async fn shown(&self, request: i64) -> Option<Id<MessageMarker>> {
+        let query = "SELECT max(message_id) FROM roles_requests WHERE id = ?1";
+        let shown: Option<i64> = self
+            .sql(move |db| db.query_row(query, [request], |row| row.get(0)))
+            .await;
+        shown.map(|id| Id::new(id.cast_unsigned()))
+    }
+
+    /// The buttons of the questions about a list, each once, oldest first.
+    fn questions(&self, list: &str) -> Vec<String> {
+        let mut asked: Vec<_> = self.notices().iter().flat_map(buttons).collect();
+        asked.retain(|button| button.starts_with(&format!("roles:accept:{list}:")));
+        asked.dedup();
+        asked
+    }
+
+    /// An officer confirms a list, with the button of its first, second or later question.
+    async fn accept(&self, list: &str, question: usize) -> Result<(), Failure> {
+        let button = &self.questions(list)[question - 1];
+        let action = button.strip_prefix("roles:").unwrap();
+        self.press(&officer(action)).await
     }
 
     /// Links a person to a membership, as verification does.
@@ -495,7 +528,7 @@ async fn an_error_or_an_empty_list_reviews_nobody() {
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("The Launchpad list"), "{}", alert.text);
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
 
     let rig = rig.restart(500, json!({})).await;
     rig.next_day().await;
@@ -529,11 +562,12 @@ async fn a_much_shorter_list_needs_an_officers_word() {
     rig.next_day().await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
 
     assert!(alert.text.contains("up for review: 6"), "{}", alert.text);
 
-    let accept = "accept:launchpad:1";
+    let accept = buttons(&alert).remove(0);
+    let accept = accept.strip_prefix("roles:").unwrap();
     rig.press(&press_by(PERSON, &[], accept)).await.unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -610,7 +644,7 @@ async fn a_broken_membership_list_reviews_nobody() {
     rig.lapse("m-1");
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert_eq!(buttons(&alert), rig.questions("members"));
     // Many linked people are gone from a list of the usual length.
     for id in 1..=8 {
         rig.lapse(&format!("m-{id}"));
@@ -620,11 +654,11 @@ async fn a_broken_membership_list_reviews_nobody() {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 
     assert_eq!(rig.requests().await, [""; 0]);
     assert_eq!(rig.changes(), []);
-    rig.press(&officer("accept:members:2")).await.unwrap();
+    rig.accept("members", 2).await.unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await.len(), 8);
 }
@@ -776,20 +810,94 @@ async fn a_decision_cut_short_can_be_made_again() {
     let store = rig.fakes.context.store.clone();
     let claim = async |officer| {
         let now = rig.fakes.clock.now();
-        state::claim(&store, 1, Id::new(officer), now)
+        let shown = rig.shown(1).await;
+        state::claim(&store, 1, shown, Id::new(officer), now)
             .await
             .unwrap()
     };
-    assert!(claim(OFFICER).await.is_some());
+    assert!(matches!(claim(OFFICER).await, Press::Claimed(_)));
     // The bot stops here and starts again.
-    assert_eq!(claim(SECOND_OFFICER).await, None);
+    assert_eq!(claim(SECOND_OFFICER).await, Press::Settled);
     rig.fakes.clock.advance(5 * 60);
-    assert!(claim(SECOND_OFFICER).await.is_some());
+    assert!(matches!(claim(SECOND_OFFICER).await, Press::Claimed(_)));
     // A request that is settled cannot be claimed, however old it is.
     let now = rig.fakes.clock.now();
     state::finish(&store, 1, Decision::No, now).await.unwrap();
     rig.fakes.clock.advance(DAY);
-    assert_eq!(claim(OFFICER).await, None);
+    assert_eq!(claim(OFFICER).await, Press::Settled);
+}
+
+#[tokio::test]
+async fn approving_in_practice_mode_changes_nothing_and_keeps_the_request() {
+    let rig = waiting_help().await;
+    rig.fakes.context.outbound.practice_from_now_on();
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert!(rig.last_edit().text.contains("practice mode is on"));
+    assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+    assert_eq!(rig.changes(), []);
+}
+
+/// The database was replaced, so request 1 is about someone else than the old message with that
+/// number.
+#[tokio::test]
+async fn an_old_button_does_not_decide_a_new_request() {
+    for practice_mode in [false, true] {
+        let rig = Rig::with(Fakes::with_practice_mode(practice_mode), 200, builders([])).await;
+        rig.join(PERSON, &[]);
+        rig.press(&press_by(PERSON, &[], "help:asked"))
+            .await
+            .unwrap();
+        assert_eq!(rig.shown(1).await.is_none(), practice_mode);
+        for action in ["yes:1", "no:1"] {
+            let mut press = officer(action);
+            press.message.as_mut().unwrap().id = Id::new(12345);
+            rig.press(&press).await.unwrap();
+            let (_, text, private) = rig.last_response();
+            assert!(private && text.contains("Nothing was decided"), "{text}");
+            assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+        }
+        assert_eq!(rig.changes(), []);
+    }
+}
+
+#[tokio::test]
+async fn a_request_is_decided_only_once_its_message_is_recorded() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    let quirks = quirks(&mut rig, Fault::AnswerLost);
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
+    // Officers see the message, but the bot does not know which one it is.
+    rig.press(&officer("no:1")).await.unwrap();
+    assert!(rig.last_response().1.contains("try again in a few minutes"));
+    assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+    quirks.set(Fault::None);
+    rig.minutes(1).await;
+    rig.press(&officer("no:1")).await.unwrap();
+    assert_eq!(rig.requests().await, [format!("help {PERSON} no")]);
+}
+
+#[tokio::test]
+async fn an_old_button_does_not_confirm_a_list_in_a_new_database() {
+    let asked = async |later| {
+        let rig = Rig::new(builders(1..=10)).await;
+        rig.fakes.clock.advance(later);
+        rig.give(1..=10, BUILDER).await;
+        rig.list(builders(1..=4));
+        rig.next_day().await;
+        rig
+    };
+    let old = asked(0).await.questions("launchpad").remove(0);
+    let rig = asked(60).await;
+    let old = officer(old.strip_prefix("roles:").unwrap());
+    rig.press(&old).await.unwrap();
+    assert!(rig.last_response().1.contains("has changed since"));
+    rig.tick().await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    rig.accept("launchpad", 1).await.unwrap();
+    rig.tick().await;
+    assert_eq!(rig.requests().await.len(), 6);
 }
 
 // Asking for help.
@@ -875,9 +983,9 @@ async fn a_request_waits_until_officers_can_be_told() {
     assert!(text.contains(&expected), "{text}");
     assert!(text.contains("Help requests: 1"), "{text}");
 
-    // Approving during practice changes nothing and keeps the request.
+    // Officers were not shown the request, so no button decides it.
     rig.press(&officer("yes:1")).await.unwrap();
-    assert!(rig.last_edit().text.contains("practice mode is on"));
+    assert!(rig.last_response().1.contains("no record of this message"));
 
     // Practice mode ends, with the same database.
     let live = Fakes::new();
@@ -1146,10 +1254,9 @@ async fn deletion_during_a_decision_or_a_posting_leaves_no_name_behind() {
     let rig = waiting_help().await;
     let store = &rig.fakes.context.store;
     let now = rig.fakes.clock.now();
-    state::claim(store, 1, Id::new(OFFICER), now)
-        .await
-        .unwrap()
-        .unwrap();
+    let shown = rig.shown(1).await;
+    let claimed = state::claim(store, 1, shown, Id::new(OFFICER), now).await;
+    assert!(matches!(claimed, Ok(Press::Claimed(_))));
     state::forget(store, Id::new(PERSON)).await.unwrap();
     assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
     assert_eq!(state::release(store, 1).await, Ok(false));
@@ -2016,7 +2123,7 @@ async fn one_kind_that_disappears_reviews_nobody() {
         rig.list(list(0));
         rig.next_day().await;
         assert_eq!(rig.requests().await, [""; 0]);
-        rig.press(&officer("accept:launchpad:1")).await.unwrap();
+        rig.accept("launchpad", 1).await.unwrap();
         rig.tick().await;
         assert_eq!(rig.requests().await.len() as u64, people);
     }
@@ -2108,7 +2215,7 @@ async fn one_answer_covers_everything_wrong_with_a_list() {
         rig.lapse(&format!("m-{id}"));
     }
     rig.next_day().await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 8);
     // The officer said yes to that list only.
@@ -2118,7 +2225,7 @@ async fn one_answer_covers_everything_wrong_with_a_list() {
     rig.next_day().await;
     assert_eq!(rig.requests().await.len(), 8);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 }
 
 #[tokio::test]
@@ -2132,7 +2239,7 @@ async fn an_old_confirmation_does_nothing() {
     // The button of the first alert is still there, and the list is broken again.
     rig.list(builders(1..=5));
     for _ in 0..2 {
-        rig.press(&officer("accept:launchpad:1")).await.unwrap();
+        rig.accept("launchpad", 1).await.unwrap();
         let (_, text, private) = rig.last_response();
         assert!(private && text.contains("has changed since"), "{text}");
         rig.minutes(1).await;
@@ -2140,14 +2247,14 @@ async fn an_old_confirmation_does_nothing() {
     }
     // The press made the bot ask about the list as it is now.
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
     // If the list got worse before the press, that is another question.
     rig.list(builders(1..=2));
-    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.accept("launchpad", 2).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:3"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[2..]);
 }
 
 #[tokio::test]
@@ -2158,10 +2265,10 @@ async fn an_answer_right_after_a_restart_counts() {
     rig.next_day().await;
     // The list gets worse, and the officer presses before the bot has looked at anything.
     let rig = rig.restart(200, builders(1..=3)).await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.tick().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
 }
 
 #[tokio::test]
@@ -2621,7 +2728,9 @@ async fn a_decision_that_someone_else_settled_deletes_nothing() {
     rig.link(PERSON, "m-1", true).await;
     let store = &rig.fakes.context.store;
     let now = rig.fakes.clock.now();
-    state::claim(store, 1, Id::new(OFFICER), now).await.unwrap();
+    let shown = rig.shown(1).await;
+    let claimed = state::claim(store, 1, shown, Id::new(OFFICER), now).await;
+    assert!(matches!(claimed, Ok(Press::Claimed(_))));
     state::finish(store, 1, Decision::No, now).await.unwrap();
     assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
     assert_eq!(state::exists(store, 1).await, Ok(true));
@@ -2661,8 +2770,8 @@ async fn a_finished_cohort_can_be_settled() {
     assert_eq!(rig.requests().await, [""; 0], "not without an officer");
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("It is empty"), "{}", alert.text);
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 3);
     // The list is still empty, but an officer said that this is right.
@@ -2820,7 +2929,7 @@ async fn eight_missing() -> Rig {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert_eq!(buttons(&alert), rig.questions("members"));
     assert!(
         alert
             .text
@@ -2832,14 +2941,14 @@ async fn eight_missing() -> Rig {
 #[tokio::test]
 async fn a_confirmation_covers_only_the_people_it_was_about() {
     let rig = eight_missing().await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     // As many are missing, but others.
     rig.membership("m-8");
     rig.lapse("m-9");
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 }
 
 #[tokio::test]
@@ -2852,7 +2961,7 @@ async fn a_button_stays_good_while_the_same_people_are_missing() {
     }
     let rig = rig.restart(200, builders([])).await;
     rig.minutes(60).await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 8);
 
@@ -2861,7 +2970,7 @@ async fn a_button_stays_good_while_the_same_people_are_missing() {
     rig.membership("m-8");
     rig.lapse("m-9");
     rig.minutes(60).await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     assert!(rig.last_response().1.contains("has changed since"));
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -2873,15 +2982,14 @@ async fn a_confirmation_lasts_an_hour() {
     // The website is down for some minutes after the press.
     for (minutes, reviews) in [(30, 8), (59, 0), (90, 0)] {
         let rig = eight_missing().await;
-        rig.press(&officer("accept:members:1")).await.unwrap();
+        rig.accept("members", 1).await.unwrap();
         rig.fakes.world.fail_with(down);
         rig.minutes(minutes).await;
         rig.fakes.world.fail_with(None);
         rig.minutes(60).await;
         assert_eq!(rig.requests().await.len(), reviews, "after {minutes}");
-        let asked: Vec<_> = rig.notices().iter().flat_map(buttons).collect();
-        let again = asked.contains(&"roles:accept:members:2".to_owned());
-        assert_eq!(again, reviews == 0, "{asked:?}");
+        let asked = rig.questions("members");
+        assert_eq!(asked.len() > 1, reviews == 0, "{asked:?}");
     }
 }
 
@@ -2891,7 +2999,7 @@ async fn people_an_officer_confirmed_do_not_count_against_later_ones() {
     rig.give(1..=10, BUILDER).await;
     rig.list(builders(1..=4));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 6);
     // One more leaves while the six are undecided. That needs no second question.
@@ -2914,7 +3022,7 @@ async fn an_open_review_does_not_get_stuck_when_the_list_becomes_empty() {
     rig.next_day().await;
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes().len(), 2, "not before an officer confirms");
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes()[2..], [(1, BUILDER, RoleAction::Remove)]);
@@ -2932,7 +3040,7 @@ async fn a_yes_to_a_shorter_list_is_not_one_to_an_empty_list() {
     rig.give(1..=10, BUILDER).await;
     rig.list(builders(1..=4));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 6);
     rig.list(builders([]));
@@ -2954,7 +3062,7 @@ async fn a_much_shorter_membership_list_is_questioned_whoever_has_the_role() {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert_eq!(buttons(&alert), rig.questions("members"));
 }
 
 #[tokio::test]
@@ -2964,18 +3072,18 @@ async fn an_empty_list_is_questioned_while_confirmed_reviews_are_open() {
     rig.join(1, &[]);
     rig.list(builders([1]));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, ["review 2 open", "review 3 open"]);
     // A fault, and nobody new is missing.
     rig.list(builders([]));
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes().len(), 3, "nobody loses a role");
     // If it is right, one yes is enough.
-    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.accept("launchpad", 2).await.unwrap();
     rig.minutes(1).await;
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes()[3..], [(2, BUILDER, RoleAction::Remove)]);
@@ -2992,7 +3100,7 @@ async fn confirmed_empty_list() -> Rig {
     rig.give(1..=3, BUILDER).await;
     rig.list(builders([]));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 3);
     rig
@@ -3022,13 +3130,13 @@ async fn an_empty_list_is_not_trusted_after_the_list_was_back() {
 #[tokio::test]
 async fn a_confirmation_does_not_cover_a_shorter_list() {
     let rig = eight_missing().await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     // The same people are missing, and one who never linked an account.
     rig.lapse("m-100");
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 }
 
 /// Says that the officer channel is private, or why not.
@@ -3161,13 +3269,13 @@ async fn a_full_disk_is_never_taken_for_success() {
         missing: vec![],
     };
     let list = state::question_list(&store, List::Launchpad, shape, now).await;
-    assert_eq!(list.unwrap(), Some(1));
+    assert_eq!(list.unwrap(), Some(now));
 
     // Without room for the next change.
     state::clear_log(&store).await;
     disk.fill();
     state::next_unposted(&store, now).await.unwrap_err();
-    for action in ["yes:1", "no:1", "accept:launchpad:1"] {
+    for action in ["yes:1", "no:1", &format!("accept:launchpad:{now}")] {
         rig.press(&officer(action)).await.unwrap_err();
         let (_, text, private) = rig.last_response();
         assert_eq!((text.as_str(), private), (messages::FAILED, true));

@@ -392,6 +392,15 @@ pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
     text
 }
 
+/// Answers a press on a message that the bot did not record as the one about this open request.
+pub fn unknown_message(request: i64) -> Outgoing {
+    text(format!(
+        "Nothing was decided, because the bot has no record of this message. Look for a newer \
+         message about request {request}, and check who it is about. If there is none, try again \
+         in a few minutes."
+    ))
+}
+
 /// Replaces a question about a person whose data was deleted, some time later. By then the bot may
 /// no longer know whether the deletion was complete.
 pub fn taken_out(request: i64) -> Outgoing {
