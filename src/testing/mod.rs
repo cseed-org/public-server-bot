@@ -27,7 +27,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -293,7 +293,11 @@ impl MailSender for FakeWorld {
 }
 
 impl RoleChanges for FakeWorld {
-    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(
+        &'a self,
+        change: RoleChange,
+        _: &'a AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>> {
         self.record(Effect::Role(change))
     }
 

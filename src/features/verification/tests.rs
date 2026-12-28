@@ -209,7 +209,11 @@ impl MemberLookup for Broken {
 }
 
 impl crate::outbound::RoleChanges for Broken {
-    fn change(&self, _: crate::outbound::RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(
+        &'a self,
+        _: crate::outbound::RoleChange,
+        _: &'a std::sync::atomic::AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async { Err(self.0) })
     }
 
@@ -1120,10 +1124,15 @@ impl crate::outbound::ServerMembers for Meanwhile {
 }
 
 impl crate::outbound::RoleChanges for Meanwhile {
-    fn change(&self, change: crate::outbound::RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(
+        &'a self,
+        change: crate::outbound::RoleChange,
+        practice_mode: &'a std::sync::atomic::AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             self.reached(Moment::During).await;
-            crate::outbound::RoleChanges::change(&*self.world, change).await?;
+            let world = &*self.world;
+            crate::outbound::RoleChanges::change(world, change, practice_mode).await?;
             self.result
         })
     }

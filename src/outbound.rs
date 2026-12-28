@@ -129,11 +129,19 @@ pub trait MailSender: Send + Sync {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
 }
 
+/// Practice mode was turned on after the bot had started to send something, so nothing was sent.
+pub const PRACTICE_MODE_ON: SendError = SendError::Refused("practice mode is on");
+
 pub trait RoleChanges: Send + Sync {
     /// Why this role may not be given out, if so. It only reads, so practice mode uses it too.
     fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>>;
-    /// Must refuse to add a role that `check` refuses.
-    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>>;
+    /// Must refuse to add a role that `check` refuses. Checking can take a while, so it must read
+    /// `practice_mode` just before the change, and return [`PRACTICE_MODE_ON`] if it is on by then.
+    fn change<'a>(
+        &'a self,
+        change: RoleChange,
+        practice_mode: &'a AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>>;
 }
 
 pub trait Nicknames: Send + Sync {
@@ -355,7 +363,8 @@ impl Outbound {
         self.practice_mode.load(Ordering::SeqCst)
     }
 
-    /// Nothing goes out any more until the bot restarts.
+    /// Nothing new goes out any more until the bot restarts. What Discord or the email service is
+    /// being asked at this moment still does.
     pub fn practice_from_now_on(&self) {
         self.practice_mode.store(true, Ordering::SeqCst);
     }
@@ -396,11 +405,16 @@ impl Outbound {
         what: &'static str,
         send: impl FnOnce() -> Boxed<'a, Result<(), SendError>>,
     ) -> Result<Sent, SendError> {
-        if self.is_practicing() {
+        let sent = if self.is_practicing() {
+            Err(PRACTICE_MODE_ON)
+        } else {
+            send().await
+        };
+        if sent == Err(PRACTICE_MODE_ON) {
             tracing::info!("practice mode: would send {what}");
             return Ok(Sent::Practice);
         }
-        send().await.map(|()| Sent::Yes)
+        sent.map(|()| Sent::Yes)
     }
 
     pub async fn direct_message(
@@ -599,7 +613,10 @@ impl Outbound {
     ) -> Result<Sent, SendError> {
         self.rehearse(change).await;
         let result = self
-            .send("a role change", || self.senders.roles.change(change))
+            .send("a role change", || {
+                let roles = &self.senders.roles;
+                roles.change(change, &self.practice_mode)
+            })
             .await;
         *touched |= !matches!(result, Ok(Sent::Practice) | Err(SendError::Refused(_)));
         let status = match result {

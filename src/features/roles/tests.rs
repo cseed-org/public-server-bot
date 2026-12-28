@@ -30,7 +30,7 @@ use proptest::{
     test_runner::{Config, RngSeed},
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::AtomicBool};
 use tracing::Level;
 use twilight_model::{
     application::interaction::Interaction,
@@ -1575,7 +1575,11 @@ impl Quirks {
 }
 
 impl RoleChanges for Quirks {
-    fn change(&self, change: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(
+        &'a self,
+        change: RoleChange,
+        practice_mode: &'a AtomicBool,
+    ) -> Boxed<'a, Result<(), SendError>> {
         if self.has(Fault::RoleRefused) || self.has(Fault::PeopleRefused) {
             return Box::pin(async { Err(TOO_HIGH) });
         }
@@ -1587,16 +1591,16 @@ impl RoleChanges for Quirks {
                             VALUES (0, 3, 801, 'add', 'synthetic', 'started')";
                 let added = self.store.call(move |db| db.execute(next, [])).await;
                 assert_eq!(added.unwrap(), 1);
-                self.world.change(change).await
+                self.world.change(change, practice_mode).await
             });
         }
         if self.has(Fault::AnswerLost) {
             return Box::pin(async move {
-                self.world.change(change).await?;
+                self.world.change(change, practice_mode).await?;
                 Err(SendError::Temporary("Discord could not be reached"))
             });
         }
-        self.world.change(change)
+        self.world.change(change, practice_mode)
     }
 
     fn check(&self, role: Id<RoleMarker>) -> Boxed<'_, Result<(), SendError>> {
@@ -2818,7 +2822,7 @@ impl SmallDisk {
 }
 
 impl RoleChanges for SmallDisk {
-    fn change(&self, _: RoleChange) -> Boxed<'_, Result<(), SendError>> {
+    fn change<'a>(&'a self, _: RoleChange, _: &'a AtomicBool) -> Boxed<'a, Result<(), SendError>> {
         self.fill();
         Box::pin(async { Ok(()) })
     }
