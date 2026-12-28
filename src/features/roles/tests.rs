@@ -869,13 +869,18 @@ async fn a_request_is_decided_only_once_its_message_is_recorded() {
         .await
         .unwrap();
     // Officers see the message, but the bot does not know which one it is.
-    rig.press(&officer("no:1")).await.unwrap();
-    assert!(rig.last_response().1.contains("posts it again by itself"));
+    let (_, posted) = *quirks.nonces.lock().unwrap().values().next().unwrap();
+    let mut press = officer("no:1");
+    press.message.as_mut().unwrap().id = posted;
+    rig.press(&press).await.unwrap();
+    assert!(rig.last_response().1.contains("try again later"));
     assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+    // The next try learns that, and posts no second message.
     quirks.set(Fault::None);
     rig.minutes(1).await;
-    rig.press(&officer("no:1")).await.unwrap();
+    rig.press(&press).await.unwrap();
     assert_eq!(rig.requests().await, [format!("help {PERSON} no")]);
+    assert_eq!(rig.notices_with("Help request 1"), 1);
 }
 
 #[tokio::test]

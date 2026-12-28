@@ -399,9 +399,9 @@ pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
 /// Answers a press on a message that the bot did not record as the one about this open request.
 pub fn unknown_message(request: i64) -> Outgoing {
     text(format!(
-        "Nothing was decided, because the bot has no record of this message. Check who it is \
-         about, and look for a newer message about request {request}: if it is missing, the bot \
-         posts it again by itself."
+        "Nothing was decided, because the bot has no record of this message. Check who request \
+         {request} is about, and use the newest message about it. If this is the only one, try \
+         again later."
     ))
 }
 
