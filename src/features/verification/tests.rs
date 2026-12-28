@@ -1046,6 +1046,23 @@ async fn many_wrong_codes_alert_the_officers_once() {
     let alerted = bot.code(PERSON, wrong(&code)).await;
     assert!(notices(&alerted)[0].contains("guessing"));
     assert!(notices(&bot.code(PERSON, wrong(&code)).await).is_empty());
+    // Nor again a few hours later.
+    bot.fakes.clock.advance(5 * 60 * 60);
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert!(notices(&bot.code(PERSON, wrong(&code)).await).is_empty());
+}
+
+/// Or the alert would come again and again, and nobody would look any more.
+#[tokio::test]
+async fn wrong_codes_of_earlier_days_raise_no_alert() {
+    let bot = Bot::new();
+    bot.run(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+         INSERT INTO verification_failures (at, discord_id) SELECT 1800000000 - 86400, 1 FROM n",
+    )
+    .await;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert!(notices(&bot.code(PERSON, wrong(&code)).await).is_empty());
 }
 
 #[tokio::test]
@@ -2085,6 +2102,37 @@ async fn a_reminder_comes_once_and_only_if_asked_for() {
     let asked = bot.act(by(401, button("verification:remind", false))).await;
     assert_eq!(answer(&asked).text, texts.reminder_used);
     assert_eq!(bot.days(10).await, []);
+}
+
+/// They must not get the invitation a second time instead.
+#[tokio::test]
+async fn a_reminder_waits_for_join_screening_too() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    bot.act(by(401, press("remind"))).await;
+    // They left and came back meanwhile, and the bot missed the events.
+    let mut pending = newcomer(401, 60);
+    pending.pending = true;
+    bot.fakes.world.join(pending);
+    assert_eq!(bot.days(4).await, []);
+    bot.fakes.world.join(newcomer(401, 60));
+    bot.send(updated(&newcomer(401, 60))).await.0.unwrap();
+    let reminder = vec![(401, vec!["verification:start".to_owned()])];
+    assert_eq!(bot.days(1).await, reminder);
+}
+
+/// PRIVACY.md says so. Here the event about leaving was lost.
+#[tokio::test]
+async fn leaving_ends_a_reminder() {
+    let mut bot = Bot::new();
+    bot.invited(401).await;
+    bot.act(by(401, press("remind"))).await;
+    let gone = Id::new(401);
+    bot.fakes.world.members.lock().unwrap().remove(&gone);
+    assert_eq!(bot.days(4).await, []);
+    bot.fakes.world.join(newcomer(401, 5 * DAY));
+    bot.send(joined(&newcomer(401, 5 * DAY))).await.0.unwrap();
+    assert_eq!(bot.days(1).await, []);
 }
 
 #[tokio::test]

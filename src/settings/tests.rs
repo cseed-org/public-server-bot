@@ -631,6 +631,19 @@ async fn turning_practice_mode_on_does_not_wait_for_the_rest() {
     }
 }
 
+/// Or the bot would restart again and again for as long as it is on.
+#[tokio::test]
+async fn practice_mode_that_is_on_already_needs_no_restart() {
+    let rig = Rig::new(OFF).await;
+    rig.save(1, json!({"practiceMode": true}));
+    assert!(rig.follower().await.check().await);
+    let mut restarted = rig.follower().await;
+    for _ in 0..3 {
+        assert!(!restarted.check().await);
+    }
+    assert!(practice(&restarted));
+}
+
 #[tokio::test]
 async fn practice_mode_goes_off_again_only_with_an_accepted_revision() {
     let rig = Rig::new(OFF).await;

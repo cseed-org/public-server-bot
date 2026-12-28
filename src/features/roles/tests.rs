@@ -403,7 +403,29 @@ async fn an_unusable_answer_from_the_dashboard_is_an_error() {
     assert!(matches!(error, SendError::Temporary(_)));
 }
 
+/// It arrives in several parts.
+#[tokio::test]
+async fn a_long_list_from_the_dashboard_is_read_whole() {
+    let (roles, _server) = roles(200, builders(1..=2000)).await;
+    assert_eq!(roles.dashboard.launchpad().await.unwrap().len(), 2000);
+}
+
 // Removal reviews.
+
+/// Each one asks the dashboard and the website about everyone.
+#[tokio::test]
+async fn the_daily_reviews_do_not_run_every_minute() {
+    let rig = Rig::new(builders([1])).await;
+    rig.join(1, &[BUILDER]);
+    rig.tick().await;
+    let asked = || rig.server.matching("launchpad-roles").len();
+    let first = asked();
+    rig.minutes(9).await;
+    assert_eq!(asked(), first);
+    // Once for the review, and once to give roles.
+    rig.next_day().await;
+    assert_eq!(asked(), first + 2);
+}
 
 #[tokio::test]
 async fn a_role_that_the_bot_did_not_give_is_never_reviewed() {
@@ -2426,6 +2448,7 @@ async fn officers_are_not_told_to_delete_someone_if_the_bot_cannot_check() {
     rig.press(&officer("no:1")).await.unwrap_err();
     assert_eq!(rig.last_edit(), messages::not_checked(1));
     let text = messages::not_checked(1).text;
+    assert!(text.contains("could not check what happened to request 1"));
     for advice in ["delete", "forget"] {
         assert!(!text.contains(advice), "{text}");
     }
