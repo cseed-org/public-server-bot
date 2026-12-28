@@ -248,24 +248,13 @@ impl Feature for Verification {
         Box::pin(async move {
             match incoming {
                 Incoming::Interaction(interaction) => self.interaction(&interaction, context).await,
-                Incoming::MemberJoined(joined) => {
-                    let seen = Seen::new(&joined.member, self.0.member_role);
-                    self.note(seen, context).await
-                }
+                Incoming::MemberJoined(joined) => self.note(&joined.member, true, context).await,
                 Incoming::MemberUpdated(updated) => {
-                    let seen = Seen {
-                        id: updated.user.id,
-                        joined_at: updated.joined_at.map(|at| at.as_secs()),
-                        pending: updated.pending,
-                        bot: updated.user.bot,
-                        has_role: updated.roles.contains(&self.0.member_role),
-                    };
-                    match (seen.has_role, seen.pending) {
-                        // Even if officers take it again soon.
-                        (true, _) => self.note(seen, context).await,
-                        (false, false) => self.screened(seen.id, context).await,
-                        (false, true) => Ok(()),
+                    let has_role = updated.roles.contains(&self.0.member_role);
+                    if updated.pending && !has_role {
+                        return Ok(());
                     }
+                    self.updated(updated.user.id, has_role, context).await
                 }
                 Incoming::MemberLeft(member) => {
                     let id = member.user.id;
@@ -291,17 +280,33 @@ impl Feature for Verification {
 }
 
 impl Verification {
-    async fn note(&self, seen: Seen, context: &Context) -> Result<(), Failure> {
+    async fn note(
+        &self,
+        member: &twilight_model::guild::Member,
+        joined: bool,
+        context: &Context,
+    ) -> Result<(), Failure> {
+        let seen = Seen::new(member, self.0.member_role);
         let now = context.clock.now();
-        let noted = context.store.call(move |db| people::note(db, &[seen], now));
+        let noted = context
+            .store
+            .call(move |db| people::note(db, &[seen], joined, now));
         Ok(noted.await?)
     }
 
-    /// Most updates are about people who were contacted long ago, so look that up before asking
-    /// Discord for the whole member.
-    async fn screened(&self, who: codes::Person, context: &Context) -> Result<(), Failure> {
+    /// Someone finished join screening or has the Member role. Most updates are about people who
+    /// were contacted long ago, so look that up before asking Discord for the whole member.
+    async fn updated(
+        &self,
+        who: codes::Person,
+        has_role: bool,
+        context: &Context,
+    ) -> Result<(), Failure> {
         let now = context.clock.now();
         let waiting = context.store.call(move |db| {
+            if has_role {
+                questions::has_role(db, who)?;
+            }
             people::role_soon(db, who, now)?;
             people::is_waiting(db, who)
         });
@@ -309,10 +314,7 @@ impl Verification {
             return Ok(());
         }
         match context.members.fetch(who).await? {
-            Some(member) => {
-                self.note(Seen::new(&member, self.0.member_role), context)
-                    .await
-            }
+            Some(member) => self.note(&member, false, context).await,
             None => Ok(()),
         }
     }

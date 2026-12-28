@@ -17,8 +17,7 @@ The bot's database holds no names, no email addresses and no messages. Every row
 | Once you verify, or once the website says that your account belongs to a membership: the ID of that membership, and when | To know that you are a member, and that one membership has one account | Until deletion |
 | Each role the bot gives or takes away: the role, the time and the reason | So that officers can check the bot | Until deletion |
 | A role the bot still owes you: when it tries next | So that you get it even if Discord was down | Until you have it, or leave the server |
-| That the bot still has to ask the website about you, since when, and why: you joined, or you had the Member role when the bot lost its database. In the second case, also whether the bot linked you again | So that you get your role, or the bot learns your membership again, even if the website was down | Until the website has answered, you have the Member role, or you leave the server. After a lost database, until it has answered about everyone, or you leave |
-| When you joined the server, if that was after the bot last checked the whole member list | So that each return gives you the role back only once | Until the next check, normally within about 6 hours, or until deletion |
+| That the bot still has to ask the website about you, since when, and why: you joined, or you had the Member role when the bot lost its database. In the second case, also whether the bot linked you again | So that you get your role, or the bot learns your membership again, even if the website was down | Until the website has answered, you have the Member role, or you leave the server, but at most a day. After a lost database, until it has answered about everyone, or you leave |
 | Requests to officers about you: the role, which help button you pressed, and which officer decided | So that officers can answer | Until deletion |
 | That you entered the right code for a membership linked to another account | So that officers can help you | 30 days, or until you leave the server |
 | A notice about that to officers, if it cannot be sent at once: also the other account's Discord ID | So that officers still get it | Until it is sent, for 30 days, or until you leave the server |
@@ -56,7 +55,7 @@ The bot answers only in channels that the officer dashboard's owners or whoever 
 ## Who else gets some of it
 
 - **The cseed website** already has the membership list.
-  - When you join the server and the bot does not know your membership, it sends your Discord ID to the website, to learn whether it belongs to one. If it does, and the bot has no other account for that membership, you get the Member role, and the bot stores the membership again, also if officers had deleted it. The website does not store the question.
+  - When you join the server and the bot does not know your membership, it sends your Discord ID to the website, to learn whether it belongs to one. If it does, and neither the website nor the bot has another account for that membership, you get the Member role, and the bot stores the membership again, also if officers had deleted it. The website does not store the question.
   - When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing.
   - For **Use my cseed name**, it sends your membership ID, gets back your name, and sets that as your nickname.
   - It regularly sends linked memberships' IDs, to learn which still exist.

@@ -293,7 +293,25 @@ async fn a_question_survives_a_restart() {
 }
 
 #[tokio::test]
-async fn whoever_joined_while_the_bot_was_off_gets_the_role() {
+async fn a_question_ends_after_a_day() {
+    let mut bot = Bot::started().await;
+    bot.stored(401, "m-1");
+    bot.silence(NEVER);
+    bot.joins(newcomer(401, 60)).await;
+    bot.round().await;
+    bot.after(DAY - 60).await;
+    let open = "SELECT count(*) FROM verification_questions";
+    assert_eq!(bot.number(open).await, 1);
+    bot.after(60).await;
+    assert_eq!(bot.number(open).await, 0);
+    bot.answer_again();
+    bot.days(2).await;
+    assert_eq!(bot.asked(), [[0; 0]; 0]);
+}
+
+/// The list of members cannot say whether officers took the role.
+#[tokio::test]
+async fn whoever_joined_while_the_bot_was_off_verifies_again() {
     let mut bot = Bot::started().await;
     bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
     bot.stored(402, "m-2");
@@ -301,85 +319,30 @@ async fn whoever_joined_while_the_bot_was_off_gets_the_role() {
         bot.fakes.world.join(newcomer(who, 60));
     }
     bot.restart();
-    let effects = bot.round().await;
-    assert_eq!((roles_given(&effects), messages(&effects)), (2, vec![]));
+    let sent = bot.days(1).await;
+    assert_eq!(sent, [invite(401), invite(402)].concat());
+    assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
+    assert_eq!(bot.asked(), [[0; 0]; 0]);
 }
 
-/// Also when officers' deletion of their data took the invitation along.
 #[tokio::test]
-async fn whoever_was_met_long_ago_and_returned_while_the_bot_was_off_gets_the_role() {
-    let mut bot = Bot::new();
-    bot.invited(401).await;
-    bot.stored(401, "m-1");
-    bot.send(left(401)).await.0.unwrap();
-    bot.forget(401).await;
-    bot.days(40).await;
-    bot.fakes.clock.advance(60);
-    bot.fakes.world.join(newcomer(401, 40 * DAY + 90));
-    bot.restart();
-    assert_eq!(roles_given(&bot.round().await), 1);
-}
-
-/// It is not known whether officers took their role.
-#[tokio::test]
-async fn whoever_returned_before_this_version_gets_nothing() {
-    let mut bot = Bot::new();
-    bot.run(
-        "INSERT INTO verification_marks VALUES ('first_start', 1799000000);
-         INSERT INTO members VALUES (401, 'm-1', 1799000000);",
-    )
-    .await;
+async fn an_old_event_gives_no_role() {
+    let mut bot = Bot::started().await;
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
     bot.stored(402, "m-2");
+    bot.fakes.clock.advance(60 * 60);
     for who in [401, 402] {
-        bot.fakes.world.join(newcomer(who, -60));
+        bot.joins(newcomer(who, 60)).await;
     }
-    bot.days(2).await;
-    bot.restart();
     bot.days(2).await;
     assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
     assert_eq!(bot.asked(), [[0; 0]; 0]);
 }
 
-/// The fake world does not change the member, so everyone here looks as if officers took it.
 #[tokio::test]
 async fn a_role_that_officers_took_is_not_given_back() {
     let mut bot = Bot::started().await;
-    bot.run("INSERT INTO members VALUES (402, 'm-2', 0)").await;
-    bot.stored(403, "m-3");
-    for who in [402, 403] {
-        bot.joins(newcomer(who, 60)).await;
-    }
-    assert_eq!(roles_given(&bot.round().await), 2);
-    // Discord repeats an event, and the list of members is read again.
-    for who in [402, 403] {
-        bot.send(joined(&newcomer(who, 60))).await.0.unwrap();
-    }
-    bot.restart();
-    bot.days(2).await;
-    for who in [402, 403] {
-        bot.send(joined(&newcomer(who, 60))).await.0.unwrap();
-    }
-    bot.days(2).await;
-    assert_eq!(roles_given(&bot.fakes.world.effects()), 2);
-}
-
-impl Bot {
-    /// Officers give someone the role and take it again.
-    async fn officers_change_their_mind(&self, member: &Member) {
-        let mut verified = member.clone();
-        verified.roles.push(Id::new(MEMBER_ROLE));
-        for member in [&verified, member] {
-            self.fakes.world.join(member.clone());
-            self.send(updated(member)).await.0.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn nor_is_one_that_officers_gave_and_took_before_the_bot_could_give_it() {
-    let mut bot = Bot::started().await;
-    bot.run("INSERT INTO members VALUES (401, 'm-1', 0), (403, 'm-3', 0)")
-        .await;
+    bot.run("INSERT INTO members VALUES (401, 'm-1', 0)").await;
     bot.stored(402, "m-2");
     bot.silence(BROKEN);
     // The first is in join screening, and the website does not answer about the second.
@@ -388,36 +351,18 @@ async fn nor_is_one_that_officers_gave_and_took_before_the_bot_could_give_it() {
     bot.joins(pending.clone()).await;
     bot.joins(newcomer(402, 60)).await;
     bot.round().await;
-    bot.officers_change_their_mind(&pending).await;
+    for member in [pending, newcomer(402, 60)] {
+        let mut verified = member.clone();
+        verified.roles.push(Id::new(MEMBER_ROLE));
+        bot.send(updated(&verified)).await.0.unwrap();
+        bot.send(updated(&member)).await.0.unwrap();
+    }
     bot.fakes.world.join(newcomer(401, 60));
-    bot.officers_change_their_mind(&newcomer(402, 60)).await;
-    // The bot missed that the third one joined.
-    bot.officers_change_their_mind(&newcomer(403, 60)).await;
     bot.answer_again();
     bot.minutes(5).await;
     bot.restart();
     bot.days(2).await;
     assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
-}
-
-#[tokio::test]
-async fn an_old_event_does_nothing_after_a_deletion_but_a_return_does() {
-    let mut bot = Bot::started().await;
-    bot.stored(401, "m-1");
-    bot.joins(newcomer(401, 60)).await;
-    assert_eq!(roles_given(&bot.round().await), 1);
-    bot.forget(401).await;
-    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
-    assert_eq!(roles_given(&bot.minutes(5).await), 0);
-    bot.restart();
-    bot.days(2).await;
-    assert_eq!(roles_given(&bot.fakes.world.effects()), 1);
-    assert_eq!(bot.number(HOLDERS).await, 0);
-
-    bot.send(left(401)).await.0.unwrap();
-    bot.fakes.clock.advance(60);
-    bot.joins(newcomer(401, 2 * DAY + 400)).await;
-    assert_eq!(roles_given(&bot.round().await), 1);
 }
 
 // ---- A start with an empty database ----

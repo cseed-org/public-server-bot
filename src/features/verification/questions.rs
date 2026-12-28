@@ -21,9 +21,6 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 /// The mark of a new database, until everyone with the Member role is in `verification_questions`.
 pub(super) const LINKS_TO_READ: &str = "links_to_read";
 
-/// The mark of when the last complete check of the member list began, or this version first started.
-pub(super) const MEMBERS_CHECKED: &str = "members_checked";
-
 /// The website accepts this many accounts in one question, and 30 questions a minute. There is one
 /// in each round.
 const BATCH: i64 = 100;
@@ -33,6 +30,10 @@ const RETRY: i64 = 2 * 60;
 const REFUSED_RETRY: i64 = 6 * 60 * 60;
 /// How long an invitation waits for an answer.
 const HOLD: i64 = 10 * 60;
+/// How long the website is asked about someone who joined.
+const GIVE_UP: i64 = 24 * 60 * 60;
+/// A join longer ago than this is an old event.
+const JUST_JOINED: i64 = 60 * 60;
 
 /// When to ask next. A restart asks at once.
 #[derive(Debug, Default)]
@@ -49,65 +50,28 @@ impl Asking {
     }
 }
 
-/// Handles someone in the server. Without the Member role, they are owed it if they joined since
-/// the last complete check of the member list and are linked; if they are not, the website is asked.
-/// Each join counts once, and not if they have had the role since: then officers took it.
-/// `met` says that the bot sees them for the first time.
-pub(super) fn saw(tx: &Transaction<'_>, who: &Seen, met: bool, now: i64) -> rusqlite::Result<()> {
-    if who.bot {
+/// Handles someone without the Member role whose join Discord just reported. If they are linked,
+/// they are owed the role; otherwise the website is asked.
+pub(super) fn joined(tx: &Transaction<'_>, who: &Seen, now: i64) -> rusqlite::Result<()> {
+    if who.joined_at.is_none_or(|at| at <= now - JUST_JOINED) {
         return Ok(());
     }
     let id = sql(who.id);
-    let joined = tx.execute(
-        "INSERT INTO verification_joins (discord_id, joined_at)
-         SELECT ?1, ?2 FROM verification_marks WHERE name = ?3 AND at < ?2
-         ON CONFLICT (discord_id) DO UPDATE SET joined_at = excluded.joined_at
-         WHERE joined_at < excluded.joined_at",
-        params![id, who.joined_at, MEMBERS_CHECKED],
-    )?;
-    if who.has_role {
-        for statement in [
-            "DELETE FROM verification_questions WHERE discord_id = ?1 AND had_role = 0",
-            "DELETE FROM verification_roles_due WHERE discord_id = ?1",
-        ] {
-            tx.execute(statement, [id])?;
-        }
-        if met && people::is_marked(tx, LINKS_TO_READ)? {
-            tx.execute(
-                "INSERT OR IGNORE INTO verification_questions (discord_id, had_role, since)
-                 VALUES (?1, 1, ?2)",
-                [id, now],
-            )?;
-        }
-    } else if joined > 0 && people::is_linked(tx, who.id)? {
-        owe_role(tx, id, now)?;
-    } else if joined > 0 {
-        tx.execute(
-            "INSERT INTO verification_questions (discord_id, had_role, since) VALUES (?1, 0, ?2)
-             ON CONFLICT (discord_id) DO UPDATE SET had_role = 0, since = ?2, found = NULL",
-            [id, now],
-        )?;
+    if people::is_linked(tx, who.id)? {
+        return owe_role(tx, id, now);
     }
-    Ok(())
-}
-
-/// Records that the whole member list was read, starting at this time.
-pub(super) fn checked(db: &mut Connection, start: i64) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
-    people::unmark(&tx, LINKS_TO_READ)?;
-    people::mark(&tx, MEMBERS_CHECKED, 0, start)?;
     tx.execute(
-        "DELETE FROM verification_joins WHERE joined_at <= ?1",
-        [start],
+        "INSERT OR IGNORE INTO verification_questions (discord_id, had_role, since)
+         VALUES (?1, 0, ?2)",
+        [id, now],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 /// The background job gives it. Until they have it, no invitation goes out.
 fn owe_role(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO verification_roles_due (discord_id, due_at) VALUES (?1, ?2)
-         ON CONFLICT (discord_id) DO NOTHING",
+        "INSERT OR IGNORE INTO verification_roles_due (discord_id, due_at) VALUES (?1, ?2)",
         [id, now],
     )?;
     tx.execute(
@@ -118,9 +82,34 @@ fn owe_role(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Someone was seen with the Member role, so the bot owes them none, even if officers take it.
+pub(super) fn has_role(db: &Connection, who: Person) -> rusqlite::Result<()> {
+    for statement in [
+        "DELETE FROM verification_questions WHERE discord_id = ?1 AND had_role = 0",
+        "DELETE FROM verification_roles_due WHERE discord_id = ?1",
+    ] {
+        db.execute(statement, [sql(who)])?;
+    }
+    Ok(())
+}
+
+/// Notes someone with the Member role whom the bot sees for the first time, if the database is new.
+pub(super) fn read_back(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO verification_questions (discord_id, had_role, since)
+         SELECT ?1, 1, ?2 FROM verification_marks WHERE name = ?3",
+        params![id, now, LINKS_TO_READ],
+    )?;
+    Ok(())
+}
+
 fn unanswered(db: &mut Connection, now: i64) -> rusqlite::Result<Vec<Person>> {
     let tx = db.transaction()?;
     finish_reading_back(&tx, now)?;
+    tx.execute(
+        "DELETE FROM verification_questions WHERE had_role = 0 AND since <= ?1",
+        [now - GIVE_UP],
+    )?;
     let people = tx
         .prepare(
             "SELECT discord_id FROM verification_questions WHERE found IS NULL
@@ -206,11 +195,8 @@ impl Verification {
         context: &Context,
     ) -> Result<(), Failure> {
         let now = context.clock.now();
-        if now < rounds.asking.next {
-            return Ok(());
-        }
         let asked = context.store.call(move |db| unanswered(db, now)).await?;
-        if asked.is_empty() {
+        if asked.is_empty() || now < rounds.asking.next {
             return Ok(());
         }
         let links = context.member_lookup.linked(&asked).await;

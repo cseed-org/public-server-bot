@@ -22,11 +22,11 @@ One membership belongs to one Discord account. A right code for a membership tha
 **A member who leaves the server and returns gets the Member role again**, without a code or an invitation, however long they were away, if the bot or the website still knows their account.
 
 - The bot looks in its own database, which forgets people 30 days after they leave, and then asks the website whether the account is [on a member card](#accounts-on-the-member-card). The website knows only accounts that the bot sent it.
-- Each return counts once, if the bot sees it or finds it at its next check of the member list: at each start and every 6 hours.
+- If the bot was off when someone returned, they verify again.
 - The role comes within about a minute, or after Discord's join screening.
-- If the website does not answer, the bot asks again every 2 minutes, and the invitation waits up to 10 minutes. If the website refuses, the invitation goes out at once, and the bot asks again after 6 hours or a restart. The role still comes once there is an answer, unless officers gave it meanwhile.
-- An account whose membership is linked to another one gets nothing by itself, and neither does one whose member has two accounts on the website. They get the usual invitation.
-- A role that officers took from someone who stayed in the server is not given back. If that person leaves and returns, it is. The bot cannot know what officers gave and took while it was off.
+- If the website does not answer, the bot asks again every 2 minutes, and the invitation waits up to 10 minutes. If the website refuses, the invitation goes out at once, and the bot asks again after 6 hours or a restart. It stops after a day, or when officers give the role. Until then, the role still comes once there is an answer.
+- An account whose membership is linked to another one gets nothing by itself, and neither does one whose member has two accounts on the website. They have to verify, or ask officers. Only someone whom the bot meets for the first time gets [an invitation](#invitations).
+- A role that officers took from someone who stayed in the server is not given back. If that person leaves and returns, it is.
 
 ## Limits
 

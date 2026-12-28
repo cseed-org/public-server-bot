@@ -4,7 +4,7 @@
 use super::{
     Verification, codes,
     people::{self, Due, Ended, Kind, Seen},
-    questions::{self, Asking},
+    questions::{Asking, LINKS_TO_READ},
     ui,
 };
 use crate::{
@@ -106,7 +106,6 @@ impl Verification {
 
     /// Finds people who joined, or finished join screening, without the bot noticing.
     async fn check_members(&self, context: &Context) -> Result<(), Failure> {
-        let start = context.clock.now();
         let mut after = None;
         loop {
             let page = context.members.page(after).await?;
@@ -121,7 +120,7 @@ impl Verification {
             let now = context.clock.now();
             context
                 .store
-                .call(move |db| people::note(db, &seen, now))
+                .call(move |db| people::note(db, &seen, false, now))
                 .await?;
             self.link_again(&page, context).await?;
             if page.len() < PAGE {
@@ -130,8 +129,8 @@ impl Verification {
         }
         // The bot itself is a member, so an empty list is a mistake.
         if after.is_some() {
-            let checked = context.store.call(move |db| questions::checked(db, start));
-            checked.await?;
+            let all_noted = |db: &mut _| people::unmark(db, LINKS_TO_READ);
+            context.store.call(all_noted).await?;
         }
         Ok(())
     }
@@ -203,7 +202,7 @@ impl Verification {
                 return Ok(Ended::Postponed);
             }
         };
-        if Seen::new(&member, self.0.member_role).skip() {
+        if Seen::new(&member, self.0.member_role).skip {
             return Ok(Ended::Unneeded);
         }
         if member.pending {
