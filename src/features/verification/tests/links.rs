@@ -240,6 +240,12 @@ async fn an_account_that_officers_deleted_meanwhile_is_not_sent() {
             .any(|effect| matches!(effect, Effect::Accounts(_))),
         "{effects:?}"
     );
+    // Nor with the regular check, and they cannot verify again while they have the role.
+    bot.rename(PERSON, "user-400");
+    bot.fakes.clock.advance(6 * 60 * 60);
+    assert_eq!(saved(&bot.round().await), NOBODY);
+    let again = bot.email(PERSON, EMAIL).await;
+    assert_eq!(answer(&again).text, bot.feature.0.texts.already_verified);
 }
 
 #[tokio::test]

@@ -2702,6 +2702,7 @@ async fn a_deletion_names_what_stays() {
         answer.contains("messages about second accounts"),
         "{answer}"
     );
+    assert!(answer.contains("on their member card, it stays"), "{answer}");
     assert!(answer.contains(&format!("<#{CHANNEL}>")), "{answer}");
     assert!(!answer.contains("this channel"), "{answer}");
 }

@@ -60,7 +60,7 @@ Your roles. Everyone in the server can see that you have the Member role or a La
 
 Ask any officer, or write to questions@cseed.co. You don't have to give a reason. An officer can then delete everything in the table above that is about you.
 
-**This does not take your Discord account off your membership.** Your Discord ID and username stay there, and officers still see them. At the moment, officers can only take them off by removing you as a member. If you want that, ask any officer or write to the same address, and say that you mean your membership too. Afterwards, both can still be in the dashboard for up to 30 days, in case the removal was a mistake, in its backups until those are deleted, and in files that officers exported before.
+**This does not take your Discord account off your membership.** Your Discord ID and username stay there, and officers still see them. If you want those deleted too, say so when you ask. They are then taken off without ending your membership, and you keep your Member role. If you verify again later, they come back. The dashboard can still show them until it copies the memberships again, normally within a day. They also stay in backups until those are deleted, and in files that officers exported before.
 
 This remains afterwards, and also when the bot deletes your data because you left:
 
