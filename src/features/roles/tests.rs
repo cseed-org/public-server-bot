@@ -3038,10 +3038,10 @@ async fn nothing_is_lost_while_notices_are_held_back() {
 struct SmallDisk(tempfile::TempDir);
 
 impl SmallDisk {
-    /// `None` without `SMALL_DISK`, which names a small file system. See `docs/testing.md`.
-    fn new() -> Option<Self> {
-        let place = std::env::var_os("SMALL_DISK")?;
-        Some(Self(tempfile::tempdir_in(place).unwrap()))
+    fn new() -> Self {
+        let place = std::env::var_os("SMALL_DISK");
+        let place = place.expect("Set SMALL_DISK to a small file system: see docs/development.md");
+        Self(tempfile::tempdir_in(place).unwrap())
     }
 
     fn fill(&self) {
@@ -3090,10 +3090,9 @@ impl RoleChanges for SmallDisk {
 }
 
 #[tokio::test]
+#[ignore = "needs SMALL_DISK, see docs/development.md"]
 async fn a_full_disk_is_never_taken_for_success() {
-    let Some(disk) = SmallDisk::new().map(Arc::new) else {
-        return;
-    };
+    let disk = Arc::new(SmallDisk::new());
     let mut rig = Rig::new(builders([])).await;
     disk.hold(&mut rig);
     let store = rig.fakes.context.store.clone();

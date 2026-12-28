@@ -11,7 +11,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-/// Numbered by position. Add to the end and never edit an old one.
+/// Numbered by position. Add to the end and never edit an old one: the test
+/// `migrations_never_change` has the hash of each.
 const BASE: &[&str] = &[include_str!("../migrations/0001_base.sql")];
 
 /// Marks the file as this bot's: "cbot".
@@ -625,6 +626,83 @@ mod tests {
                 assert_eq!(schema(&updated), new, "{name} after {count}");
             }
         }
+    }
+
+    /// Every migration: its owner, its number and the SHA-256 of its file with LF line endings.
+    const PINNED: &[&str] = &[
+        "base 1 783b3baa2cc36c8eb5e596b4da1ec9c216a322a3cf0159496028ac0ee2a27e4e",
+        "verification 1 c3b65683a1679b53ee392fcc40581518d13880e4686a674fab0c67ee48861ac1",
+        "verification 2 cc1ba63393b6a1f6fd13d5a83d98aa276f832bb5c0d103a670aa1b306d247415",
+        "verification 3 db0418d56a80f9e143e5588087fcf719986a371a3159fc0b5986ec952b843a82",
+        "roles 1 2c3e389cc14c954e374fa7d04b7e91e3ffe3d4f393fcbbf3ba737c695d2ac129",
+        "roles 2 bfcfca4621d56ae5e12da533690f2e3faa211df6bad48c103e896abcfbdbeb63",
+        "mentions 1 69c21f067c8657a43bffa22f8cad6e83ef7493e6a18e2e7ed374b5ae4c336d77",
+        "mentions 2 024a44e03979d243efa77365b3a86dce1245ef3b5ef13dc760f00c7847d0fa67",
+        "settings 1 8ff91cd403e707edda2b0f70abbd9dedeef2f3e360d03cba27f52dfbcb9f0430",
+    ];
+
+    /// What is wrong with the migrations, and what to do about it. Empty if all is well.
+    fn unlike_pinned(sets: Migrations<'_>, pinned: &[&str]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut names = Vec::new();
+        for (owner, migrations) in sets {
+            for (number, migration) in (1..).zip(*migrations) {
+                // A checkout on Windows can have CRLF.
+                let text = migration.replace("\r\n", "\n");
+                let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+                let digest: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                let name = format!("{owner} {number} ");
+                match pinned.iter().find(|pin| pin.starts_with(&name)) {
+                    None => problems.push(format!(
+                        "{name}is new. Add this line to PINNED in src/store.rs:\n    \
+                         \"{name}{digest}\","
+                    )),
+                    Some(pin) if **pin != format!("{name}{digest}") => problems.push(format!(
+                        "{name}was changed. Never edit a migration that is on main: databases \
+                         that already have it never run it again. Undo the change, leave PINNED \
+                         alone, and add a new migration. Only if this one is not on main yet, \
+                         remove its line from PINNED and run this test again."
+                    )),
+                    Some(_) => {}
+                }
+                names.push(name);
+            }
+        }
+        for pin in pinned {
+            if !names.iter().any(|name| pin.starts_with(name)) {
+                problems.push(format!(
+                    "{pin} is gone. Never remove a migration that is on main: databases that \
+                     already have it would be refused. Put it back."
+                ));
+            }
+        }
+        problems
+    }
+
+    /// A database runs each migration once, so it would never notice a change to an old one.
+    #[test]
+    fn migrations_never_change() {
+        let sets = [&[("base", BASE)], features::MIGRATIONS].concat();
+        let problems = unlike_pinned(&sets, PINNED);
+        assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn a_changed_new_or_missing_migration_is_noticed() {
+        // The SHA-256 of "SELECT 1;\nSELECT 2;\n".
+        let pinned = ["one 1 82efb67f3010c6eb7ead02e4f6d9550633dbc1407f99aa487468e7b2567aebbc"];
+        let problems = |migrations: &[&str]| unlike_pinned(&[("one", migrations)], &pinned);
+        assert!(problems(&["SELECT 1;\nSELECT 2;\n"]).is_empty());
+        assert!(problems(&["SELECT 1;\r\nSELECT 2;\r\n"]).is_empty());
+
+        let only = |migrations: &[&str], text: &str| {
+            let problems = problems(migrations);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains(text), "{problems:?}");
+        };
+        only(&["SELECT 1;\nSELECT 3;\n"], "was changed");
+        only(&["SELECT 1;\nSELECT 2;\n", "SELECT 3"], "one 2 is new");
+        only(&[], "is gone");
     }
 
     #[test]

@@ -36,6 +36,8 @@ use twilight_model::{
     },
 };
 
+pub(crate) use messages::{FAILED, private_text};
+
 pub const NAME: &str = "roles";
 
 pub const MIGRATIONS: &[&str] = &[

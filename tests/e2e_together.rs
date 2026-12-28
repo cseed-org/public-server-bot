@@ -193,11 +193,15 @@ async fn notice(app: &TestApp, texts: &[&str]) {
 
 /// Waits for an answer that contains `text`.
 async fn told(app: &TestApp, text: &str) {
+    until(|| was_told(app, text)).await;
+}
+
+fn was_told(app: &TestApp, text: &str) -> bool {
     let contains = |line| {
         let answers = app.discord.matching(line);
         answers.iter().any(|answer| answer.body.contains(text))
     };
-    until(|| contains(ANSWER_LINE) || contains("/callback")).await;
+    contains(ANSWER_LINE) || contains("/callback")
 }
 
 /// The person has the Member role from now on.
@@ -398,6 +402,8 @@ async fn a_second_account_waits_for_a_private_channel_and_can_be_deleted() {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
+            // Otherwise the next run could hide that this one never sent it.
+            assert_eq!(notices(&app, &told), 1);
             app.restart().await;
             until(|| app.is_healthy()).await;
             app.stop().await;
@@ -720,4 +726,36 @@ async fn both_features_finish_when_the_bot_stops() {
     };
     let nonces: std::collections::BTreeSet<String> = shown.iter().map(nonce).collect();
     assert_eq!(nonces.len(), 1, "{nonces:?}");
+}
+
+/// The website does not answer, and one person presses more often than there is room for.
+#[tokio::test]
+async fn others_are_answered_while_one_person_waits_for_the_website() {
+    let services = Services::start().await;
+    let mut app = TestApp::start(services.setup()).await;
+    let code = services.code(&mut app, PERSON, 1).await;
+    app.event("INTERACTION_CREATE", form("code", &code)).await;
+    told(&app, "Welcome to cseed").await;
+    let _held = services.website.hold("/member-name").await;
+    for _ in 0..20 {
+        let press = button_json("verification:nickname", true);
+        app.event("INTERACTION_CREATE", press).await;
+    }
+    services.website.wait_for("/member-name", 16).await;
+
+    let forms = |app: &TestApp| {
+        let answers = app.discord.matching("/callback");
+        answers.iter().filter(|a| body(a)["type"] == 9).count()
+    };
+    assert_eq!(forms(&app), 0);
+    let verify = button_json("verification:start", true);
+    app.event("INTERACTION_CREATE", by(OTHER, verify)).await;
+    until(|| forms(&app) == 1).await;
+    let command = by_officer(command_json("roles-summary"));
+    app.event("INTERACTION_CREATE", command).await;
+    told(&app, "The last 24 hours").await;
+    told(&app, "Something went wrong. Please try again").await;
+    // The website still has not answered any of them.
+    assert!(!was_told(&app, "I don't have a name for you"));
+    assert!(!was_told(&app, "something isn't working on my side"));
 }
