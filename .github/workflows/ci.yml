@@ -87,6 +87,8 @@ jobs:
           sudo mkdir /mnt/small
           sudo mount -t tmpfs -o size=1m,mode=1777 tmpfs /mnt/small
       - run: cargo test --locked
+      - name: Run the full-disk test
+        run: cargo test --locked --lib -- --ignored
         env:
           SMALL_DISK: /mnt/small
 
@@ -118,10 +120,15 @@ jobs:
         run: |
           sudo mkdir /mnt/small
           sudo mount -t tmpfs -o size=1m,mode=1777 tmpfs /mnt/small
-      # The fakes in src/testing do not count towards the 85%.
-      - run: cargo llvm-cov --locked --ignore-filename-regex 'src/testing/' --fail-under-lines 85
+      # The cache can hold results of an earlier run.
+      - run: cargo llvm-cov clean --workspace
+      - run: cargo llvm-cov --locked --no-report
+      - name: Run the full-disk test
+        run: cargo llvm-cov --locked --no-report --lib -- --ignored
         env:
           SMALL_DISK: /mnt/small
+      # Of both runs. The fakes in src/testing do not count towards the 85%.
+      - run: cargo llvm-cov report --ignore-filename-regex 'src/testing/' --fail-under-lines 85
 
   image:
     name: image (${{ matrix.arch }})

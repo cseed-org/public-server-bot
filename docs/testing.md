@@ -14,9 +14,10 @@ Every test runs offline with synthetic values. None needs a secret, or contacts 
 | Real dashboard | `tests/real_dashboard.rs` | The bot does what an owner saves in the real dashboard server, and reports it there | `scripts/real-dashboard.sh <dashboard checkout>` |
 | Test strength | `.github/workflows/mutants.yml` | Tests fail when the code is broken on purpose | Weekly, or **Run workflow** on GitHub. The report fails and says INCOMPLETE if any part did not finish |
 
-`cargo test --locked` runs everything except the last three. Without the address of a real dashboard, `tests/real_dashboard.rs` passes without checking anything.
+`cargo test --locked` runs everything except the last three. Two tests need something from outside, so it shows them as `ignored`, and they fail if you run them without it. GitHub runs both on every pull request:
 
-The full-disk tests fill a small file system for real, and need its path in `SMALL_DISK`. GitHub sets it. Without it they pass without checking anything. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`.
+- The real dashboard's test needs the address of one. `scripts/real-dashboard.sh` starts one and runs the test.
+- The full-disk test fills a small file system for real, and needs its path in `SMALL_DISK`. Run it with `cargo test --lib -- --ignored`. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`.
 
 ## Rules
 
