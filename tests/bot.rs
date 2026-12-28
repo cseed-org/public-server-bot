@@ -57,6 +57,17 @@ fn an_unusable_database_stops_the_start() {
     assert!(!text.contains(TOKEN), "{text}");
 }
 
+#[test]
+fn the_privacy_check_does_not_start_without_settings() {
+    let output = Command::new(env!("CARGO_BIN_EXE_privacy_check"))
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = stderr(&output);
+    assert!(text.contains("PRIVACY_CHECK_TEST_SERVER"), "{text}");
+}
+
 /// Tells this test program to crash instead of testing, after one program's own start.
 const CRASH: &str = "TEST_CRASH_AFTER";
 

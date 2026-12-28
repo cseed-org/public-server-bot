@@ -631,6 +631,12 @@ fn log_role_change(db: &Connection, change: RoleChange, at: i64) -> rusqlite::Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_tls_implementation_is_picked() {
+        install_tls();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
     #[tokio::test]
     async fn plain_http_is_refused_before_connecting() {
         let request = client().unwrap().get("http://127.0.0.1:9/").send();

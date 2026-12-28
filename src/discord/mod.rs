@@ -2,6 +2,8 @@
 
 mod dispatch;
 mod identify;
+#[cfg(test)]
+pub(crate) use identify::LONGEST_WAIT as LONGEST_SIGN_IN_WAIT;
 pub mod rest;
 
 use crate::{
@@ -60,7 +62,8 @@ const EVENTS: EventTypeFlags = EventTypeFlags::READY
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The bot is unhealthy once the database has not answered for this many health intervals.
+/// The bot is unhealthy once more health checks than this have passed without an answer from the
+/// database. Checks are counted, not time: if the whole bot stood still, that is one late check.
 const DATABASE_PATIENCE: u32 = 3;
 
 /// Whether a person @mentioned the bot itself, in `guild`.
@@ -297,10 +300,11 @@ pub async fn run(
     };
     let store = context.store.clone();
     // A long job, such as a backup, can keep the database busy. The loop never waits for the
-    // answer, and only notes when one last came.
+    // answer, and only counts the health checks since one last came.
     let checking = check_database(&store, gateway.health_interval);
     tokio::pin!(checking);
-    let mut answered = (None, Instant::now());
+    let mut answer = None;
+    let mut unanswered = 0;
     let mut problem = None;
     let officer_channel = context.outbound.officer_channel().cloned();
     let officer_channel = officer_channel.as_deref();
@@ -325,12 +329,14 @@ pub async fn run(
             () = dispatcher.task_ended() => break Err(GatewayError::TaskEnded),
             _ = tick.tick() => {
                 ticked = true;
+                unanswered += 1;
                 if heard.elapsed() >= gateway.silence_limit {
                     break Err(GatewayError::Silent);
                 }
             }
-            answer = &mut checking => {
-                answered = (answer, Instant::now());
+            latest = &mut checking => {
+                answer = latest;
+                unanswered = 0;
                 checking.set(check_database(&store, gateway.health_interval));
             }
             () = &mut watching => watching.set(check_officer_channel(officer_channel)),
@@ -373,9 +379,8 @@ pub async fn run(
         {
             channel.note_connection(connected);
         }
-        let patience = gateway.health_interval * DATABASE_PATIENCE;
-        let late = (answered.1.elapsed() >= patience).then_some("it does not answer");
-        let now_problem = late.or(answered.0);
+        let late = (unanswered > DATABASE_PATIENCE).then_some("it does not answer");
+        let now_problem = late.or(answer);
         if now_problem != problem {
             problem = now_problem;
             match problem {

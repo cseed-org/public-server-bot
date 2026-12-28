@@ -182,6 +182,22 @@ fn decide_press(db: &mut Connection, press: i64, person: i64, now: i64) -> rusql
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Fakes;
+
+    #[tokio::test]
+    async fn a_button_press_counts_until_it_is_a_day_old() {
+        let fakes = Fakes::new();
+        let store = &fakes.context.store;
+        let press = async || {
+            let claim = claim_press(store, Id::new(10), Id::new(1), 1000);
+            claim.await.unwrap()
+        };
+        assert_eq!(press().await, Claim::Answer);
+        forget(store, 1000 + DAY - 1).await.unwrap();
+        assert_eq!(press().await, Claim::Repeated);
+        forget(store, 1000 + DAY).await.unwrap();
+        assert_eq!(press().await, Claim::Answer);
+    }
 
     #[test]
     fn whom_the_bot_pointed_to_help_is_forgotten_after_an_hour() {

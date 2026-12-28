@@ -290,6 +290,10 @@ async fn failures_say_whether_to_try_again() {
         notify(401, error(0)).await,
         SendError::Refused("Discord refused the bot's token")
     );
+    let SendError::Refused(unknown) = notify(404, error(10_003)).await else {
+        panic!("trying again would not help");
+    };
+    assert!(unknown.contains("does not know"), "{unknown}");
     let nowhere = Rest::new(&TOKEN.into(), Id::new(GUILD), None, Some("127.0.0.1:9"));
     assert!(matches!(
         nowhere.notify(&note(), None).await,
@@ -299,6 +303,20 @@ async fn failures_say_whether_to_try_again() {
         nowhere.fetch(Id::new(1)).await,
         Err(SendError::Temporary(_))
     ));
+}
+
+/// After Discord refuses the token once, the library stops sending and gives its own error.
+#[tokio::test]
+async fn a_refused_token_stays_the_reason() {
+    let server = FakeHttp::start(vec![("/channels/", 401, error(0))]).await;
+    let rest = rest(&server);
+    for _ in 0..2 {
+        assert_eq!(
+            rest.notify(&note(), None).await,
+            Err(SendError::Refused("Discord refused the bot's token"))
+        );
+    }
+    assert_eq!(server.matching("/channels/").len(), 1);
 }
 
 const BOT_ROLE: u64 = 810;
