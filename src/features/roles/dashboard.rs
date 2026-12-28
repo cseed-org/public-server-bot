@@ -8,7 +8,7 @@ use crate::{
 };
 use rustls::{SupportedCipherSuite, crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384};
 use secrecy::ExposeSecret as _;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use twilight_model::id::{Id, marker::UserMarker};
 
 const PATH: &str = "/api/bot/launchpad-roles";
@@ -27,7 +27,7 @@ pub enum Kind {
 pub type LaunchpadList = BTreeSet<(Id<UserMarker>, Kind)>;
 
 /// What a missing answer means for the Launchpad roles.
-const fn explain(problem: NoAnswer) -> SendError {
+pub(super) const fn explain(problem: NoAnswer) -> SendError {
     match problem {
         NoAnswer::Unreachable => SendError::Temporary("the dashboard could not be reached"),
         NoAnswer::Refused => SendError::Refused(
@@ -44,7 +44,9 @@ const fn explain(problem: NoAnswer) -> SendError {
              who created it may no longer give it",
         ),
         NoAnswer::SignIn => SendError::Refused("Cloudflare Access refused the bot's credentials"),
-        NoAnswer::Failed => SendError::Temporary("the dashboard reported an error"),
+        NoAnswer::Invalid | NoAnswer::Failed => {
+            SendError::Temporary("the dashboard reported an error")
+        }
         NoAnswer::Unreadable => UNREADABLE,
     }
 }
@@ -63,26 +65,26 @@ impl Dashboard {
         Ok(hash.as_ref().to_vec())
     }
 
-    /// All of the list or an error, never a part of it: a missing person may lose a role.
+    /// All builders and mentors or an error, never a part of them: a missing person may lose a
+    /// role. Kinds and fields that this bot does not know are left out.
     pub async fn launchpad(&self) -> Result<LaunchpadList, SendError> {
         let body = self.get(PATH, LIST_BYTES).await.map_err(explain)?;
         // {"roles": [{"discordId": "…", "kind": "builder"}]}
-        let mut body: HashMap<String, Vec<HashMap<String, String>>> =
-            serde_json::from_value(body).map_err(|_| UNREADABLE)?;
-        body.remove("roles")
-            .ok_or(UNREADABLE)?
-            .iter()
-            .map(|entry| person(entry).ok_or(UNREADABLE))
-            .collect()
+        let entries = body["roles"].as_array().ok_or(UNREADABLE)?;
+        let mut list = LaunchpadList::new();
+        for entry in entries {
+            let kind = match entry["kind"].as_str().ok_or(UNREADABLE)? {
+                "builder" => Kind::Builder,
+                "mentor" => Kind::Mentor,
+                _ => continue,
+            };
+            let id = entry["discordId"].as_str().and_then(|id| id.parse().ok());
+            list.insert((id.ok_or(UNREADABLE)?, kind));
+        }
+        // Otherwise it would look as if everyone had left.
+        if list.is_empty() && !entries.is_empty() {
+            return Err(UNREADABLE);
+        }
+        Ok(list)
     }
-}
-
-fn person(entry: &HashMap<String, String>) -> Option<(Id<UserMarker>, Kind)> {
-    let id = entry.get("discordId")?.parse().ok()?;
-    let kind = match entry.get("kind")?.as_str() {
-        "builder" => Kind::Builder,
-        "mentor" => Kind::Mentor,
-        _ => return None,
-    };
-    Some((id, kind))
 }
