@@ -10,7 +10,7 @@ use super::{
     messages, nonce,
     review::{count, read_members, sharp_drop},
     state::{
-        self, CHANGE_SECONDS, CLAIM_SECONDS, Forgotten, List, MET, Shape, UNSURE, stored,
+        self, CHANGE_SECONDS, CLAIM_SECONDS, Forgotten, List, MET, Shape, stored,
         tables_about_people,
     },
 };
@@ -199,15 +199,14 @@ async fn due(store: &Store, now: i64) -> Result<BTreeSet<Person>, Failure> {
 }
 
 /// The same deletion as an officer's. It does nothing, and returns `None`, if the person came back
-/// meanwhile, or while a role change or an officer's decision about them is being carried out. It
-/// notes the requests that officers have to look for.
+/// meanwhile, or while a role change or an officer's decision about them is being carried out.
 pub async fn forget_left(
     store: &Store,
     person: Person,
     now: i64,
 ) -> Result<Option<Forgotten>, Failure> {
     state::forget_if(store, person, move |db| {
-        let is_due = db.query_row(
+        db.query_row(
             "SELECT EXISTS (SELECT 1 FROM roles_left WHERE discord_id = ?1 AND left_at <= ?2)
              AND NOT EXISTS (SELECT 1 FROM role_log WHERE discord_id = ?1 AND status = 'started'
                  AND at > ?3)
@@ -220,12 +219,7 @@ pub async fn forget_left(
                 now - CLAIM_SECONDS
             ],
             |row| row.get(0),
-        )?;
-        if is_due {
-            let note = "INSERT OR IGNORE INTO roles_left_unsure (request_id)";
-            db.execute(&format!("{note} {UNSURE}"), [stored(person)])?;
-        }
-        Ok(is_due)
+        )
     })
     .await
 }
@@ -250,7 +244,8 @@ async fn unsure(store: &Store) -> Result<Vec<i64>, Failure> {
     Ok(requests)
 }
 
-async fn told(store: &Store, requests: Vec<i64>) -> Result<(), Failure> {
+/// Officers know that they have to look for these requests.
+pub async fn told(store: &Store, requests: Vec<i64>) -> Result<(), Failure> {
     store
         .call(move |db| {
             let transaction = db.transaction()?;
@@ -495,10 +490,12 @@ impl Roles {
         Ok(())
     }
 
-    /// An officer who deletes someone is told in the answer which messages may still name them. Here
-    /// nobody waits for an answer, so officers get a notice, but only if there are such messages.
-    /// It is kept until it is sent.
+    /// An officer who deletes someone is told in the answer which messages may still name them.
+    /// Officers get this notice if that answer failed, or if the bot deleted someone by itself, but
+    /// only if there are such messages. It is kept until it is sent.
     pub(super) async fn tell_unsure(&self, context: &Context) -> Result<(), Failure> {
+        // An officer who is being told right now needs no notice.
+        let _turn = self.deletions.lock().await;
         let requests = unsure(&context.store).await?;
         let Some(&last) = requests.last() else {
             return Ok(());
