@@ -61,6 +61,8 @@ use website::{Accounts, Website};
 
 pub const NAME: &str = "verification";
 
+const ANSWER_LIMIT: usize = 64 * 1024;
+
 pub const MIGRATIONS: &[&str] = &[
     include_str!("0001_verification.sql"),
     include_str!("0002_used_up.sql"),
