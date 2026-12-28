@@ -17,7 +17,7 @@ use crate::{
     config::Reader,
     error::{Failure, SendError},
     officer_channel::{Audience, HELD_BACK},
-    outbound::{NonceFor, Sent, nonce},
+    outbound::{NOT_SENT, NonceFor, Sent, nonce},
 };
 use alerts::{Alerts, Service, Signals, Watched};
 use dashboard::Dashboard;
@@ -220,12 +220,13 @@ struct Roles {
     /// Held while deleted people are taken out of messages, so that officers hear only once about
     /// what they have to delete by hand.
     deletions: tokio::sync::Mutex<()>,
+    /// Held while one message is changed, by a decision or to take a deleted person out, so that a
+    /// decision never puts a name back. Taken after `deletions`, and for one message at a time:
+    /// officers wait for it.
+    edits: tokio::sync::Mutex<()>,
     /// Questions to officers whether to delete someone's data that were answered with a press. The
     /// IDs are of messages, not people.
     pressed: Mutex<BTreeSet<Id<MessageMarker>>>,
-    /// Questions about deleted people that now tell officers to delete the data again. That text
-    /// must stay.
-    delete_again: Mutex<BTreeSet<Id<MessageMarker>>>,
 }
 
 /// Launchpad roles that the bot does not try to give again before this time: Discord refused, or
@@ -332,19 +333,13 @@ impl Roles {
             waiting: Mutex::default(),
             left_trouble: Mutex::default(),
             deletions: tokio::sync::Mutex::default(),
+            edits: tokio::sync::Mutex::default(),
             pressed: Mutex::default(),
-            delete_again: Mutex::default(),
         }
     }
 
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn delete_again(&self) -> MutexGuard<'_, BTreeSet<Id<MessageMarker>>> {
-        self.delete_again
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Forgets what the bot remembers about this person outside the database.
@@ -459,8 +454,8 @@ impl Roles {
                     };
                     state::mark_posted(store, posted, now).await?;
                 }
-                // It was not even tried, so the next try need not wait.
-                Ok(None) | Err(HELD_BACK) => {
+                // Nothing was sent, so the next try need not wait.
+                Ok(None) | Err(HELD_BACK | NOT_SENT) => {
                     state::not_tried(store, &next).await?;
                     break;
                 }
@@ -476,8 +471,9 @@ impl Roles {
     async fn redact(&self, context: &Context) -> Result<Vec<Posted>, Failure> {
         let mut by_hand = Vec::new();
         for posted in state::redactions(&context.store).await? {
-            if self.delete_again().contains(&posted.message) {
-                state::redacted(&context.store, posted.message).await?;
+            let _turn = self.edits.lock().await;
+            // A decision may have done it meanwhile, and says more.
+            if !state::redactions(&context.store).await?.contains(&posted) {
                 continue;
             }
             let text = messages::taken_out(posted.request);
