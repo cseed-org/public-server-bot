@@ -4,11 +4,60 @@
 use std::{
     fs, io,
     path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::time::Instant;
 
 pub const INTERVAL: Duration = Duration::from_secs(15);
 const MAX_AGE: Duration = Duration::from_secs(60);
+
+/// What the health check last saw of the connection and the database, for the officer dashboard.
+#[derive(Debug)]
+pub struct Vitals(Mutex<Seen>);
+
+#[derive(Debug)]
+struct Seen {
+    disconnected_since: Option<Instant>,
+    database_works: bool,
+}
+
+impl Default for Vitals {
+    fn default() -> Self {
+        Self(Mutex::new(Seen {
+            disconnected_since: Some(Instant::now()),
+            database_works: true,
+        }))
+    }
+}
+
+impl Vitals {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn note(&self, connected: bool, database_works: bool) {
+        let mut seen = self.seen();
+        seen.database_works = database_works;
+        if connected {
+            seen.disconnected_since = None;
+        } else {
+            seen.disconnected_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// For how long the bot has had no connection to Discord. `None` while it has one.
+    #[must_use]
+    pub fn disconnected_for(&self) -> Option<Duration> {
+        let since = self.seen().disconnected_since;
+        since.map(|since| since.elapsed())
+    }
+
+    #[must_use]
+    pub fn database_works(&self) -> bool {
+        self.seen().database_works
+    }
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -41,6 +90,24 @@ fn is_healthy_at(path: &Path, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_without_a_connection_counts_from_its_loss() {
+        let vitals = Vitals::default();
+        let minute = Duration::from_secs(60);
+        for _ in 0..2 {
+            tokio::time::advance(minute).await;
+            vitals.note(false, true);
+        }
+        assert_eq!(vitals.disconnected_for(), Some(2 * minute));
+        vitals.note(true, false);
+        assert_eq!(vitals.disconnected_for(), None);
+        assert!(!vitals.database_works());
+        tokio::time::advance(minute).await;
+        vitals.note(false, true);
+        assert_eq!(vitals.disconnected_for(), Some(Duration::ZERO));
+        assert!(vitals.database_works());
+    }
 
     #[test]
     fn healthy_only_while_recent() {

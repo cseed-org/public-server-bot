@@ -7,6 +7,7 @@ mod messages;
 mod officers;
 mod review;
 mod state;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -293,8 +294,11 @@ impl Feature for RolesFeature {
                 tokio::time::sleep(TICK).await;
             }
         };
+        let (roles_status, context_status) = (roles.clone(), context.clone());
+        let status = async move { roles_status.report_status(&context_status).await };
         vec![
             Box::pin(left),
+            Box::pin(status),
             Box::pin(async move {
                 loop {
                     roles.tick(&context).await;

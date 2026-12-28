@@ -433,6 +433,7 @@ impl Fakes {
             members: world.clone(),
             history: world.clone(),
             member_lookup: world.clone(),
+            vitals: Arc::default(),
         };
         Self {
             context,

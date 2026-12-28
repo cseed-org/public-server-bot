@@ -569,6 +569,20 @@ async fn a_database_that_fails_makes_the_bot_unhealthy() {
     .await;
     until_healthy(&bot.health_file(), false).await;
     assert!(!bot.task.is_finished());
+    // The dashboard hears of it.
+    assert!(!bot.fakes.context.vitals.database_works());
+}
+
+#[tokio::test]
+async fn the_time_without_a_connection_is_noted() {
+    let server = FakeGateway::start().await;
+    let bot = Bot::start(&server.url, vec![]);
+    let vitals = bot.fakes.context.vitals.clone();
+    assert!(vitals.disconnected_for().is_some());
+    let (mut connection, _) = within(server.accept_ready()).await;
+    until(|| vitals.disconnected_for().is_none()).await;
+    connection.close(4000).await;
+    until(|| vitals.disconnected_for().is_some()).await;
 }
 
 #[tokio::test]

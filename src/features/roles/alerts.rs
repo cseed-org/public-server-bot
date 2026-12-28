@@ -14,7 +14,9 @@ use secrecy::SecretString;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 const HOUR: i64 = 60 * 60;
 /// While something keeps failing, officers hear about it again this often.
@@ -22,7 +24,7 @@ const REPEAT: i64 = 24 * HOUR;
 /// When something fails, recovers and fails again, they hear about it at most this often.
 const QUIET: i64 = HOUR;
 /// A failure that may pass by itself is reported once it has lasted this long.
-const PATIENCE: i64 = 5 * 60;
+pub const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -102,17 +104,68 @@ pub struct Question {
     pub people: i64,
 }
 
+/// How a service did since the bot started.
+#[derive(Clone, Copy, Debug)]
+struct Use {
+    last: Instant,
+    /// Since when it has been failing.
+    failing: Option<Instant>,
+    lasting: bool,
+}
+
+impl Use {
+    fn works(self) -> bool {
+        let long = self.failing.is_some_and(|at| at.elapsed() >= PATIENCE);
+        !self.lasting && !long
+    }
+}
+
 /// What was last seen of each service. Anything may note a result; [`Alerts::report`] tells
 /// officers later.
 #[derive(Debug, Default)]
-pub struct Signals(Mutex<BTreeMap<Service, Option<Trouble>>>);
+pub struct Signals {
+    /// What officers have not been told about yet.
+    new: Mutex<BTreeMap<Service, Option<Trouble>>>,
+    uses: Mutex<BTreeMap<Service, Use>>,
+}
 
 impl Signals {
     fn set(&self, service: Service, trouble: Option<Trouble>) {
-        self.0
+        let now = Instant::now();
+        let mut uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = uses.get(&service).and_then(|one| one.failing);
+        let failing = trouble.as_ref().map(|_| before.unwrap_or(now));
+        let lasting = trouble.as_ref().is_some_and(|trouble| trouble.lasting);
+        let latest = Use {
+            last: now,
+            failing,
+            lasting,
+        };
+        uses.insert(service, latest);
+        drop(uses);
+        self.new
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(service, trouble);
+    }
+
+    /// The services among these that were used since the bot started.
+    fn used(&self, services: &[Service]) -> Vec<Use> {
+        let uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let used = services.iter().filter_map(|service| uses.get(service));
+        used.copied().collect()
+    }
+
+    /// Whether the last use of any of these worked. `None` before the first one.
+    pub fn last_worked(&self, services: &[Service]) -> Option<bool> {
+        let used = self.used(services).into_iter();
+        used.max_by_key(|one| one.last).map(Use::works)
+    }
+
+    /// Whether all of these worked the last time. `None` before the first use of any.
+    pub fn all_work(&self, services: &[Service]) -> Option<bool> {
+        let used = self.used(services);
+        (!used.is_empty()).then(|| used.into_iter().all(Use::works))
     }
 
     pub fn works(&self, service: Service) {
@@ -134,7 +187,7 @@ impl Signals {
                 service,
                 Trouble {
                     text: Failure::from(*error).0,
-                    lasting: matches!(error, SendError::Refused(_) | SendError::Limited),
+                    lasting: error.is_lasting(),
                     question: None,
                 },
             ),
@@ -143,7 +196,7 @@ impl Signals {
 
     /// Puts back what officers could not be told yet, unless something newer is known.
     fn put_back(&self, service: Service, trouble: Option<Trouble>) {
-        self.0
+        self.new
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(service)
@@ -151,7 +204,7 @@ impl Signals {
     }
 
     fn take(&self) -> BTreeMap<Service, Option<Trouble>> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.new.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -220,7 +273,7 @@ impl History {
         } else {
             QUIET
         };
-        (trouble.lasting || now - since >= PATIENCE)
+        (trouble.lasting || now - since >= PATIENCE.as_secs().cast_signed())
             && self.alerted_at.is_none_or(|at| now - at >= wait)
     }
 }
