@@ -1,17 +1,17 @@
 # Contributing
 
-[Development](docs/development.md) says how to build and test the bot, [Architecture](docs/architecture.md) how it works, and [AGENTS.md](AGENTS.md) has the rules and the steps for common changes.
+[Development](docs/development.md) says how to build and test the bot, [AGENTS.md](AGENTS.md) has the rules and common changes, and [Releases](docs/releases.md) how to publish.
 
 ## Branches and pull requests
 
-- Branch from the latest `origin/main` and keep each branch to one change.
-- Changes reach `main` through a pull request whose checks have passed. Repository admins may also push to `main` directly. Such a push is tested only after it lands, so watch its checks and fix or revert at once if one fails.
-- Give the pull request a Conventional Commit title, such as `feat: add reminders` or `fix: handle a closed DM`. Pull requests are squash-merged: keep the title as the commit's subject.
+- Branch from the latest `origin/main`, one change per branch.
+- Changes reach `main` through a pull request whose checks have passed. Repository admins may also push directly. Such a push is tested only after it lands: watch its checks, and fix or revert at once.
+- Give the pull request a Conventional Commit title, such as `fix: handle a closed DM`. It becomes the subject of the squashed commit.
 - This repository is public: never commit a real name, email, Discord ID or secret.
 
 ## Checks
 
-GitHub runs all of these on every pull request and every push to `main`:
+GitHub runs these on every pull request and push to `main`:
 
 ```sh
 cargo fmt --check
@@ -28,6 +28,4 @@ scripts/mutation-report.test.sh
 
 It also runs gitleaks, zizmor and CodeQL, and on pull requests a test with the real dashboard. A failure on `main` opens an issue.
 
-Do not put `[skip ci]` or similar in a commit message or pull request description: GitHub then checks nothing on `main`. A daily job opens an issue if that happened. To check such a commit, start CI, Security and CodeQL with **Run workflow**.
-
-[Releases](docs/releases.md) says how to publish a version.
+Never put `[skip ci]` or similar in a commit message or pull request description: GitHub then checks nothing on `main`. If it happened, start CI, Security and CodeQL with **Run workflow**.
