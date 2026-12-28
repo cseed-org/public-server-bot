@@ -7,15 +7,30 @@ use crate::{
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, Viewer},
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, MESSAGE_GONE, Nicknames, OfficerNotices, Outgoing, PRACTICE_MODE_ON,
-        REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers, check_private,
+        InteractionReplies, MESSAGE_GONE, NOT_SENT, Nicknames, OfficerNotices, Outgoing,
+        PRACTICE_MODE_ON, REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers,
+        check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::OnceCell;
-use twilight_http::{Client, api_error::ApiError, error::ErrorType, request::AuditLogReason as _};
+use std::{
+    future::{Ready, ready},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{sync::OnceCell, time};
+use twilight_http::{
+    Client,
+    api_error::ApiError,
+    client::ClientBuilder,
+    error::ErrorType,
+    request::AuditLogReason as _,
+    response::{DeserializeBodyError, Response, ResponseFuture},
+};
 use twilight_model::{
     application::{command::Command, interaction::Interaction},
     channel::{
@@ -122,21 +137,37 @@ fn refusal(permissions: u64) -> Option<&'static str> {
 
 const UNKNOWN_PERMISSION: &str = "the role has a permission that this bot does not know";
 
+/// For one request, with everything the library does for it: waiting until Discord's limits allow
+/// it, sending it, sending it again after a 429, and reading the answer.
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// After a 429, the library sends the request again as soon as its limiter allows. If Discord did
+/// not say in a way that it understands how long to wait, that is at once, so a request that would
+/// go out again sooner than this is given up.
+const RESEND_AFTER: Duration = Duration::from_millis(500);
+
+const TOO_SLOW: SendError = SendError::Temporary("Discord did not answer in time");
+
 #[derive(Debug)]
 pub struct Rest {
     client: Client,
+    time_limit: Duration,
     guild: Id<GuildMarker>,
     officer_channel: Option<Id<ChannelMarker>>,
     own_id: OnceCell<Id<UserMarker>>,
 }
 
-/// `fake_host` is a fake server's address in tests. `None` connects to Discord.
-pub(crate) fn client(token: &SecretString, fake_host: Option<&str>) -> Client {
-    let builder = Client::builder()
+fn client_builder(token: &SecretString) -> ClientBuilder {
+    Client::builder()
         .token(token.expose_secret().to_owned())
         .timeout(REQUEST_TIMEOUT)
         // Nothing the bot sends may ping anyone.
-        .default_allowed_mentions(AllowedMentions::default());
+        .default_allowed_mentions(AllowedMentions::default())
+}
+
+/// `fake_host` is a fake server's address in tests. `None` connects to Discord.
+pub(crate) fn client(token: &SecretString, fake_host: Option<&str>) -> Client {
+    let builder = client_builder(token);
     match fake_host {
         Some(host) => builder.proxy(host.to_owned(), true).ratelimiter(None),
         None => builder,
@@ -154,10 +185,72 @@ impl Rest {
     ) -> Self {
         Self {
             client: client(token, fake_host),
+            time_limit: TIME_LIMIT,
             guild,
             officer_channel,
             own_id: OnceCell::new(),
         }
+    }
+
+    /// Every request goes through here or `ask_or`, so that it ends in time.
+    async fn ask<T, O, R>(
+        &self,
+        request: impl IntoFuture<IntoFuture = ResponseFuture<T>>,
+        read: impl FnOnce(Response<T>) -> R,
+    ) -> Result<O, SendError>
+    where
+        T: Unpin,
+        R: Future<Output = Result<O, DeserializeBodyError>>,
+    {
+        self.ask_or(request, read, |error| Err(send_error(error)))
+            .await
+    }
+
+    /// The same, but `explain` says what an error means.
+    async fn ask_or<T, O, R>(
+        &self,
+        request: impl IntoFuture<IntoFuture = ResponseFuture<T>>,
+        read: impl FnOnce(Response<T>) -> R,
+        explain: impl FnOnce(&twilight_http::Error) -> Result<O, SendError>,
+    ) -> Result<O, SendError>
+    where
+        T: Unpin,
+        R: Future<Output = Result<O, DeserializeBodyError>>,
+    {
+        let mut request = request.into_future();
+        let last = Arc::new(Mutex::new(None::<Instant>));
+        let sent = last.clone();
+        let limited = request.set_pre_flight(move || {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = last.replace(Instant::now());
+            before.is_none_or(|before| before.elapsed() >= RESEND_AFTER)
+        });
+        let done = self.in_time(async {
+            match request.await {
+                Ok(answer) => read(answer).await.map_err(|_| UNREADABLE),
+                Err(error) => explain(&error),
+            }
+        });
+        let done = done.await;
+        // Without the library's limiter, nothing notes when the request goes out.
+        let waiting = || {
+            sent.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        };
+        if matches!(done, Err(TOO_SLOW)) && limited && waiting() {
+            return Err(NOT_SENT);
+        }
+        done
+    }
+
+    /// Running out of time is never a refusal: Discord may have done what it was asked.
+    async fn in_time<O>(
+        &self,
+        work: impl Future<Output = Result<O, SendError>>,
+    ) -> Result<O, SendError> {
+        let done = time::timeout(self.time_limit, work).await;
+        done.unwrap_or(Err(TOO_SLOW))
     }
 
     /// Replaces the server's slash commands with these. One that does not say who may see it is
@@ -169,19 +262,13 @@ impl Rest {
                 .get_or_insert(OFFICER_PERMISSIONS);
         }
         let application = self
-            .client
-            .current_user_application()
+            .ask(self.client.current_user_application(), |answer| {
+                answer.model()
+            })
+            .await?;
+        let client = self.client.interaction(application.id);
+        self.ask(client.set_guild_commands(self.guild, &commands), unread)
             .await
-            .map_err(|error| send_error(&error))?
-            .model()
-            .await
-            .map_err(|_| UNREADABLE)?;
-        self.client
-            .interaction(application.id)
-            .set_guild_commands(self.guild, &commands)
-            .await
-            .map(drop)
-            .map_err(|error| send_error(&error))
     }
 
     async fn create(
@@ -208,58 +295,37 @@ impl Rest {
             body["nonce"] = marker.into();
             body["enforce_nonce"] = true.into();
         }
-        let sent = self
-            .client
-            .create_message(channel)
-            .payload_json(body.to_string().as_bytes())
-            .await
-            .map_err(|error| send_error(&error))?
-            .model()
-            .await
-            .map_err(|_| UNREADABLE)?;
+        let body = body.to_string();
+        let request = self.client.create_message(channel);
+        let request = request.payload_json(body.as_bytes());
+        let sent = self.ask(request, |answer| answer.model()).await?;
         Ok(sent.id)
     }
 
     /// The bot's own ID, which never changes.
     async fn own_id(&self) -> Result<Id<UserMarker>, SendError> {
         let read = async || {
-            let user = self
-                .client
-                .current_user()
-                .await
-                .map_err(|error| send_error(&error))?
-                .model()
-                .await
-                .map_err(|_| UNREADABLE)?;
+            let request = self.client.current_user();
+            let user = self.ask(request, |answer| answer.model()).await?;
             Ok(user.id)
         };
-        self.own_id.get_or_try_init(read).await.copied()
+        // Whoever comes second waits for the first one's request, and then may need their own.
+        let id = self.in_time(self.own_id.get_or_try_init(read)).await;
+        id.copied()
     }
 
     /// The server's roles as Discord sent them: the library drops permissions it does not know.
     async fn roles(&self) -> Result<Vec<Value>, SendError> {
-        let roles = self
-            .client
-            .roles(self.guild)
-            .await
-            .map_err(|error| send_error(&error))?
-            .text()
-            .await
-            .map_err(|_| UNREADABLE)?;
+        let request = self.client.roles(self.guild);
+        let roles = self.ask(request, |answer| answer.text()).await?;
         serde_json::from_str(&roles).map_err(|_| UNREADABLE)
     }
 
     /// Fails if anyone can see the officer channel who may not, or if that cannot be found out.
     async fn check_officer_channel(&self, audience: &Audience) -> Result<(), NotPrivate> {
         let id = self.officer_channel.ok_or(NO_CHANNEL)?;
-        let channel = self
-            .client
-            .channel(id)
-            .await
-            .map_err(|error| send_error(&error))?
-            .text()
-            .await
-            .map_err(|_| UNREADABLE)?;
+        let request = self.client.channel(id);
+        let channel = self.ask(request, |answer| answer.text()).await?;
         let channel: Value = serde_json::from_str(&channel).map_err(|_| UNREADABLE)?;
         let everyone = self.guild.to_string();
         if channel["guild_id"] != everyone.as_str() {
@@ -331,14 +397,8 @@ impl Rest {
     }
 
     async fn owner(&self) -> Result<Id<UserMarker>, SendError> {
-        let server = self
-            .client
-            .guild(self.guild)
-            .await
-            .map_err(|error| send_error(&error))?
-            .text()
-            .await
-            .map_err(|_| UNREADABLE)?;
+        let request = self.client.guild(self.guild);
+        let server = self.ask(request, |answer| answer.text()).await?;
         let server: Value = serde_json::from_str(&server).map_err(|_| UNREADABLE)?;
         server["owner_id"]
             .as_str()
@@ -347,17 +407,14 @@ impl Rest {
     }
 
     async fn channel(&self, channel: Id<ChannelMarker>) -> Result<Value, SendError> {
+        let request = self.client.channel(channel);
+        let explain = |error: &_| match code(error) {
+            Some(50_001) => Err(CANNOT_SEE),
+            _ => Err(send_error(error)),
+        };
         let found = self
-            .client
-            .channel(channel)
-            .await
-            .map_err(|error| match code(&error) {
-                Some(50_001) => CANNOT_SEE,
-                _ => send_error(&error),
-            })?
-            .text()
-            .await
-            .map_err(|_| UNREADABLE)?;
+            .ask_or(request, |answer| answer.text(), explain)
+            .await?;
         serde_json::from_str(&found).map_err(|_| UNREADABLE)
     }
 
@@ -380,7 +437,7 @@ impl Rest {
         let bot = self
             .fetch(self.own_id().await?)
             .await?
-            .ok_or(SendError::Refused("the bot is not in the server"))?;
+            .ok_or(NOT_IN_SERVER)?;
         let allowed = allowed(&channel, &roles, &bot, self.guild);
         let lacks = |permission: Permissions| allowed & u128::from(permission.bits()) == 0;
         let problem = match (
@@ -619,8 +676,15 @@ fn send_error(error: &twilight_http::Error) -> SendError {
         ErrorType::Response { status, .. } if (400..500).contains(&status.get()) => {
             SendError::Refused("Discord refused the request; check the bot's permissions")
         }
+        // By `ask_or`, after Discord answered every try with a 429.
+        ErrorType::RequestCanceled => NOT_SENT,
         _ => SendError::Temporary("Discord could not be reached"),
     }
+}
+
+/// For an answer whose status says all.
+fn unread<T>(_: Response<T>) -> Ready<Result<(), DeserializeBodyError>> {
+    ready(Ok(()))
 }
 
 impl DirectMessages for Rest {
@@ -630,14 +694,13 @@ impl DirectMessages for Rest {
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
-            let channel = self
-                .client
-                .create_private_channel(to)
-                .await
-                .map_err(|error| send_error(&error))?
-                .model()
-                .await
-                .map_err(|_| UNREADABLE)?;
+            let request = self.client.create_private_channel(to);
+            let opened = self.ask(request, |answer| answer.model()).await;
+            // The person sees nothing of this step, even if it worked and only the answer was lost.
+            let channel = opened.map_err(|error| match error {
+                SendError::Temporary(_) => NOT_SENT,
+                other => other,
+            })?;
             self.create(channel.id, None, message, None).await.map(drop)
         })
     }
@@ -665,26 +728,23 @@ impl ChannelMessages for Rest {
         name: &'a str,
     ) -> Boxed<'a, Result<Id<ChannelMarker>, SendError>> {
         Box::pin(async move {
-            let opened = self
+            let request = self
                 .client
                 .create_thread_from_message(channel, message, name)
-                .auto_archive_duration(AutoArchiveDuration::Hour)
-                .await;
-            // A thread has the same ID as the message it was started from.
-            let thread = message.cast();
-            let Err(error) = opened else {
-                return Ok(thread);
-            };
-            Err(match code(&error) {
+                .auto_archive_duration(AutoArchiveDuration::Hour);
+            let explain = |error: &_| match code(error) {
                 // It already has one, perhaps from a try whose answer was lost.
-                Some(160_004) => return Ok(thread),
-                Some(10_008) => MESSAGE_GONE,
-                Some(160_006 | 160_007) => {
-                    SendError::Refused("the server has as many active threads as Discord allows")
-                }
-                Some(50_024) => NO_THREADS,
-                _ => send_error(&error),
-            })
+                Some(160_004) => Ok(()),
+                Some(10_008) => Err(MESSAGE_GONE),
+                Some(160_006 | 160_007) => Err(SendError::Refused(
+                    "the server has as many active threads as Discord allows",
+                )),
+                Some(50_024) => Err(NO_THREADS),
+                _ => Err(send_error(error)),
+            };
+            self.ask_or(request, unread, explain).await?;
+            // A thread has the same ID as the message it was started from.
+            Ok(message.cast())
         })
     }
 
@@ -716,16 +776,9 @@ impl ChannelHistory for Rest {
         message: Id<MessageMarker>,
     ) -> Boxed<'_, Result<Vec<Earlier>, SendError>> {
         Box::pin(async move {
-            let messages = self
-                .client
-                .channel_messages(channel)
-                .before(message)
-                .limit(HISTORY_LIMIT)
-                .await
-                .map_err(|error| send_error(&error))?
-                .models()
-                .await
-                .map_err(|_| UNREADABLE)?;
+            let request = self.client.channel_messages(channel);
+            let request = request.before(message).limit(HISTORY_LIMIT);
+            let messages = self.ask(request, |answer| answer.models()).await?;
             Ok(messages
                 .into_iter()
                 .take(HISTORY_LIMIT.into())
@@ -764,13 +817,12 @@ impl OfficerNotices for Rest {
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
-            self.client
+            let request = self
+                .client
                 .update_message(channel, notice)
                 .content(Some(&message.text))
-                .components(Some(&message.components))
-                .await
-                .map(drop)
-                .map_err(|error| send_error(&error))
+                .components(Some(&message.components));
+            self.ask(request, unread).await
         })
     }
 }
@@ -799,21 +851,18 @@ impl RoleChanges for Rest {
             if practice_mode.load(Ordering::SeqCst) {
                 return Err(PRACTICE_MODE_ON);
             }
-            let result = match change.action {
+            match change.action {
                 RoleAction::Add => {
-                    self.client
-                        .add_guild_member_role(self.guild, member, role)
-                        .reason(change.reason)
-                        .await
+                    let request = self.client.add_guild_member_role(self.guild, member, role);
+                    self.ask(request.reason(change.reason), unread).await
                 }
                 RoleAction::Remove => {
-                    self.client
-                        .remove_guild_member_role(self.guild, member, role)
-                        .reason(change.reason)
-                        .await
+                    let request = self
+                        .client
+                        .remove_guild_member_role(self.guild, member, role);
+                    self.ask(request.reason(change.reason), unread).await
                 }
-            };
-            result.map(drop).map_err(|error| send_error(&error))
+            }
         })
     }
 }
@@ -825,13 +874,12 @@ impl Nicknames for Rest {
         name: &'a str,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
-            self.client
+            let request = self
+                .client
                 .update_guild_member(self.guild, member)
                 .nick(Some(name))
-                .reason("asked for with a button")
-                .await
-                .map(drop)
-                .map_err(|error| send_error(&error))
+                .reason("asked for with a button");
+            self.ask(request, unread).await
         })
     }
 }
@@ -839,18 +887,15 @@ impl Nicknames for Rest {
 impl ServerMembers for Rest {
     fn fetch(&self, member: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>> {
         Box::pin(async move {
-            match self.client.guild_member(self.guild, member).await {
-                Ok(response) => response.model().await.map(Some).map_err(|_| UNREADABLE),
-                Err(error) => match error.kind() {
-                    // Unknown member, or an account that no longer exists. Any other 404, such as
-                    // one for the server itself, says nothing about the person.
-                    ErrorType::Response {
-                        error: ApiError::General(general),
-                        ..
-                    } if matches!(general.code, 10_007 | 10_013) => Ok(None),
-                    _ => Err(send_error(&error)),
-                },
-            }
+            let request = self.client.guild_member(self.guild, member);
+            let read = async |answer: Response<Member>| answer.model().await.map(Some);
+            // Unknown member, or an account that no longer exists. Any other 404, such as one for
+            // the server itself, says nothing about the person.
+            let explain = |error: &_| match code(error) {
+                Some(10_007 | 10_013) => Ok(None),
+                _ => Err(send_error(error)),
+            };
+            self.ask_or(request, read, explain).await
         })
     }
 
@@ -860,12 +905,7 @@ impl ServerMembers for Rest {
             if let Some(after) = after {
                 request = request.after(after);
             }
-            request
-                .await
-                .map_err(|error| send_error(&error))?
-                .models()
-                .await
-                .map_err(|_| UNREADABLE)
+            self.ask(request, |answer| answer.models()).await
         })
     }
 }
@@ -885,12 +925,9 @@ impl InteractionReplies for Rest {
             {
                 data.allowed_mentions = Some(AllowedMentions::default());
             }
-            self.client
-                .interaction(to.application_id)
-                .create_response(to.id, &to.token, &response)
-                .await
-                .map(drop)
-                .map_err(|error| send_error(&error))
+            let client = self.client.interaction(to.application_id);
+            let request = client.create_response(to.id, &to.token, &response);
+            self.ask(request, unread).await
         })
     }
 
@@ -900,14 +937,15 @@ impl InteractionReplies for Rest {
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
-            self.client
-                .interaction(to.application_id)
+            let client = self.client.interaction(to.application_id);
+            let request = client
                 .update_response(&to.token)
                 .content(Some(&message.text))
-                .components(Some(&message.components))
-                .await
-                .map(drop)
-                .map_err(|error| send_error(&error))
+                .components(Some(&message.components));
+            self.ask(request, unread).await
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
