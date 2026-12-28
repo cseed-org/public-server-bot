@@ -1,6 +1,7 @@
 //! Requests to the officer dashboard. The features that ask it share one address and one token.
 
-use reqwest::{RequestBuilder, Response, StatusCode};
+use crate::outbound::read_json;
+use reqwest::{RequestBuilder, StatusCode};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 
@@ -64,11 +65,11 @@ impl Dashboard {
             .await
             .map_err(|_| NoAnswer::Unreachable)?;
         match response.status() {
-            StatusCode::OK => read(response, limit).await,
+            StatusCode::OK => read_json(response, limit).await.ok_or(NoAnswer::Unreadable),
             status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
                 // Cloudflare Access answers with these too. Only the dashboard's own errors look
                 // like {"error": {"code": "…"}}.
-                let body: Value = read(response, limit).await.unwrap_or_default();
+                let body = read_json(response, limit).await.unwrap_or_default();
                 Err(if !body["error"]["code"].is_string() {
                     NoAnswer::Refused
                 } else if status == StatusCode::UNAUTHORIZED {
@@ -83,16 +84,4 @@ impl Dashboard {
             _ => Err(NoAnswer::Failed),
         }
     }
-}
-
-/// Stops at the limit, so that no answer can use up the memory.
-async fn read(mut response: Response, limit: usize) -> Result<Value, NoAnswer> {
-    let mut body = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|_| NoAnswer::Unreadable)? {
-        if body.len() + part.len() > limit {
-            return Err(NoAnswer::Unreadable);
-        }
-        body.extend_from_slice(&part);
-    }
-    serde_json::from_slice(&body).map_err(|_| NoAnswer::Unreadable)
 }
