@@ -1247,6 +1247,27 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_is_noted_with_and_without_a_space_after_it() {
+        let reading = read("sun.rain, wind snow");
+        assert_eq!(reading.words, ["sun", "rain", "wind", "snow"]);
+        assert_eq!(reading.breaks, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn a_word_with_a_hidden_letter_is_as_long_as_the_listed_one() {
+        let word = |end: &str| format!("w{HIDDEN}nd{end}");
+        for beginning in [false, true] {
+            assert!(matches(&word(""), "wind", beginning));
+            assert!(!matches(&word(""), "windy", beginning));
+        }
+        // Only a listed beginning fits a longer word.
+        for longer in ["y", "ows"] {
+            assert!(matches(&word(longer), "wind", true));
+            assert!(!matches(&word(longer), "wind", false));
+        }
+    }
+
+    #[test]
     fn every_look_alike_letter_is_read_only_among_latin_letters() {
         let look_alikes = [
             ('\u{430}', 'a'),
