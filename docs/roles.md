@@ -1,6 +1,6 @@
 # Roles
 
-[Settings](configuration.md#roles). Only the officer role can use the officers' commands and buttons. If the bot refuses a press, nothing changes, and only that officer sees why. Discord shows the commands to people with Manage Roles.
+[Settings](configuration.md#roles). Only the officer role can use the officers' commands and buttons. A press on an old message or a settled request changes nothing, and only that officer sees why. Discord shows the commands to people with Manage Roles.
 
 ## Launchpad roles
 
