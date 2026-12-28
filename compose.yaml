@@ -1,10 +1,10 @@
-# README.md explains .env, bot.env and the secrets directory.
+# docs/deploy/fresh-install.md explains .env, bot.env and the secrets directory.
 # Do not change this name: it is part of the volume's name, public-server-bot-rust_state.
 name: public-server-bot-rust
 services:
   bot:
     # A release's digest, never a tag: what runs changes only when someone changes this.
-    image: "${BOT_IMAGE:?is not set. README.md explains it}"
+    image: "${BOT_IMAGE:?is not set. docs/deploy/fresh-install.md explains it}"
     restart: unless-stopped
     env_file: bot.env
     environment:
