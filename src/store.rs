@@ -213,6 +213,18 @@ impl Store {
     }
 }
 
+/// Opens the database for a command that must not run next to the bot, or an empty one in memory
+/// without a `path`. It fails if anything else has the database open.
+pub(crate) fn open_alone(path: Option<&Path>) -> Result<Connection, StoreError> {
+    let connection = match path {
+        Some(path) => Connection::open(path)?,
+        None => Connection::open_in_memory()?,
+    };
+    // The bot keeps a shared lock for as long as it runs, so this one is refused then.
+    connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    prepare(connection, BASE, features::MIGRATIONS)
+}
+
 fn prepare(
     mut connection: Connection,
     base: &[&str],

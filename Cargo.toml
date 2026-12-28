@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 # Fake Discord and HTTP servers and fakes of every shared trait. Tests only; never in the image.
-testing = ["dep:tempfile", "dep:tokio-tungstenite", "tokio/io-util", "tokio/net"]
+testing = ["dep:tokio-tungstenite", "tokio/io-util", "tokio/net"]
 
 [dependencies]
 # For codes and keyed hashes. The same library that rustls uses.
@@ -27,7 +27,8 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 secrecy = "0.10"
 serde_json = "1"
-tempfile = { version = "3", optional = true }
+# For a copy of the old bot's database, which must stay as it is.
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 tracing = "0.1"
@@ -40,7 +41,6 @@ twilight-model = "0.18"
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 public-server-bot = { path = ".", features = ["testing"] }
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
