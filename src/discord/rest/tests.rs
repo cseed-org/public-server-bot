@@ -7,7 +7,6 @@ use crate::testing::{
     payloads::{channel, member_json, role, user},
     within,
 };
-use std::sync::{Arc, Mutex};
 use tokio::{io::AsyncWriteExt as _, net::TcpListener};
 
 const MEMBER: &str = "GET /api/v10/guilds/200/members/400";
@@ -123,14 +122,14 @@ async fn a_429_that_does_not_say_how_long_to_wait_is_not_repeated_at_once() {
         .await;
         let rest = discord.rest();
         let fetched = within(rest.fetch(Id::new(PERSON))).await;
-        assert_eq!(fetched.unwrap_err(), TOO_MANY, "{headers}");
+        assert_eq!(fetched.unwrap_err(), NOT_SENT, "{headers}");
         // One, unless this computer is so slow that the pause passes by itself.
         let sent = discord.count(MEMBER);
         assert!(sent < 5, "{sent} requests: {headers}");
         // Neither this route nor another one is blocked afterwards.
         assert_eq!(within(rest.roles()).await, Ok(vec![]), "{headers}");
         let again = within(rest.fetch(Id::new(PERSON))).await;
-        assert_eq!(again.unwrap_err(), TOO_MANY, "{headers}");
+        assert_eq!(again.unwrap_err(), NOT_SENT, "{headers}");
         assert!(discord.count(MEMBER) > sent, "{headers}");
     }
 }
@@ -160,10 +159,10 @@ async fn a_long_wait_that_discord_asks_for_is_given_up() {
     rest.time_limit = Duration::from_millis(300);
     for _ in 0..2 {
         let fetched = within(rest.fetch(Id::new(PERSON))).await;
-        assert_eq!(fetched.unwrap_err(), TOO_SLOW);
+        assert_eq!(fetched.unwrap_err(), NOT_SENT);
     }
     assert_eq!(discord.count(MEMBER), 1);
-    // This one has to wait after it was sent.
+    // This one has to wait after it was sent. The library does not say that a 429 came.
     let posted = within(rest.notify(&note(), None)).await;
     assert_eq!(posted, Err(TOO_SLOW));
 }
@@ -213,6 +212,34 @@ async fn an_answer_that_breaks_off_leaves_it_open_what_happened() {
     };
     let changed = within(rest.change(change, &AtomicBool::new(false))).await;
     assert_eq!(changed, Err(TOO_SLOW));
+}
+
+#[tokio::test]
+async fn a_direct_message_is_certainly_not_sent_after_only_429s() {
+    const OPEN: &str = "POST /api/v10/users/@me/channels";
+    const MESSAGE: &str = "POST /api/v10/channels/301/messages";
+    let opened = || answer(200, "", &json!({"id": "301", "type": 1}));
+    let limited = || answer(429, "", &json!({}));
+    for (stage, expected) in [NOT_SENT, NOT_SENT, NOT_SENT, TOO_SLOW]
+        .into_iter()
+        .enumerate()
+    {
+        let discord = Discord::start(move |line, _| match (line, stage) {
+            (OPEN, 0) => limited(),
+            (OPEN, 1) => half(200),
+            (OPEN, _) => opened(),
+            (_, 2) => limited(),
+            _ => half(200),
+        })
+        .await;
+        let mut rest = discord.rest();
+        if matches!(stage, 1 | 3) {
+            rest.time_limit = Duration::from_secs(1);
+        }
+        let sent = within(rest.send(Id::new(PERSON), &note())).await;
+        assert_eq!(sent, Err(expected), "stage {stage}");
+        assert_eq!(discord.count(MESSAGE) > 0, stage >= 2, "stage {stage}");
+    }
 }
 
 /// The settings tell this fault of the bot from a wrong setting by comparing the reason.

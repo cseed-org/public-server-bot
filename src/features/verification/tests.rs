@@ -7,7 +7,7 @@ use crate::{
     error::SendError,
     features::custom_id,
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, OfficerChannel},
-    outbound::{Existing, Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
+    outbound::{Existing, Mail, MailSender, MemberLookup, NOT_SENT, Outbound, RoleAction, Senders},
     store::Store,
     testing::{
         CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
@@ -1356,6 +1356,20 @@ async fn only_the_newest_alert_of_a_kind_is_kept() {
     assert!(logs.text().contains("officers could not be told"));
 }
 
+/// After an unclear failure, officers may have it already.
+#[tokio::test]
+async fn an_alert_that_was_certainly_not_sent_is_kept() {
+    for (error, told) in [(NOT_SENT, 1), (BROKEN, 0)] {
+        let mut bot = Bot::new();
+        bot.round().await;
+        bot.fakes.world.fail_with(Some(error));
+        let context = &bot.fakes.context;
+        bot.feature.alert("mail", "Synthetic", None, context).await;
+        bot.fakes.world.fail_with(None);
+        assert_eq!(notices(&bot.round().await).len(), told, "{error}");
+    }
+}
+
 #[tokio::test]
 async fn a_refused_notice_is_tried_again_an_hour_later() {
     for (error, tries) in [(BROKEN, 60), (SendError::Refused("synthetic"), 1)] {
@@ -2204,6 +2218,19 @@ async fn an_unclear_failure_is_never_tried_again() {
     bot.round().await;
     bot.use_senders(senders(&bot.fakes.world));
     assert_eq!(bot.days(5).await, []);
+}
+
+#[tokio::test]
+async fn a_message_that_was_certainly_not_sent_is_tried_again() {
+    let mut bot = joined_with_broken_messages(NOT_SENT).await;
+    let failed = bot.round().await;
+    // Officers hear nothing, and nobody else has to wait.
+    assert_eq!(failed, []);
+    bot.use_senders(senders(&bot.fakes.world));
+    bot.fakes.world.join(newcomer(402, 60));
+    bot.send(joined(&newcomer(402, 60))).await.0.unwrap();
+    assert_eq!(messages(&bot.round().await), invite(402));
+    assert_eq!(bot.days(5).await, invite(401));
 }
 
 #[tokio::test]

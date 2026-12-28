@@ -7,16 +7,19 @@ use crate::{
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, Viewer},
     outbound::{
         ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, MESSAGE_GONE, Nicknames, OfficerNotices, Outgoing, PRACTICE_MODE_ON,
-        REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers, check_private,
+        InteractionReplies, MESSAGE_GONE, NOT_SENT, Nicknames, OfficerNotices, Outgoing,
+        PRACTICE_MODE_ON, REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers,
+        check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
     future::{Ready, ready},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{sync::OnceCell, time};
@@ -144,7 +147,6 @@ const TIME_LIMIT: Duration = Duration::from_secs(30);
 const RESEND_AFTER: Duration = Duration::from_millis(500);
 
 const TOO_SLOW: SendError = SendError::Temporary("Discord did not answer in time");
-const TOO_MANY: SendError = SendError::Temporary("Discord got too many requests");
 
 #[derive(Debug)]
 pub struct Rest {
@@ -216,18 +218,30 @@ impl Rest {
         R: Future<Output = Result<O, DeserializeBodyError>>,
     {
         let mut request = request.into_future();
-        let last = Cell::new(None::<Instant>);
-        request.set_pre_flight(move || {
-            let before = last.replace(Some(Instant::now()));
+        let last = Arc::new(Mutex::new(None::<Instant>));
+        let sent = last.clone();
+        let limited = request.set_pre_flight(move || {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = last.replace(Instant::now());
             before.is_none_or(|before| before.elapsed() >= RESEND_AFTER)
         });
-        self.in_time(async {
+        let done = self.in_time(async {
             match request.await {
                 Ok(answer) => read(answer).await.map_err(|_| UNREADABLE),
                 Err(error) => explain(&error),
             }
-        })
-        .await
+        });
+        let done = done.await;
+        // Without the library's limiter, nothing notes when the request goes out.
+        let waiting = || {
+            sent.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        };
+        if matches!(done, Err(TOO_SLOW)) && limited && waiting() {
+            return Err(NOT_SENT);
+        }
+        done
     }
 
     /// Running out of time is never a refusal: Discord may have done what it was asked.
@@ -662,8 +676,8 @@ fn send_error(error: &twilight_http::Error) -> SendError {
         ErrorType::Response { status, .. } if (400..500).contains(&status.get()) => {
             SendError::Refused("Discord refused the request; check the bot's permissions")
         }
-        // Only `ask_or` cancels requests.
-        ErrorType::RequestCanceled => TOO_MANY,
+        // By `ask_or`, after Discord answered every try with a 429.
+        ErrorType::RequestCanceled => NOT_SENT,
         _ => SendError::Temporary("Discord could not be reached"),
     }
 }
@@ -681,7 +695,12 @@ impl DirectMessages for Rest {
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             let request = self.client.create_private_channel(to);
-            let channel = self.ask(request, |answer| answer.model()).await?;
+            let opened = self.ask(request, |answer| answer.model()).await;
+            // The person sees nothing of this step, even if it worked and only the answer was lost.
+            let channel = opened.map_err(|error| match error {
+                SendError::Temporary(_) => NOT_SENT,
+                other => other,
+            })?;
             self.create(channel.id, None, message, None).await.map(drop)
         })
     }
