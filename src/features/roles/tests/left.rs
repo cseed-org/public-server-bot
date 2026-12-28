@@ -436,7 +436,7 @@ async fn open_requests_close_and_a_restart_in_the_middle_loses_nothing() {
     rig.tick().await;
     let edits = edits(&rig);
     assert!(
-        matches!(&edits[..], [Effect::OfficerEdit(_, message)] if *message == messages::redacted(1)),
+        matches!(&edits[..], [Effect::OfficerEdit(_, message)] if *message == messages::taken_out(1)),
         "{edits:?}"
     );
     assert_eq!(rig.notices().len(), 1, "only the request itself");
@@ -699,21 +699,56 @@ async fn nobody_is_deleted_from_a_damaged_database() {
 
 #[tokio::test]
 async fn an_officers_answer_that_fails_is_made_up_for_by_a_notice() {
-    for (fault, notices) in [(Fault::AnswerRefused, 1), (Fault::None, 0)] {
+    const STUCK: &str = "CREATE TRIGGER stuck BEFORE DELETE ON roles_left_unsure
+        BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+    for (fault, stuck, notices) in [
+        (Fault::AnswerRefused, false, 1),
+        // The answer arrives, but the bot cannot save that.
+        (Fault::None, true, 1),
+        (Fault::None, false, 0),
+    ] {
         let mut rig = Rig::new(builders([])).await;
         rig.join(PERSON, &[]);
         let quirks = quirks(&mut rig, Fault::AnswerLost);
         let ask = press_by(PERSON, &[], "help:asked");
         rig.press(&ask).await.unwrap();
         quirks.set(fault);
+        if stuck {
+            rig.sql(|db| db.execute_batch(STUCK)).await;
+        }
         let forget = rig.press(&officer(&format!("forget:{PERSON}"))).await;
         assert_eq!(forget.is_err(), notices == 1, "{fault:?}");
         assert_eq!(rig.tables(PERSON).await, [""; 0]);
         quirks.set(Fault::None);
+        rig.sql(|db| db.execute_batch("DROP TRIGGER IF EXISTS stuck"))
+            .await;
         rig.minutes(10).await;
         let told = rig.notices_with("still names them: 1");
         assert_eq!(told, notices, "{fault:?}");
     }
+}
+
+#[tokio::test]
+async fn what_does_not_fit_in_an_officers_answer_comes_in_a_notice() {
+    let rig = Rig::new(builders([])).await;
+    let many = i64::try_from(messages::LINKS).unwrap() + 1;
+    rig.sql(move |db| {
+        (1..=many).try_for_each(|request| {
+            let insert = "INSERT INTO roles_requests
+                (id, kind, discord_id, role_id, reason, created_at, tries, status)
+                VALUES (?1, 'help', ?2, 1, 'asked', 0, 1, 'no')";
+            let person = PERSON.cast_signed();
+            db.execute(insert, [request, person]).map(drop)
+        })
+    })
+    .await;
+    rig.press(&officer(&format!("forget:{PERSON}")))
+        .await
+        .unwrap();
+    let answer = rig.last_edit().text;
+    assert!(answer.ends_with("names them: 1 2 3 4 5 6 7 8"), "{answer}");
+    rig.tick().await;
+    assert_eq!(rig.notices_with(&format!("still names them: {many}")), 1);
 }
 
 #[tokio::test]

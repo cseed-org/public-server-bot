@@ -922,7 +922,8 @@ pub async fn forget(store: &Store, person: Id<UserMarker>) -> Result<Forgotten, 
     Ok(forgotten.unwrap_or_default())
 }
 
-/// The same, but only if `condition` holds at that moment. Check first whether the file is intact, as [`forget`] does.
+/// The same, but only if `condition` holds at that moment. Check first whether the file is intact,
+/// as [`forget`] does.
 pub async fn forget_if(
     store: &Store,
     person: Id<UserMarker>,

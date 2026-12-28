@@ -334,27 +334,32 @@ impl Roles {
                 released.map(|done| done.then(|| messages::try_again(&request, text)))
             }
         };
-        let message = match message {
-            Ok(message) => message,
-            Err(error) => {
+        let unsaved = match message {
+            Ok(Some(message)) => {
+                context.interactions.edit(press, &message).await?;
+                return Ok(());
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let forgotten = match (state::exists(store, id).await, unsaved) {
+            // Another officer took it over and settled it.
+            (Ok(true), None) => return Ok(()),
+            // The person's data was deleted meanwhile. Delete what this decision stored since, and
+            // do not name them again.
+            (Ok(false), _) => state::forget(store, request.person).await,
+            (_, Some(error)) => {
                 let message = messages::not_saved(&request, officer, problem.as_deref(), touched);
                 context.interactions.edit(press, &message).await?;
                 return Err(error);
             }
+            (Err(error), None) => {
+                let message = messages::not_checked(id);
+                context.interactions.edit(press, &message).await?;
+                return Err(error);
+            }
         };
-        if let Some(message) = message {
-            context.interactions.edit(press, &message).await?;
-            return Ok(());
-        }
-        let deleted = match state::exists(store, id).await {
-            // Another officer took it over and settled it.
-            Ok(true) => return Ok(()),
-            // The person's data was deleted meanwhile. Delete what this decision stored since, and
-            // do not name them again.
-            Ok(false) => state::forget(store, request.person).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = deleted {
+        if let Err(error) = forgotten {
             if let Some(shown) = &press.message {
                 self.delete_again().insert(shown.id);
             }

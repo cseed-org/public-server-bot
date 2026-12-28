@@ -467,7 +467,7 @@ impl Roles {
                 state::redacted(&context.store, posted.message).await?;
                 continue;
             }
-            let text = messages::redacted(posted.request);
+            let text = messages::taken_out(posted.request);
             let edited = if posted.channel == self.settings.channel {
                 let outbound = &context.outbound;
                 outbound.edit_officer_notice(posted.message, &text).await

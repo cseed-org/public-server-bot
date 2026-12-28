@@ -357,7 +357,8 @@ pub fn forgotten(
     message
 }
 
-/// Asks officers to look for messages about people whose data was deleted. At most [`LINKS`] requests.
+/// Asks officers to look for messages about people whose data was deleted. At most [`LINKS`]
+/// requests.
 pub fn left_unsure(requests: &[i64], channel: Id<ChannelMarker>) -> Outgoing {
     let mut message = format!(
         "The bot deleted people's data, but Discord did not confirm every message about them. \
@@ -390,14 +391,22 @@ pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
     text
 }
 
-/// Replaces a question about a person whose data was deleted.
+/// Replaces a question about a person whose data was deleted, some time later. By then the bot may
+/// no longer know whether the deletion was complete.
+pub fn taken_out(request: i64) -> Outgoing {
+    text(format!(
+        "**Request {request}** is closed. The person was taken out of this message."
+    ))
+}
+
+/// Replaces a question that an officer decided while the person's data was deleted.
 pub fn redacted(request: i64) -> Outgoing {
     text(format!(
         "**Request {request}** is closed: the person's data was deleted."
     ))
 }
 
-/// The same, when an officer's decision was being carried out at that moment.
+/// The same, when the decision changed their role.
 pub fn redacted_late(request: i64) -> Outgoing {
     let mut message = redacted(request);
     message
@@ -411,13 +420,21 @@ pub fn redacted_late(request: i64) -> Outgoing {
 pub fn delete_again(request: i64, touched: bool) -> Outgoing {
     let mut message = format!(
         "**Request {request}** is closed: the person's data was being deleted at the same moment. \
-         Some of it may still be stored. Once the bot's database works again, run `/roles-forget` \
-         for them again."
+         Some of it may still be stored. Ask the officer who deleted it to run `/roles-forget` \
+         for them again once the bot's database works."
     );
     if touched {
         message.push_str(" Their role may have changed too, so check it in Discord.");
     }
     text(message)
+}
+
+/// The same, when the bot cannot read whether the person's data was deleted at all.
+pub fn not_checked(request: i64) -> Outgoing {
+    text(format!(
+        "The bot could not check what happened to request {request}. Look at it again once the \
+         database works."
+    ))
 }
 
 /// An answer that only the person who pressed can see.
