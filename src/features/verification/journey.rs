@@ -550,11 +550,13 @@ impl Verification {
             None => format!("{text}."),
         };
         let notice = ui::message(text.clone(), &[]);
-        let Err(error) = context.outbound.officer_notice(&notice).await else {
+        let sent = context.outbound.officer_notice(&notice).await;
+        if sent == Ok(Sent::Yes) {
             return;
-        };
-        // Some alerts have only one occasion, so one that is held back is kept.
-        let keep = error == HELD_BACK;
+        }
+        // Some alerts have only one occasion, so one that is held back is kept. One in practice mode
+        // is not, and must not silence the next one.
+        let keep = sent == Err(HELD_BACK);
         let saved = context.store.call(move |db| {
             if keep {
                 notices::keep_alert(db, name, &text, now)
@@ -562,7 +564,10 @@ impl Verification {
                 people::unmark(db, &mark)
             }
         });
-        if saved.await.is_err() || !keep {
+        let saved = saved.await;
+        if let Err(error) = sent
+            && (saved.is_err() || !keep)
+        {
             tracing::error!(alert = name, "officers could not be told: {error}");
         }
     }
