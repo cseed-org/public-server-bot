@@ -200,6 +200,18 @@ mod tests {
     }
 
     #[test]
+    fn one_person_is_pointed_to_help_a_few_times_an_hour() {
+        let help = Help::default();
+        for event in 1..=HELP_PER_HOUR as u64 {
+            assert!(help.claim(Id::new(1), Id::new(event), 1000), "{event}");
+            assert!(!help.claim(Id::new(1), Id::new(event), 1000), "again");
+        }
+        assert!(!help.claim(Id::new(1), Id::new(100), 1000));
+        assert!(help.claim(Id::new(2), Id::new(101), 1000));
+        assert!(help.claim(Id::new(1), Id::new(100), 1000 + HOUR));
+    }
+
+    #[test]
     fn whom_the_bot_pointed_to_help_is_forgotten_after_an_hour() {
         let help = Help::default();
         assert!(help.claim(Id::new(1), Id::new(10), 1000));

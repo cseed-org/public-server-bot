@@ -16,7 +16,7 @@ concurrency:
 
 env:
   # Keep this equal to the number of parts in the matrix below.
-  PARTS: 32
+  PARTS: 60
 
 jobs:
   mutants:
@@ -29,8 +29,9 @@ jobs:
       max-parallel: 10
       matrix:
         # Each shard takes its own part of the changes.
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+          20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+          40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,22 +48,32 @@ jobs:
           mkdir "$RUNNER_TEMP/mutants"
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/mutants"
           find "$RUNNER_TEMP/mutants" -name cargo-mutants -type f -exec cp {} ~/.cargo/bin/ \;
+      - name: Install cargo-nextest
+        env:
+          VERSION: 0.9.154
+          SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+        run: |
+          archive="cargo-nextest-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --silent --show-error --location "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C ~/.cargo/bin cargo-nextest
       # The step has its own limit, so that what it found is still kept when it runs out.
       - name: Break the code and run the tests
         timeout-minutes: 60
         env:
           SHARD: ${{ matrix.shard }}
+          # Has a limit for each test, in .config/nextest.toml.
+          NEXTEST_PROFILE: mutants
         run: |
           status=0
           # A change can make a test eat memory without end. Then only that test ends, instead of
           # the whole runner. In KiB, for each program.
           ulimit -v 6291456
           # Left out: `skip` with an endless list, which does just that.
-          cargo mutants --shard "$SHARD/$PARTS" --sharding round-robin --jobs 2 --timeout 90 --exclude 'src/testing/**' --exclude-re 'replace skip .*Vec::leak' -- --locked || status=$?
-          # 2: some were missed. 3: some ran out of time. Anything else is a broken run.
-          case "$status" in 0 | 2 | 3) ;; *) exit "$status" ;; esac
-          # The report counts only parts with this file as done.
-          touch mutants.out/finished
+          # nextest runs the tests of all programs side by side, and stops at the first failure.
+          # The time limit is for all tests together. Two runs side by side need about 130 seconds.
+          cargo mutants --shard "$SHARD/$PARTS" --sharding round-robin --jobs 2 --test-tool nextest --timeout 300 --exclude 'src/testing/**' --exclude-re 'replace skip .*Vec::leak' -- --locked || status=$?
+          scripts/mutation-part.sh "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -72,6 +83,8 @@ jobs:
             mutants.out/missed.txt
             mutants.out/timeout.txt
             mutants.out/finished
+            mutants.out/too-slow
+            mutants.out/tests-failed
           if-no-files-found: error
           retention-days: 14
 
