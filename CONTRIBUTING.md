@@ -27,7 +27,7 @@ scripts/mutation-report.test.sh
 scripts/release-by-tag.test.sh
 ```
 
-`cargo test` also checks rules for the code, tables and guides, such as who may send, how things are named and whether links work. Such a failure says what to do instead.
+`cargo test` also checks rules for the code, migrations and guides, such as who may send, how things are named and whether links work. Such a failure says what to do instead.
 
 It also runs gitleaks, zizmor and CodeQL, and on pull requests a test with the real dashboard. A failure on `main` opens an issue.
 

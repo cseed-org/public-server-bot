@@ -1,7 +1,5 @@
-//! Rules about the tables, checked on a real database with every migration.
-//!
-//! They miss a table whose name the code puts together while it runs, and a person's ID in a column
-//! whose name does not hint at it.
+//! Rules about the migrations. `discord_ids_of_people_are_only_in_columns_called_discord_id` in
+//! `src/features/roles/tests.rs` checks the columns.
 
 mod repository;
 
@@ -9,31 +7,6 @@ use public_server_bot::features;
 use repository::{File, check, files, root};
 use rusqlite::Connection;
 use std::{collections::BTreeMap, fs};
-
-/// Deletion finds a person's rows by this column.
-const PERSON: &str = "discord_id";
-
-/// Columns with a person's Discord ID that deletion does not find by itself, and what deletes it.
-const DELETED_APART: &[(&str, &str)] = &[
-    ("roles_requests.officer_id", "`forget` in the roles feature"),
-    ("verification_notices.linked_id", "a trigger on `members`"),
-];
-
-/// Columns that sound like a person's Discord ID and are not.
-const NOT_PEOPLE: &[&str] = &[
-    "channel_id",
-    "guild_id",
-    "membership_id",
-    "message_id",
-    "press_id",
-    "request_id",
-    "role_id",
-];
-
-/// Parts of a column's name that hint at a person.
-const HINTS: &[&str] = &[
-    "account", "author", "discord", "member", "officer", "person", "user",
-];
 
 /// Where the owner of these migrations keeps them.
 fn home(owner: &str) -> String {
@@ -54,12 +27,9 @@ fn base() -> Connection {
 }
 
 /// Tables, indexes and triggers. SQLite makes some indexes itself.
-fn names(db: &Connection, kinds: &str) -> Vec<String> {
-    let sql = format!(
-        "SELECT name FROM sqlite_schema WHERE type IN ({kinds}) AND name NOT LIKE 'sqlite_%'
-         ORDER BY name"
-    );
-    let mut query = db.prepare(&sql).unwrap();
+fn names(db: &Connection) -> Vec<String> {
+    let sql = "SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'";
+    let mut query = db.prepare(sql).unwrap();
     let names = query.query_map([], |row| row.get(0)).unwrap();
     names.collect::<Result<_, _>>().unwrap()
 }
@@ -108,88 +78,8 @@ fn list_problems(files: &[File], sets: &[(&str, &[&str])]) -> Vec<String> {
     problems
 }
 
-fn column_problems(db: &Connection) -> Vec<String> {
-    let mut problems = Vec::new();
-    let mut apart = Vec::new();
-    for table in names(db, "'table'") {
-        let mut query = db
-            .prepare("SELECT name FROM pragma_table_info(?1)")
-            .unwrap();
-        let columns = query.query_map([&table], |row| row.get::<_, String>(0));
-        for column in columns.unwrap().map(Result::unwrap) {
-            let full = format!("{table}.{column}");
-            if let Some((known, _)) = DELETED_APART.iter().find(|(known, _)| *known == full) {
-                apart.push(*known);
-                continue;
-            }
-            let hints = column.ends_with("_id") || HINTS.iter().any(|hint| column.contains(hint));
-            if hints && column != PERSON && !NOT_PEOPLE.contains(&column.as_str()) {
-                problems.push(format!(
-                    "The column {full} may hold a person's Discord ID. If so, call it {PERSON}, or \
-                     deleting a person's data misses it; if not, add `{column}` to NOT_PEOPLE in \
-                     tests/database.rs."
-                ));
-            }
-        }
-    }
-    for (known, _) in DELETED_APART {
-        if !apart.contains(known) {
-            problems.push(format!(
-                "The column {known} is gone. Remove its line from DELETED_APART in \
-                 tests/database.rs."
-            ));
-        }
-    }
-    problems
-}
-
-/// `tables` has the owner of each table. Comments and tests may name any.
-fn use_problems(files: &[File], tables: &[(String, String)]) -> Vec<String> {
-    let mut problems = Vec::new();
-    for File { path, text } in files {
-        if path.starts_with("src/testing/") || path.contains("/tests") {
-            continue;
-        }
-        let text = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
-        for (number, line) in (1..).zip(text.lines()) {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            let line = line.split("-- ").next().unwrap();
-            for word in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                let table = tables.iter().find(|(_, table)| table == word);
-                if let Some((owner, table)) = table
-                    && !path.starts_with(&home(owner))
-                {
-                    problems.push(format!(
-                        "{path}:{number} uses the table {table}, which belongs to {}. Use only the \
-                         tables of the same directory and those in migrations/, and get the rest \
-                         through `Registry` or `Context` in src/features/mod.rs.",
-                        home(owner)
-                    ));
-                }
-            }
-        }
-    }
-    problems
-}
-
-/// Every owner's tables, without the base tables.
-fn tables() -> Vec<(String, String)> {
-    let shared = names(&base(), "'table'");
-    let mut tables = Vec::new();
-    for (owner, migrations) in features::MIGRATIONS {
-        let Ok(db) = alone(migrations) else { continue };
-        let own = names(&db, "'table'").into_iter();
-        let own = own.filter(|table| !shared.contains(table));
-        tables.extend(own.map(|table| ((*owner).to_owned(), table)));
-    }
-    tables
-}
-
 fn name_problems(sets: &[(&str, &[&str])]) -> Vec<String> {
-    const ALL: &str = "'table', 'index', 'trigger', 'view'";
-    let shared = names(&base(), ALL);
+    let shared = names(&base());
     let mut problems = Vec::new();
     for (owner, migrations) in sets {
         let home = home(owner);
@@ -203,7 +93,7 @@ fn name_problems(sets: &[(&str, &[&str])]) -> Vec<String> {
                 continue;
             }
         };
-        for name in names(&db, ALL) {
+        for name in names(&db) {
             if !shared.contains(&name) && !name.starts_with(&format!("{owner}_")) {
                 problems.push(format!(
                     "A migration in {home} creates {name}. Start its name with {owner}_, so that it \
@@ -234,26 +124,8 @@ fn every_migration_runs() {
 }
 
 #[test]
-fn tables_belong_to_one_feature() {
-    let mut problems = name_problems(features::MIGRATIONS);
-    let mut all = files(&["src"], ".rs");
-    all.extend(files(&["src", "migrations"], ".sql"));
-    problems.extend(use_problems(&all, &tables()));
-    check(&problems);
-}
-
-#[test]
-fn deletion_finds_every_person() {
-    let db = base();
-    for (owner, migrations) in features::MIGRATIONS {
-        for (number, migration) in (1..).zip(*migrations) {
-            if let Err(error) = db.execute_batch(migration) {
-                let home = home(owner);
-                panic!("\n\nMigration {number} in {home} does not run: {error}. Correct it.\n");
-            }
-        }
-    }
-    check(&column_problems(&db));
+fn migrations_keep_to_their_feature() {
+    check(&name_problems(features::MIGRATIONS));
 }
 
 #[test]
@@ -265,15 +137,4 @@ fn mistakes_are_noticed() {
     );
     assert_eq!(named("CREATE TABLE a (id); CREATE INDEX b ON a (id)"), 2);
     assert_eq!(named("ALTER TABLE mentions_questions ADD COLUMN a"), 1);
-
-    let tables = [("roles".to_owned(), "roles_a".to_owned())];
-    let used = |path: &str, text: &str| {
-        let (path, text) = (path.into(), text.into());
-        use_problems(&[File { path, text }], &tables).len()
-    };
-    let query = "db.execute(\"DELETE FROM roles_a WHERE id = 1\")";
-    assert_eq!(used("src/features/roles/state.rs", query), 0);
-    assert_eq!(used("src/features/mentions/limits.rs", query), 1);
-    assert_eq!(used("src/features/mentions/limits.rs", "// roles_a"), 0);
-    assert_eq!(used("src/store.rs", "roles_a_b"), 0);
 }

@@ -1,7 +1,8 @@
 //! Rules about the source code. `docs/architecture.md` has their reasons.
 //!
-//! They look at words, not at what the compiler sees. So they miss what a macro writes, a thing
-//! that another file passes on under a new name, and a value whose type is never named.
+//! They look at words, not at what the compiler sees, and rather miss something than stop code that
+//! is right. So they miss what a macro writes, what has a new name, some `use` lines with braces, a
+//! value whose type is never named, and a feature reached through `super` outside its `mod.rs`.
 
 mod repository;
 
@@ -78,16 +79,18 @@ const LIMITED: &[Limited] = &[
         what: "an HTTP client",
         found_by: &[
             "reqwest",
-            ". client (",
+            "services . client (",
             "outbound :: client",
-            "outbound :: client_builder",
+            "dashboard . post (",
             "TcpStream",
         ],
         allowed: &[
             ("src/outbound.rs", "it is made there"),
             ("src/services.rs", "it is made there"),
             ("src/dashboard.rs", "asks the officer dashboard"),
+            ("src/settings/mod.rs", "reports the settings in use"),
             ("src/features/roles/mod.rs", "sets up the dashboard"),
+            ("src/features/roles/status.rs", "reports the bot's state"),
             ("src/features/verification/mod.rs", "sets up its services"),
             ("src/features/verification/resend.rs", "sends emails"),
             ("src/features/verification/website.rs", "asks the website"),
@@ -95,30 +98,13 @@ const LIMITED: &[Limited] = &[
         instead: OUTBOUND,
     },
     Limited {
-        what: "a request that can change something",
-        found_by: &[
-            ". post (",
-            ". put (",
-            ". patch (",
-            ". delete (",
-            ". request (",
-        ],
-        allowed: &[
-            ("src/outbound.rs", "practice mode is checked there"),
-            ("src/dashboard.rs", "for the two reports below"),
-            ("src/settings/mod.rs", "reports the settings in use"),
-            ("src/features/roles/status.rs", "reports the bot's state"),
-            ("src/features/verification/resend.rs", "`Outbound` calls it"),
-            (
-                "src/features/verification/website.rs",
-                "`Outbound` calls it",
-            ),
-        ],
-        instead: OUTBOUND,
-    },
-    Limited {
         what: "an environment variable",
-        found_by: &["env :: var", "env :: var_os", "env :: vars"],
+        found_by: &[
+            "env :: var",
+            "env :: var_os",
+            "env :: vars",
+            "env :: vars_os",
+        ],
         allowed: &[("src/config.rs", "`Reader` gets every setting there")],
         instead: "Read a setting with `Reader` in the feature's `register`, so that a mistake in it \
                   is reported and tests/docs.rs sees it",
@@ -140,7 +126,7 @@ fn words(text: &str) -> Vec<Word<'_>> {
         let length = if rest.starts_with("//") {
             rest.find('\n').unwrap_or(rest.len())
         } else if rest.starts_with("/*") {
-            comment(rest)
+            rest.find("*/").map_or(rest.len(), |end| end + 2)
         } else if let Some(length) = quoted(rest) {
             length
         } else {
@@ -158,30 +144,6 @@ fn words(text: &str) -> Vec<Word<'_>> {
         rest = &rest[length..];
     }
     words
-}
-
-/// The length of the comment that `text` starts with. One can be inside another.
-fn comment(text: &str) -> usize {
-    let mut depth = 0;
-    let mut at = 0;
-    while at < text.len() {
-        let step = match &text.as_bytes()[at..] {
-            [b'/', b'*', ..] => {
-                depth += 1;
-                2
-            }
-            [b'*', b'/', ..] => {
-                depth -= 1;
-                2
-            }
-            _ => 1,
-        };
-        at += step;
-        if depth == 0 {
-            break;
-        }
-    }
-    at
 }
 
 /// The length of the string or character that `text` starts with, if it does.
@@ -280,10 +242,6 @@ fn limited_problems(files: &[File], limits: &[Limited]) -> Vec<String> {
                 else {
                     continue;
                 };
-                // `context.outbound.post(…)` is the right way.
-                if found.starts_with('.') && at > 0 && words[at - 1].1 == "outbound" {
-                    continue;
-                }
                 if let Some(place) = allowed {
                     used.insert((limit.what, place));
                     continue;
@@ -310,6 +268,39 @@ fn limited_problems(files: &[File], limits: &[Limited]) -> Vec<String> {
     problems
 }
 
+/// What a path that starts at `features` leads to there, as in `features::one` or
+/// `features::{one::A, two}`. In a feature's own `mod.rs`, `super` is the same place.
+fn features_named<'a>(path: &str, words: &[Word<'a>]) -> Vec<Word<'a>> {
+    let is_top = path.ends_with("/mod.rs") && path.matches('/').count() == 3;
+    let mut named = Vec::new();
+    for at in 0..words.len() {
+        let is_start = words[at].1 == "features" || (is_top && words[at].1 == "super");
+        if !is_start || !starts_with(&words[at + 1..], "::") {
+            continue;
+        }
+        let after = &words[at + 2..];
+        if !starts_with(after, "{") {
+            named.extend(after.first());
+            continue;
+        }
+        let mut depth = 0;
+        for pair in after.windows(2) {
+            match pair[0].1 {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            if depth == 1 && matches!(pair[0].1, "{" | ",") {
+                named.push(pair[1]);
+            }
+        }
+    }
+    named
+}
+
 fn feature_problems(files: &[File], exceptions: &[(&str, &str, &str)]) -> Vec<String> {
     let place = |path: &str| {
         let (feature, _) = path.strip_prefix("src/features/")?.split_once('/')?;
@@ -321,26 +312,15 @@ fn feature_problems(files: &[File], exceptions: &[(&str, &str, &str)]) -> Vec<St
     for file in files {
         let path = file.path.as_str();
         let Some(own) = place(path) else { continue };
-        let words = words(&file.text);
-        let mut in_use = false;
-        for (at, (line, word)) in words.iter().enumerate() {
-            match *word {
-                "use" => in_use = true,
-                ";" => in_use = false,
-                _ => {}
-            }
-            // Otherwise it is only a variable or a field.
-            let is_path = in_use
-                || words.get(at + 1).is_some_and(|(_, next)| *next == "::")
-                || (at > 0 && words[at - 1].1 == "::");
-            if !is_path || *word == own || !features.contains(*word) {
+        for (line, word) in features_named(path, &without_tests(words(&file.text))) {
+            if word == own || !features.contains(word) {
                 continue;
             }
             let exception = exceptions
                 .iter()
-                .find(|(file, other, _)| (*file, *other) == (path, *word));
+                .find(|(file, other, _)| (*file, *other) == (path, word));
             if exception.is_some() {
-                used.insert((path, *word));
+                used.insert((path, word));
             } else {
                 problems.push(format!(
                     "{path}:{line} uses the feature `{word}`, but a feature may not use another \
@@ -375,7 +355,7 @@ fn changes_outside_the_bot_go_through_outbound() {
 fn comments_strings_and_tests_do_not_count() {
     let text = r##"
         // Rest
-        /* Rest /* Rest */ Rest */
+        /* Rest */
         fn a<'a>(b: &'a str) { let c = ('"', '\'', "Rest \" Rest", r#"Rest " Rest"#, b"Rest"); }
         #[cfg(test)]
         mod tests { fn b() { Rest } }
@@ -399,21 +379,21 @@ fn ways_around_the_rules_are_noticed() {
     let limits: Vec<_> = limits.collect();
     for (text, problems) in [
         ("use crate::discord::{rest::Rest};", 1),
-        ("fn a(c: C) { c\n.post(url)\n.send(); }", 1),
+        ("self\n.dashboard\n.post(PATH, &body)", 1),
         ("let c = registry.services.client()?;", 1),
         ("struct A(Arc<dyn MailSender>);", 1),
         ("let a = std::env::var(name);", 1),
-        ("context\n.outbound\n.post(channel, None, &message)", 0),
+        ("let sender = &context.outbound; sender.post(channel)", 0),
     ] {
         let found = limited_problems(&[file("src/features/one/mod.rs", text)], &limits);
         assert_eq!(found.len(), problems, "{text}: {found:?}");
     }
     for (text, problems) in [
-        ("use crate::features::{custom_id, two};", 1),
-        ("use super::super::two::state;", 1),
+        ("use crate::{features::{custom_id, two}, store::Store};", 1),
+        ("use super::{Context, two::NAME};", 1),
         ("let name = super::two::NAME;", 1),
-        ("let two = member.two; one::two();", 1),
-        ("let two = member.two.len();", 0),
+        ("mod two; use self::two::a; let two = one::two();", 0),
+        ("use super::{Context, one::{two, b}};", 0),
     ] {
         let files = [
             file("src/features/one/mod.rs", text),

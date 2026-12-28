@@ -1006,14 +1006,17 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
     assert!(columns.len() > 20);
     for (table, column) in columns {
         let person = ["user", "person", "account", "author", "officer", "owner"];
-        let suspect = column.ends_with("_id") || person.iter().any(|word| column.contains(word));
+        // SQLite does not care about case, but the deletion does.
+        let lower = column.to_lowercase();
+        let suspect = lower.ends_with("_id") || person.iter().any(|word| lower.contains(word));
         let known = column == "discord_id"
             || NOT_A_PERSON.contains(&column.as_str())
             || CLEARED.contains(&format!("{table}.{column}").as_str())
             || format!("{table}.{column}") == FEATURE;
         assert!(
             !suspect || known,
-            "{table}.{column}: does it hold a person's Discord ID?"
+            "{table}.{column}: does it hold a person's Discord ID? Then call it discord_id, or the \
+             deletion misses it. If not, add it to NOT_A_PERSON."
         );
     }
 }

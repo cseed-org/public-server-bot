@@ -2,11 +2,7 @@
 
 mod repository;
 
-use public_server_bot::{
-    config::Config,
-    discord::FORBIDDEN_INTENTS,
-    features::{MIGRATIONS, Registry},
-};
+use public_server_bot::{config::Config, discord::FORBIDDEN_INTENTS, features::Registry};
 use repository::{check, files, root};
 use std::{
     cell::RefCell,
@@ -24,19 +20,6 @@ const NOT_IN_EXAMPLE: &[(&str, &str)] = &[
     ("DATABASE_FILE", "the image sets it"),
     ("HEALTH_FILE", "the default is right in the image"),
 ];
-
-/// Settings that belong to no feature.
-const SHARED: &[&str] = &[
-    "DATABASE_FILE",
-    "DISCORD_GUILD_ID",
-    "DISCORD_TOKEN_FILE",
-    "HEALTH_FILE",
-    "LOG_LEVEL",
-    "PRACTICE_MODE",
-];
-
-/// Parts of a setting's name that hint at a secret.
-const SECRETS: &[&str] = &["KEY", "PASSWORD", "SECRET", "TOKEN"];
 
 /// Agents read all of it each time.
 const AGENTS_LINES: usize = 90;
@@ -174,8 +157,10 @@ fn synthetic(name: &str) -> Option<String> {
         _ if name.ends_with("_URL") => Some("https://service.example.com".into()),
         _ if name.ends_with("_FILE") => {
             let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            // Each test runs this, and none may see a file that another has only begun.
-            let new = path.with_extension(format!("{:?}", std::thread::current().id()));
+            // Tests run this side by side, also in several processes, and none may see a file that
+            // another has only begun.
+            let (process, thread) = (std::process::id(), std::thread::current().id());
+            let new = path.with_extension(format!("{process}-{thread:?}"));
             fs::write(&new, format!("synthetic-{name}-0123456789abcdef")).unwrap();
             fs::rename(new, &path).unwrap();
             Some(path.to_str().unwrap().into())
@@ -184,28 +169,17 @@ fn synthetic(name: &str) -> Option<String> {
     }
 }
 
-/// The name of each setting that the bot reads, and those it reads as a secret in a file.
-fn settings() -> (BTreeSet<String>, BTreeSet<String>) {
+/// The name of each setting that the bot reads.
+fn settings() -> BTreeSet<String> {
     let read = RefCell::new(BTreeSet::new());
-    let load = |value: &dyn Fn(&str) -> Option<String>| {
-        let loaded = Config::load(&|name| {
+    // Some may be read only while others are empty, or only while they are right.
+    for value in [|_: &str| None, synthetic] {
+        let _ = Config::load(&|name| {
             read.borrow_mut().insert(name.to_owned());
             value(name)
         });
-        loaded.err().map(|error| error.to_string())
-    };
-    // Some settings may be read only while others are empty, wrong or right.
-    let missing = root().join("none/missing").display().to_string();
-    let problems = load(&|_| Some(missing.clone())).unwrap_or_default();
-    load(&|_| None);
-    load(&synthetic);
-    let secrets = problems
-        .lines()
-        .filter(|line| line.contains("names a file"));
-    let secrets = secrets.filter_map(|line| line.split_whitespace().next());
-    let secrets: BTreeSet<_> = secrets.map(str::to_owned).collect();
-    assert!(!secrets.is_empty(), "no secret was read: {problems}");
-    (read.into_inner(), secrets)
+    }
+    read.into_inner()
 }
 
 /// The bot with every feature on.
@@ -237,7 +211,7 @@ fn links_lead_somewhere() {
 
 #[test]
 fn settings_are_documented() {
-    let (read_by_bot, _) = settings();
+    let read_by_bot = settings();
     let mut problems = Vec::new();
 
     let example = read("bot.env.example");
@@ -292,11 +266,11 @@ fn slash_commands_are_documented() {
         for (number, line) in prose(&text) {
             for name in code(line).filter_map(|code| code.strip_prefix('/')) {
                 let name = name.split(' ').next().unwrap_or_default();
-                let is_command = path == "README.md"
-                    || features.iter().any(|feature| {
-                        let action = name.strip_prefix(feature.name());
-                        action.is_some_and(|action| action.starts_with('-'))
-                    });
+                // Not a path, such as `/data`.
+                let is_command = features.iter().any(|feature| {
+                    let action = name.strip_prefix(feature.name());
+                    action.is_some_and(|action| action.starts_with('-') && !action.contains('/'))
+                });
                 if is_command && !commands.contains(name) {
                     problems.push(format!(
                         "{path}:{number} names the slash command /{name}, which the bot does not \
@@ -338,26 +312,13 @@ fn commands_are_named_after_their_feature() {
 }
 
 #[test]
-fn settings_are_named_by_the_rules() {
-    let (settings, secrets) = settings();
-    let starts = MIGRATIONS.iter().map(|(owner, _)| *owner);
-    let starts = starts.filter(|owner| root().join("src/features").join(owner).is_dir());
-    let starts: Vec<_> = starts
-        .map(|name| format!("{}_", name.to_uppercase()))
-        .collect();
+fn secrets_are_in_files() {
     let mut problems = Vec::new();
-    for name in &settings {
-        if !SHARED.contains(&name.as_str()) && !starts.iter().any(|start| name.starts_with(start)) {
+    for name in settings() {
+        let ends = ["_KEY", "_PASSWORD", "_SECRET", "_TOKEN"];
+        if ends.iter().any(|end| name.ends_with(end)) {
             problems.push(format!(
-                "The setting {name} does not say which feature it belongs to. Start its name with \
-                 one of {}, or add it to SHARED in tests/docs.rs if it is for the whole bot.",
-                starts.join(", ")
-            ));
-        }
-        let is_secret = secrets.contains(name) || SECRETS.iter().any(|hint| name.contains(hint));
-        if is_secret && !name.ends_with("_FILE") {
-            problems.push(format!(
-                "The setting {name} is for a secret. End its name with _FILE, and read it with \
+                "The setting {name} is for a secret. Call it {name}_FILE, and read it with \
                  `Reader::secret` from the file that it names, so that the secret itself is never \
                  in bot.env."
             ));

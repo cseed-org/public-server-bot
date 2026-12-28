@@ -33,8 +33,8 @@ cargo test --locked  # or, for one module: cargo test --locked --lib store
 
 ## Add a setting
 
-1. Read it in the feature's `register` with `Reader`, and in roles and verification add it to `SETTINGS`, which decides whether the feature is off. `compose.yaml` needs no change.
-2. Add it to `bot.env.example` and [Configuration](docs/configuration.md). Read a secret with `Reader::secret`, and add it to [Fresh install](docs/deploy/fresh-install.md#4-add-the-secrets).
+1. Read it in the feature's `register` with `Reader`, and in roles and verification add it to `SETTINGS`, which decides whether the feature is off. The name starts with the feature. `compose.yaml` needs no change.
+2. Add it to `bot.env.example` and [Configuration](docs/configuration.md). A secret is a file, named `…_FILE`: read it with `Reader::secret`, and add it to [Fresh install](docs/deploy/fresh-install.md#4-add-the-secrets).
 3. If owners may change it, add it to `FIELDS` and `check_discord` in `src/settings/mod.rs`, and say in the pull request that [officer-dashboard](https://github.com/cseed-org/officer-dashboard/blob/main/docs/integrations.md#discord-bot-settings) needs it too, starting with `src/core/contracts.ts` and `server/internal/api/bot_settings.go`. Ship the bot first: a newer dashboard refuses an older bot's reports.
 4. [Test it](docs/development.md#test-one-feature).
 
