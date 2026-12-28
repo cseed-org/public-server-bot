@@ -3,3 +3,5 @@
 # A test that takes this long never ends, because the code was broken on purpose. The slowest one
 # needs about 32 seconds while two runs share the computer.
 slow-timeout = { period = "60s", terminate-after = 2, grace-period = "5s" }
+# These tests look at the text of the code, so they would fail for almost any change to it.
+default-filter = "not binary(architecture)"
