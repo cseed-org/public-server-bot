@@ -213,6 +213,9 @@ struct Roles {
     /// Questions to officers whether to delete someone's data that were answered with a press. The
     /// IDs are of messages, not people.
     pressed: Mutex<BTreeSet<Id<MessageMarker>>>,
+    /// Questions about deleted people that now tell officers to delete the data again. That text
+    /// must stay.
+    delete_again: Mutex<BTreeSet<Id<MessageMarker>>>,
 }
 
 /// Launchpad roles that the bot does not try to give again before this time: Discord refused, or
@@ -317,11 +320,18 @@ impl Roles {
             left_trouble: Mutex::default(),
             deletions: tokio::sync::Mutex::default(),
             pressed: Mutex::default(),
+            delete_again: Mutex::default(),
         }
     }
 
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn delete_again(&self) -> MutexGuard<'_, BTreeSet<Id<MessageMarker>>> {
+        self.delete_again
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Forgets what the bot remembers about this person outside the database.
@@ -453,7 +463,11 @@ impl Roles {
     async fn redact(&self, context: &Context) -> Result<Vec<Posted>, Failure> {
         let mut by_hand = Vec::new();
         for posted in state::redactions(&context.store).await? {
-            let text = messages::redacted(posted.request);
+            if self.delete_again().contains(&posted.message) {
+                state::redacted(&context.store, posted.message).await?;
+                continue;
+            }
+            let text = messages::taken_out(posted.request);
             let edited = if posted.channel == self.settings.channel {
                 let outbound = &context.outbound;
                 outbound.edit_officer_notice(posted.message, &text).await

@@ -1035,7 +1035,7 @@ async fn deletion_closes_open_requests_and_takes_the_person_out_of_the_messages(
     assert_eq!(redactions(), []);
     rig.tick().await;
     rig.tick().await;
-    assert_eq!(redactions(), [messages::redacted(1)], "once");
+    assert_eq!(redactions(), [messages::taken_out(1)], "once");
     assert_eq!(rig.requests().await, [""; 0]);
     // The old button does nothing any more.
     rig.press(&officer("yes:1")).await.unwrap();
@@ -1045,7 +1045,7 @@ async fn deletion_closes_open_requests_and_takes_the_person_out_of_the_messages(
     let rig = reviewed_builder().await;
     rig.press(&officer("forget:1")).await.unwrap();
     let edited = rig.fakes.world.effects().pop().unwrap();
-    assert!(matches!(edited, Effect::OfficerEdit(_, message) if message == messages::redacted(1)));
+    assert!(matches!(edited, Effect::OfficerEdit(_, message) if message == messages::taken_out(1)));
 }
 
 #[tokio::test]
@@ -1549,11 +1549,30 @@ enum Fault {
     DeletedAtFetch,
     DeletedAtChange,
     DeletedAtPost,
+    /// At the lookup or the response, this SQL breaks the database, maybe after a deletion.
+    Breaks {
+        deleted: bool,
+        at_lookup: bool,
+        sql: &'static str,
+    },
+    /// Discord takes the press, but refuses the answer to it.
+    AnswerRefused,
     /// The database cannot save any more once a message is posted. Messages cannot be edited.
     FullAtPost,
 }
 
 const CANNOT_SAVE: &str = "PRAGMA query_only = 1";
+/// Every deletion of a person writes this.
+const CANNOT_DELETE: &str = "CREATE TRIGGER fails BEFORE INSERT ON roles_state
+    WHEN NEW.name = 'last-deleted-request' BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+const REPAIR: &str = "PRAGMA query_only = 0; DROP TRIGGER IF EXISTS fails";
+/// Saving a decision finds no request, as if it was settled, and reading requests fails after that.
+const CANNOT_CHECK: &str = "ALTER TABLE roles_requests RENAME TO requests;
+    CREATE TABLE broken (value INTEGER);
+    CREATE VIEW roles_requests AS SELECT * FROM requests
+        WHERE (SELECT abs(value) FROM broken) IS NULL;
+    CREATE TRIGGER breaks INSTEAD OF UPDATE ON roles_requests
+        BEGIN INSERT INTO broken VALUES (1 << 63); END";
 
 const TOO_HIGH: SendError = SendError::Refused("the role is not below the bot's highest role");
 
@@ -1570,6 +1589,24 @@ impl Quirks {
         if self.has(fault) {
             self.set(Fault::None);
             state::forget(&self.store, Id::new(PERSON)).await.unwrap();
+        }
+    }
+
+    async fn break_at(&self, lookup: bool) {
+        let fault = *self.fault.lock().unwrap();
+        if let Fault::Breaks {
+            deleted,
+            at_lookup,
+            sql,
+        } = fault
+            && at_lookup == lookup
+        {
+            self.set(Fault::None);
+            if deleted {
+                state::forget(&self.store, Id::new(PERSON)).await.unwrap();
+            }
+            let breaks = move |db: &mut rusqlite::Connection| db.execute_batch(sql);
+            self.store.call(breaks).await.unwrap();
         }
     }
 }
@@ -1673,6 +1710,7 @@ impl ServerMembers for Quirks {
     fn fetch(&self, person: Id<UserMarker>) -> Boxed<'_, Result<Option<Member>, SendError>> {
         Box::pin(async move {
             self.delete_at(Fault::DeletedAtFetch).await;
+            self.break_at(true).await;
             self.world.fetch(person).await
         })
     }
@@ -1693,6 +1731,7 @@ impl InteractionReplies for Quirks {
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             self.delete_at(Fault::DeletedAtResponse).await;
+            self.break_at(false).await;
             self.world.respond(to, response).await
         })
     }
@@ -1702,6 +1741,9 @@ impl InteractionReplies for Quirks {
         to: &'a Interaction,
         message: &'a Outgoing,
     ) -> Boxed<'a, Result<(), SendError>> {
+        if self.has(Fault::AnswerRefused) {
+            return Box::pin(async { Err(SendError::Refused("synthetic")) });
+        }
         InteractionReplies::edit(&*self.world, to, message)
     }
 }
@@ -2309,6 +2351,98 @@ async fn a_deletion_during_an_approval_leaves_nothing_behind() {
         assert!(!text.contains(&PERSON.to_string()), "{text}");
         assert_eq!(text.contains("check it in Discord"), changes == 1);
     }
+}
+
+#[tokio::test]
+async fn officers_are_told_if_a_deletion_during_a_decision_is_not_complete() {
+    for (decision, at_lookup, sql, stored_again) in [
+        ("yes:1", false, CANNOT_DELETE, false),
+        ("no:1", false, CANNOT_DELETE, false),
+        // The role changes after the deletion, and that is stored.
+        ("yes:1", true, CANNOT_DELETE, true),
+        // Not even the decision can be saved.
+        ("yes:1", true, CANNOT_SAVE, false),
+        ("no:1", false, CANNOT_SAVE, false),
+    ] {
+        let mut rig = waiting_help().await;
+        let fault = Fault::Breaks {
+            deleted: true,
+            at_lookup,
+            sql,
+        };
+        quirks(&mut rig, fault);
+        rig.sql(|db| db.execute("UPDATE roles_requests SET message_id = 500", []))
+            .await;
+        rig.press(&officer(decision)).await.unwrap_err();
+        let told = rig.last_edit();
+        let what = format!("{decision} {fault:?}: {}", told.text);
+        assert!(told.text.contains("for them again"), "{what}");
+        assert!(!told.text.contains(&PERSON.to_string()), "{what}");
+        let check = told.text.contains("check it in Discord");
+        assert_eq!(check, stored_again, "{what}");
+        assert!(told.components.is_empty(), "{what}");
+        assert_eq!(rig.rows_about(PERSON).await > 0, stored_again, "{what}");
+
+        // Nothing replaces that text later.
+        rig.sql(|db| db.execute_batch(REPAIR)).await;
+        rig.minutes(5).await;
+        assert_eq!(officer_edits(&rig), [], "{what}");
+        assert_eq!(rig.sql(count_redactions).await, 0, "{what}");
+
+        rig.press(&officer("forget:400")).await.unwrap();
+        assert_eq!(rig.rows_about(PERSON).await, 0, "{what}");
+    }
+}
+
+/// After a restart, the bot no longer knows that something may still be stored.
+#[tokio::test]
+async fn a_late_clean_up_does_not_say_that_everything_was_deleted() {
+    let mut rig = waiting_help().await;
+    let fault = Fault::Breaks {
+        deleted: true,
+        at_lookup: false,
+        sql: CANNOT_SAVE,
+    };
+    quirks(&mut rig, fault);
+    rig.press(&officer("no:1")).await.unwrap_err();
+    rig.sql(|db| db.execute_batch(REPAIR)).await;
+    let rig = rig.restart(200, builders([])).await;
+    rig.minutes(5).await;
+    assert_eq!(officer_edits(&rig), [messages::taken_out(1)]);
+    let text = messages::taken_out(1).text;
+    assert!(!text.contains("deleted"), "{text}");
+}
+
+#[tokio::test]
+async fn officers_are_not_told_to_delete_someone_if_the_bot_cannot_check() {
+    let mut rig = waiting_help().await;
+    let fault = Fault::Breaks {
+        deleted: false,
+        at_lookup: false,
+        sql: CANNOT_CHECK,
+    };
+    quirks(&mut rig, fault);
+    rig.press(&officer("no:1")).await.unwrap_err();
+    assert_eq!(rig.last_edit(), messages::not_checked(1));
+    let text = messages::not_checked(1).text;
+    for advice in ["delete", "forget"] {
+        assert!(!text.contains(advice), "{text}");
+    }
+}
+
+fn officer_edits(rig: &Rig) -> Vec<Outgoing> {
+    let effects = rig.fakes.world.effects().into_iter();
+    effects
+        .filter_map(|effect| match effect {
+            Effect::OfficerEdit(_, message) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+fn count_redactions(db: &mut rusqlite::Connection) -> rusqlite::Result<i64> {
+    let count = "SELECT count(*) FROM roles_redactions";
+    db.query_row(count, [], |row| row.get(0))
 }
 
 #[tokio::test]

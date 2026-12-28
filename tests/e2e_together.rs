@@ -561,7 +561,7 @@ async fn someone_who_left_is_deleted_and_can_verify_again() {
     app.restart().await;
     let edits = "PATCH /api/v10/channels/300/messages/500";
     let edit = app.discord.wait_for(edits, 1).await;
-    assert!(edit.body.contains("data was deleted"), "{}", edit.body);
+    assert!(edit.body.contains("was taken out"), "{}", edit.body);
     app.stop().await;
     assert_eq!(app.tables_about(PERSON), ["verification_met"]);
 

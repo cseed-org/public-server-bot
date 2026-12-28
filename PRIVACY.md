@@ -25,7 +25,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 
 "Scrambled" means that the bot stores a code made from the address with a secret key. The key is not in the database. Without it, nobody can turn the code back into your address.
 
-**If you leave the server**, the bot deletes your unused code, a reminder you asked for, and a role it still owed you. After 30 days, it deletes everything else in the table that is about you. Only the bare list of the IDs that the bot has met stays. If you come back within the 30 days, the bot keeps the rest as if you had not left.
+**If you leave the server**, the bot deletes your unused code, a reminder you asked for, and a role it still owed you. After 30 days, it deletes everything else in the table that is about you. Only what is listed under 'This remains afterwards' stays. If you come back within the 30 days, the bot keeps the rest as if you had not left.
 
 The 30 days start when the bot notices that you left. If it was off at that moment, that is later. If many people seem to have left at once, officers have to confirm it first. If the bot could not check for more than 12 hours, the 30 days start again, because you may have come back. Just before it deletes your data, it asks Discord whether you are really gone. If Discord does not say, the bot waits and asks again. So it can take longer than 30 days.
 
@@ -54,7 +54,7 @@ The bot answers only in channels where officers turned this on, and in their thr
 
 ## What others in the server can see
 
-Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers see requests for help, role changes and notices about a second account in their channel. The server's owner, its administrators, and anyone whom officers allow with a setting can see that channel too.
+Your roles. Everyone in the server can see that you have the Member role or a Launchpad role. If you press **Use my cseed name**, everyone sees that name too. When you press a button or use a command, only you can see the bot's answer. When you @mention the bot, everyone who can see the channel can see its answer. Officers see requests for help, role changes and notices about a second account in their channel. The server's owner, its administrators, and anyone whom officers or owners allow with a setting can see that channel too.
 
 ## How to have your data deleted
 
