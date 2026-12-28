@@ -18,8 +18,8 @@ use crate::{
     features::parse_custom_id,
     officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
-        AccountList, Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp,
-        OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders,
+        AccountList, Existing, InteractionReplies, Mail, MailSender, MemberLookup, NOT_SENT,
+        NotSetUp, OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders,
         ServerMembers,
     },
     store::Store,
@@ -1147,14 +1147,17 @@ async fn discord_ids_of_people_are_only_in_columns_called_discord_id() {
     assert!(columns.len() > 20);
     for (table, column) in columns {
         let person = ["user", "person", "account", "author", "officer", "owner"];
-        let suspect = column.ends_with("_id") || person.iter().any(|word| column.contains(word));
+        // SQLite does not care about case, but the deletion does.
+        let lower = column.to_lowercase();
+        let suspect = lower.ends_with("_id") || person.iter().any(|word| lower.contains(word));
         let known = column == "discord_id"
             || NOT_A_PERSON.contains(&column.as_str())
             || CLEARED.contains(&format!("{table}.{column}").as_str())
             || format!("{table}.{column}") == FEATURE;
         assert!(
             !suspect || known,
-            "{table}.{column}: does it hold a person's Discord ID?"
+            "{table}.{column}: does it hold a person's Discord ID? Then call it discord_id, or the \
+             deletion misses it. If not, add it to NOT_A_PERSON."
         );
     }
 }
@@ -1391,6 +1394,20 @@ async fn an_alert_that_could_not_be_sent_is_sent_later() {
     signals.note::<()>(Service::Discord, &Err(SendError::Closed));
     alerts.report(&signals, &fakes.context).await;
     assert_eq!(alerts.failing(), []);
+}
+
+#[tokio::test]
+async fn an_alert_that_was_certainly_not_sent_needs_no_second_failure() {
+    let fakes = Fakes::new();
+    let (signals, mut alerts) = (Signals::default(), Alerts::default());
+    signals.note::<()>(Service::Email, &Err(SendError::Refused("synthetic")));
+    fakes.world.fail_with(Some(NOT_SENT));
+    alerts.report(&signals, &fakes.context).await;
+    fakes.world.fail_with(None);
+    for _ in 0..2 {
+        alerts.report(&signals, &fakes.context).await;
+        assert_eq!(fakes.world.effects().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1796,6 +1813,8 @@ enum Fault {
     MembersRefused,
     /// Discord posts the message or changes the role, but the bot never hears so.
     AnswerLost,
+    /// Discord could not take the message, and the bot knows it.
+    NotSent,
     /// Posting takes a moment.
     Slow,
     EditRefused,
@@ -1916,6 +1935,9 @@ impl OfficerNotices for Quirks {
             let now = self.clock.now();
             if nonce.is_some() {
                 self.tries.lock().unwrap().push(now);
+            }
+            if self.has(Fault::NotSent) {
+                return Err(NOT_SENT);
             }
             if self.has(Fault::Slow) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2481,6 +2503,25 @@ async fn a_lost_answer_does_not_repeat_the_question() {
     let text = rig.last_edit().text;
     assert!(text.contains(&format!("Search <#{CHANNEL}>")), "{text}");
     assert!(text.ends_with(": 1"), "{text}");
+}
+
+#[tokio::test]
+async fn a_question_that_was_certainly_not_sent_leaves_no_copy_to_look_for() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    let quirks = quirks(&mut rig, Fault::NotSent);
+    let ask = press_by(PERSON, &[], "help:asked");
+    rig.press(&ask).await.unwrap();
+    rig.minutes(5).await;
+    assert_eq!(quirks.tries.lock().unwrap().len(), 6, "it need not wait");
+    quirks.set(Fault::None);
+    rig.minutes(1).await;
+    assert_eq!(rig.notices_with("Help request"), 1);
+    rig.press(&officer(&format!("forget:{PERSON}")))
+        .await
+        .unwrap();
+    let text = rig.last_edit().text;
+    assert!(!text.contains("Search"), "{text}");
 }
 
 #[tokio::test]
@@ -3338,10 +3379,10 @@ async fn nothing_is_lost_while_notices_are_held_back() {
 struct SmallDisk(tempfile::TempDir);
 
 impl SmallDisk {
-    /// `None` without `SMALL_DISK`, which names a small file system. See `docs/testing.md`.
-    fn new() -> Option<Self> {
-        let place = std::env::var_os("SMALL_DISK")?;
-        Some(Self(tempfile::tempdir_in(place).unwrap()))
+    fn new() -> Self {
+        let place = std::env::var_os("SMALL_DISK");
+        let place = place.expect("Set SMALL_DISK to a small file system: see docs/development.md");
+        Self(tempfile::tempdir_in(place).unwrap())
     }
 
     fn fill(&self) {
@@ -3390,10 +3431,9 @@ impl RoleChanges for SmallDisk {
 }
 
 #[tokio::test]
+#[ignore = "needs SMALL_DISK, see docs/development.md"]
 async fn a_full_disk_is_never_taken_for_success() {
-    let Some(disk) = SmallDisk::new().map(Arc::new) else {
-        return;
-    };
+    let disk = Arc::new(SmallDisk::new());
     let mut rig = Rig::new(builders([])).await;
     disk.hold(&mut rig);
     let store = rig.fakes.context.store.clone();

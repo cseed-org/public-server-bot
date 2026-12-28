@@ -141,6 +141,11 @@ pub trait ChannelMessages: Send + Sync {
     fn check_access(&self, channel: Id<ChannelMarker>) -> Boxed<'_, Result<(), SendError>>;
 }
 
+/// This try certainly sent nothing, and a later one may work. After any other `Temporary`, Discord
+/// may have done what it was asked although its answer was lost.
+pub const NOT_SENT: SendError =
+    SendError::Temporary("Discord could not take it yet, so nothing was sent");
+
 /// The message to start a thread from was deleted. Nobody has to fix that.
 pub const MESSAGE_GONE: SendError = SendError::Refused("the message was deleted");
 

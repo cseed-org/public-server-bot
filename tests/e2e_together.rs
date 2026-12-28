@@ -405,6 +405,8 @@ async fn a_second_account_waits_for_a_private_channel_and_can_be_deleted() {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
+            // Otherwise the next run could hide that this one never sent it.
+            assert_eq!(notices(&app, &told), 1);
             app.restart().await;
             until(|| app.is_healthy()).await;
             app.stop().await;

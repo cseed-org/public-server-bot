@@ -15,7 +15,7 @@ use crate::{
     error::{Failure, SendError},
     features::Context,
     officer_channel::HELD_BACK,
-    outbound::{Mail, Outgoing, RoleAction, RoleChange, Sent},
+    outbound::{Mail, NOT_SENT, Outgoing, RoleAction, RoleChange, Sent},
 };
 use rusqlite::{OptionalExtension as _, params};
 use secrecy::SecretString;
@@ -556,9 +556,9 @@ impl Verification {
         if sent == Ok(Sent::Yes) {
             return;
         }
-        // Some alerts have only one occasion, so one that is held back is kept. One in practice mode
-        // is not, and must not silence the next one.
-        let keep = sent == Err(HELD_BACK);
+        // Some alerts have only one occasion, so one that was certainly not sent is kept.
+        // One in practice mode is not, and must not silence the next one.
+        let keep = matches!(sent, Err(HELD_BACK | NOT_SENT));
         let saved = context.store.call(move |db| {
             if keep {
                 notices::keep_alert(db, name, &text, now)
