@@ -76,7 +76,10 @@ async fn a_crash_logs_only_its_place() {
     const PRIVATE: &str = "private-words";
     let nothing = |_: &str| None;
     match std::env::var(CRASH).as_deref() {
-        Ok("bot") => drop(app::main(Some("healthcheck"), Arc::new(nothing)).await),
+        Ok("bot") => {
+            let check = ["healthcheck".to_owned()];
+            let _ = app::main(&check, Arc::new(nothing)).await;
+        }
         Ok("privacy_check") => drop(privacy_check::main(&nothing).await),
         _ => {
             for program in ["bot", "privacy_check"] {

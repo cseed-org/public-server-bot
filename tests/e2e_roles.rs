@@ -200,6 +200,30 @@ async fn a_help_request_survives_a_restart_and_is_answered_once() {
     app.assert_private(&[NAME]);
 }
 
+/// An older dashboard does not know the request. The bot works the same.
+#[tokio::test]
+async fn the_dashboard_hears_how_the_bot_is_doing() {
+    const STATUS: &str = "POST /api/bot/status";
+    let dashboard = dashboard(&["builder"]).await;
+    let mut app = TestApp::start(setup(&dashboard)).await;
+    let first = dashboard.wait_for(STATUS, 1).await;
+    let status: Value = serde_json::from_str(&first.body).unwrap();
+    assert_eq!(status["practiceMode"], false);
+    assert_eq!(status["checks"][0], json!({"name": "discord", "ok": true}));
+    app.discord.wait_for(CHANGE_LINE, 1).await;
+    // Right after the start again.
+    app.restart().await;
+    let second = dashboard.wait_for(STATUS, 2).await;
+    for sent in [first, second] {
+        assert!(sent.headers.contains("bearer synthetic-dashboard-token"));
+        for never in [NAME, &PERSON.to_string(), "synthetic"] {
+            assert!(!sent.body.contains(never), "{never}: {}", sent.body);
+        }
+    }
+    app.stop().await;
+    app.assert_private(&[NAME]);
+}
+
 #[tokio::test]
 async fn an_expired_dashboard_token_is_reported_and_changes_nothing() {
     let dashboard = dashboard(&["builder"]).await;

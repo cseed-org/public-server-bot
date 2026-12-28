@@ -631,11 +631,12 @@ async fn practice_mode_with_both_features_changes_nothing_outside() {
         !line.starts_with("GET ") && !answers && !line.ends_with("/commands")
     });
     assert!(changes.is_empty(), "{changes:#?}");
-    // The dashboard only hears which settings are in use, and that practice mode is one of them.
+    // The dashboard only hears which settings are in use, and how the bot is doing.
     let mut posts = services.dashboard.requests();
     posts.retain(|request| !request.line.starts_with("GET "));
-    let report = "POST /api/bot/settings/current";
-    assert!(posts.iter().all(|request| request.line == report));
+    let allowed = ["POST /api/bot/settings/current", "POST /api/bot/status"];
+    posts.retain(|request| !allowed.contains(&request.line.as_str()));
+    assert!(posts.is_empty(), "{posts:#?}");
 }
 
 /// Someone waits for a code and someone else for an officer when the bot stops.

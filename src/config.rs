@@ -59,7 +59,7 @@ impl Config {
                     discord_token,
                     guild_id,
                     practice_mode,
-                    database: database.unwrap_or_else(|| "data/bot.sqlite3".into()).into(),
+                    database: database.unwrap_or_else(|| DATABASE.into()).into(),
                     health_file: health_file(get),
                     log_level,
                     settings_fit: true,
@@ -69,6 +69,14 @@ impl Config {
             _ => Err(reader.finish()),
         }
     }
+}
+
+const DATABASE: &str = "data/bot.sqlite3";
+
+/// The import from the old bot needs only this path.
+pub fn database_file(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let path = Reader::new(get).text("DATABASE_FILE");
+    path.unwrap_or_else(|| DATABASE.into()).into()
 }
 
 /// The health check needs only this path, so it works without the other settings.

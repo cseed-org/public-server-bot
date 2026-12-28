@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     services::FakeAddresses,
     testing::{
-        BOT, Effect, Fakes, GUILD, Logs, TOKEN,
+        BOT, Effect, FakeClock, Fakes, GUILD, Logs, TOKEN,
         http::FakeHttp,
         payloads::{channel, member_json, overwrite, role, user},
     },
@@ -993,6 +993,21 @@ async fn the_dashboard_hears_which_settings_are_in_use() {
     refused["settings"]["practiceMode"] = json!(true);
     assert_eq!(reports(&rig)[2], refused);
     assert_eq!(reports(&rig).len(), 3);
+}
+
+/// A dashboard whose database was restored from a backup does not know what is in use now.
+#[tokio::test]
+async fn the_report_comes_again_once_a_day() {
+    let mut rig = Rig::new(&[]).await;
+    let clock = Arc::new(FakeClock::default());
+    rig.services.clock = clock.clone();
+    rig.dashboard.answer((REPORT, 200, json!({"ok": true})));
+    let mut follower = rig.follower().await;
+    for (seconds, expected) in [(0, 1), (REPORT_AGAIN - 1, 1), (1, 2), (1, 2)] {
+        clock.advance(seconds);
+        follower.report().await;
+        assert_eq!(reports(&rig).len(), expected);
+    }
 }
 
 /// The dashboard takes no ID twice, and no names, reasons or keys belong there.

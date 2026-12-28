@@ -5,6 +5,7 @@ use crate::{
     Boxed,
     error::{Failure, SendError},
     features::Context,
+    health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
     outbound::{Existing, Mail, MailSender, MemberLookup, Sent},
     store::Store,
@@ -21,8 +22,6 @@ const HOUR: i64 = 60 * 60;
 const REPEAT: i64 = 24 * HOUR;
 /// When something fails, recovers and fails again, they hear about it at most this often.
 const QUIET: i64 = HOUR;
-/// A failure that may pass by itself is reported once it has lasted this long.
-const PATIENCE: i64 = 5 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -105,14 +104,42 @@ pub struct Question {
 /// What was last seen of each service. Anything may note a result; [`Alerts::report`] tells
 /// officers later.
 #[derive(Debug, Default)]
-pub struct Signals(Mutex<BTreeMap<Service, Option<Trouble>>>);
+pub struct Signals {
+    /// What officers have not been told about yet.
+    new: Mutex<BTreeMap<Service, Option<Trouble>>>,
+    uses: Mutex<BTreeMap<Service, Use>>,
+}
 
 impl Signals {
     fn set(&self, service: Service, trouble: Option<Trouble>) {
-        self.0
+        let lasting = trouble.as_ref().map(|trouble| trouble.lasting);
+        let mut uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = uses.get(&service).copied();
+        uses.insert(service, Use::again(before, lasting));
+        drop(uses);
+        self.new
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(service, trouble);
+    }
+
+    /// The services among these that were used since the bot started.
+    fn used(&self, services: &[Service]) -> Vec<Use> {
+        let uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let used = services.iter().filter_map(|service| uses.get(service));
+        used.copied().collect()
+    }
+
+    /// Whether the last use of any of these worked. `None` before the first one.
+    pub fn last_worked(&self, services: &[Service]) -> Option<bool> {
+        let used = self.used(services).into_iter();
+        used.max_by_key(|one| one.last).map(Use::works)
+    }
+
+    /// Whether all of these worked the last time. `None` before the first use of any.
+    pub fn all_work(&self, services: &[Service]) -> Option<bool> {
+        let used = self.used(services);
+        (!used.is_empty()).then(|| used.into_iter().all(Use::works))
     }
 
     pub fn works(&self, service: Service) {
@@ -134,7 +161,7 @@ impl Signals {
                 service,
                 Trouble {
                     text: Failure::from(*error).0,
-                    lasting: matches!(error, SendError::Refused(_) | SendError::Limited),
+                    lasting: error.is_lasting(),
                     question: None,
                 },
             ),
@@ -143,7 +170,7 @@ impl Signals {
 
     /// Puts back what officers could not be told yet, unless something newer is known.
     fn put_back(&self, service: Service, trouble: Option<Trouble>) {
-        self.0
+        self.new
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(service)
@@ -151,7 +178,7 @@ impl Signals {
     }
 
     fn take(&self) -> BTreeMap<Service, Option<Trouble>> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.new.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -220,7 +247,7 @@ impl History {
         } else {
             QUIET
         };
-        (trouble.lasting || now - since >= PATIENCE)
+        (trouble.lasting || now - since >= PATIENCE.as_secs().cast_signed())
             && self.alerted_at.is_none_or(|at| now - at >= wait)
     }
 }
@@ -287,7 +314,7 @@ impl Alerts {
                         tracing::error!("officers could not be told about a failure: {error}");
                         // Keep that they do not know, or that they were not told of the recovery.
                         if trouble.is_none() {
-                            signals.works(service);
+                            signals.put_back(service, None);
                             continue;
                         }
                     }

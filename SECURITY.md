@@ -29,7 +29,7 @@ Report vulnerabilities in the bot and its supported deployment, including:
 - Reading, logging or storing messages that do not directly @mention the bot.
 - Tokens, keys, emails or codes in logs, errors, the database or the image.
 - Making the bot ping people, or send messages or emails to people who did not ask for them.
-- Changes made while practice mode is on. Three kinds are intended: the bot sets its own slash commands on the server, because officers need them to practice, it tells the officer dashboard which settings it uses, and it answers the person who pressed a button or used a command. A new answer in a channel is private, but a button can also update the message it belongs to, and everyone who sees that message sees the change.
+- Changes made while practice mode is on. Three kinds are intended: the bot sets its own slash commands on the server, because officers need them to practice, it tells the officer dashboard which settings it uses and how it is doing, and it answers the person who pressed a button or used a command. A new answer in a channel is private, but a button can also update the message it belongs to, and everyone who sees that message sees the change.
 - The container's isolation, and the GitHub Actions workflows.
 
 ### The older bot's Member role

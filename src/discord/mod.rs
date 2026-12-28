@@ -298,7 +298,7 @@ pub async fn run(
         bot: None,
         guild_available: false,
     };
-    let store = context.store.clone();
+    let (store, vitals) = (context.store.clone(), context.vitals.clone());
     // A long job, such as a backup, can keep the database busy. The loop never waits for the
     // answer, and only counts the health checks since one last came.
     let checking = check_database(&store, gateway.health_interval);
@@ -388,6 +388,7 @@ pub async fn run(
                 None => tracing::info!("the database works again"),
             }
         }
+        vitals.note(connected, problem.is_none());
         let now_healthy = connected
             && gateway.settings_fit
             && session.guild_available
