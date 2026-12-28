@@ -8,7 +8,7 @@ The bot has its own database. It holds no names, no email addresses and no messa
 
 | What | Why | For how long |
 | --- | --- | --- |
-| The Discord ID of everyone in the server, and how far the invitation to verify got | To invite new people once, and never twice | Until 30 days after you leave the server, or until officers delete it. A bare list of the IDs that the bot has met stays even then |
+| The Discord ID of everyone in the server, and how far the invitation to verify got. This includes people whom the older bot had met, also if they have left since, and whether they wanted no messages | To invite new people once, and never twice | Until 30 days after you leave the server, or until officers delete it. A bare list of the IDs that the bot has met stays even then |
 | Each time you ask for a code: your Discord ID, the time, a scrambled form of the address, and whether it counts towards the address's own limits | To limit how many codes are sent | 30 days |
 | Your current code, scrambled, and the ID of the membership it is for | To check the code you enter | 10 minutes after it is sent. It is deleted within about 6 hours after that, or as soon as you use it |
 | Each wrong code: your Discord ID, the time, and a scrambled form of the address, but not what you typed | To stop guessing | The address part for 30 days at most. The rest until you have verified and the address part is gone, until 30 days after you leave the server, or until officers delete it |

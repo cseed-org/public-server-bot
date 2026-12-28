@@ -2249,6 +2249,20 @@ async fn people_from_the_old_bot_get_no_invitation() {
     // What someone asked the new bot for still comes.
     assert_eq!(sent, [vec![reminder], invite(406)].concat());
 
+    // A repaired database can lack that the bot had met someone whose invitation is waiting.
+    for sql in [
+        "INSERT INTO verification_people VALUES (407, 'invite_due', 0)",
+        "INSERT INTO verification_people VALUES (408, 'invite_due', 0)",
+    ] {
+        bot.run(sql).await;
+    }
+    assert!(take_over(&bot, 407, true).await);
+    assert!(take_over(&bot, 408, false).await);
+    for who in [407, 408] {
+        bot.fakes.world.join(newcomer(who, 120));
+    }
+    assert_eq!(bot.days(1).await, []);
+
     // What officers deleted does not come back with another import.
     bot.run("DELETE FROM verification_people WHERE discord_id = 401")
         .await;

@@ -243,19 +243,22 @@ pub(crate) fn take_over(
     now: i64,
 ) -> rusqlite::Result<bool> {
     let new = meet(db, who)?;
-    if new && opted_out {
-        db.execute(
-            "INSERT OR IGNORE INTO verification_people (discord_id, stage, due_at)
-             VALUES (?1, 'declined', ?2)",
-            [sql(who), now],
-        )?;
-    } else if opted_out {
+    if opted_out {
         // A reminder comes only if they asked this bot for it, which is newer.
         db.execute(
             "UPDATE verification_people SET stage = 'declined' WHERE discord_id = ?1
              AND stage NOT IN ('reminder_due', 'reminder_practiced', 'reminding', 'reminded')",
             [sql(who)],
         )?;
+        // For anyone else without a row, officers deleted their data since. It stays deleted, and
+        // having met them is enough.
+        if new {
+            db.execute(
+                "INSERT OR IGNORE INTO verification_people (discord_id, stage, due_at)
+                 VALUES (?1, 'declined', ?2)",
+                [sql(who), now],
+            )?;
+        }
     } else {
         db.execute(
             "UPDATE verification_people SET stage = 'seen' WHERE discord_id = ?1
@@ -263,7 +266,6 @@ pub(crate) fn take_over(
             [sql(who)],
         )?;
     }
-    // Without a row above, their data was deleted since, and stays so: having met them is enough.
     Ok(new)
 }
 

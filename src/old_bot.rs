@@ -1,7 +1,8 @@
 //! Takes over from the old bot whom it had met, and who wants no messages. An operator runs this
 //! once, while neither bot runs. See `docs/runbook.md`.
 //!
-//! It prints only counts. The old bot's file is read, never opened: `SQLite` works on a copy.
+//! It prints only counts. The old bot's file is read, never opened: `SQLite` works on a copy. The
+//! new bot's file changes only with `--save`.
 
 use crate::{
     clock::{Clock as _, SystemClock},
@@ -13,16 +14,21 @@ use rusqlite::{Connection, ErrorCode, types::ValueRef};
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use twilight_model::id::{Id, marker::UserMarker};
 
 const UNREADABLE: Failure = Failure("the old bot's file cannot be read");
 const NOT_THE_OLD_BOTS: Failure = Failure("the file is not the old bot's state.sqlite3");
 const DAMAGED: Failure = Failure("the old bot's file is damaged");
-const NOT_COPIED: Failure = Failure("there is no room for a copy of the old bot's file");
+const UNFINISHED: Failure = Failure("the old bot's file has an unfinished change next to it");
+const TOO_LARGE: Failure = Failure("the file is over 100 MB, so it is not the old bot's");
+const NOT_COPIED: Failure = Failure("there is no room for a temporary copy");
 const RUNNING: Failure = Failure("the new bot is still running, so stop it first");
 const NOT_SAVED: Failure = Failure("the new bot's database could not be written");
+
+/// The real file has a small row for each person.
+const LARGEST: u64 = 100_000_000;
 
 /// Everyone in the old bot's data, and whether they want no messages.
 struct Old {
@@ -32,10 +38,14 @@ struct Old {
 
 /// Without `save`, it only says what it would do.
 pub fn import(old: &Path, new: &Path, save: bool) -> Result<String, Failure> {
-    let old = read(old)?;
-    // Without a database yet, trying it out must not create one.
-    let path = (save || new.exists()).then_some(new);
-    let mut db = store::open_alone(path).map_err(|error| match error {
+    let copies = tempfile::tempdir().map_err(|_| NOT_COPIED)?;
+    let old = read(old, &copies.path().join("old.sqlite3"))?;
+    let opened = if save {
+        store::open_alone(new)
+    } else {
+        store::open_copy(new, &copies.path().join("new.sqlite3"))
+    };
+    let mut db = opened.map_err(|error| match error {
         StoreError::Sqlite(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
             RUNNING
         }
@@ -47,18 +57,36 @@ pub fn import(old: &Path, new: &Path, save: bool) -> Result<String, Failure> {
     Ok(report(&old, added, save))
 }
 
-fn read(file: &Path) -> Result<Old, Failure> {
-    let copies = tempfile::tempdir().map_err(|_| NOT_COPIED)?;
-    let copy = copies.path().join("old.sqlite3");
-    let content = fs::read(file).map_err(|_| UNREADABLE)?;
-    fs::write(&copy, content).map_err(|_| NOT_COPIED)?;
-    // If the old bot did not stop cleanly, its last changes are only in here.
-    match fs::read(log_of(file)) {
-        Ok(log) => fs::write(log_of(&copy), log).map_err(|_| NOT_COPIED)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(UNREADABLE),
+/// Its size, or `None` if there is no such file.
+fn size(file: &Path) -> Result<Option<u64>, Failure> {
+    match fs::metadata(file) {
+        Ok(found) if found.len() > LARGEST => Err(TOO_LARGE),
+        Ok(found) => Ok(Some(found.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(UNREADABLE),
     }
-    let db = Connection::open(&copy).map_err(|_| UNREADABLE)?;
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<(), Failure> {
+    let content = fs::read(from).map_err(|_| UNREADABLE)?;
+    fs::write(to, content).map_err(|_| NOT_COPIED)
+}
+
+fn read(file: &Path, copy: &Path) -> Result<Old, Failure> {
+    size(file)?.ok_or(UNREADABLE)?;
+    let mut journal = file.as_os_str().to_owned();
+    journal.push("-journal");
+    // The old bot uses the other kind of log, so this is not what it left.
+    if size(Path::new(&journal))?.is_some_and(|size| size > 0) {
+        return Err(UNFINISHED);
+    }
+    copy_file(file, copy)?;
+    // If the old bot did not stop cleanly, its last changes are only in here.
+    let log = store::log_of(file);
+    if size(&log)?.is_some() {
+        copy_file(&log, &store::log_of(copy))?;
+    }
+    let db = Connection::open(copy).map_err(|_| UNREADABLE)?;
     store::check_intact(&db, true).map_err(|error| match error.sqlite_error_code() {
         Some(ErrorCode::NotADatabase) => NOT_THE_OLD_BOTS,
         _ => DAMAGED,
@@ -82,13 +110,6 @@ fn read(file: &Path) -> Result<Old, Failure> {
         *old.people.entry(id).or_default() |= opted_out;
     }
     Ok(old)
-}
-
-/// The write-ahead log that `SQLite` keeps next to a database.
-fn log_of(database: &Path) -> PathBuf {
-    let mut path = database.as_os_str().to_owned();
-    path.push("-wal");
-    path.into()
 }
 
 /// All or nothing. Returns how many people are new to this bot.

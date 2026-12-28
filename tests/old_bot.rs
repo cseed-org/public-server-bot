@@ -56,12 +56,13 @@ fn printed(output: &Output) -> String {
 }
 
 fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    let files = fs::read_dir(dir).unwrap().map(|file| {
-        let file = file.unwrap();
+    let files = fs::read_dir(dir).unwrap().map(Result::unwrap);
+    let files = files.filter(|file| file.file_type().unwrap().is_file());
+    let read = files.map(|file| {
         let name = file.file_name().into_string().unwrap();
         (name, fs::read(file.path()).unwrap())
     });
-    files.collect()
+    read.collect()
 }
 
 /// Everyone the new bot has met, and the stage of those it stores one for.
@@ -115,12 +116,52 @@ fn it_counts_first_and_saves_only_when_told() {
 }
 
 #[test]
-fn trying_it_out_changes_no_database() {
+fn trying_it_out_leaves_the_database_as_it_is() {
+    // From an older version of the bot, so that a start would update it.
+    let older = both();
+    let db = Connection::open(older.path().join("bot.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA application_id = 0x63626f74;")
+        .unwrap();
+    drop(db);
+    // From a bot that did not stop cleanly: the last changes are only in the log.
+    let crashed = both();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let running = Store::open(&elsewhere.path().join("bot.sqlite3")).unwrap();
+    for name in ["bot.sqlite3", "bot.sqlite3-wal"] {
+        fs::copy(elsewhere.path().join(name), crashed.path().join(name)).unwrap();
+    }
+    drop(running);
+    for (dir, count) in [(older, 1), (crashed, 2)] {
+        let before = files(dir.path());
+        assert_eq!(before.len(), count);
+        let output = import(&dir, &[]);
+        let text = printed(&output);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("New to this bot: 4"), "{text}");
+        assert!(files(dir.path()) == before, "a file changed");
+    }
+}
+
+#[test]
+fn an_unfinished_change_or_a_huge_file_is_refused() {
     let dir = both();
-    drop(Store::open(&dir.path().join("bot.sqlite3")).unwrap());
-    let output = import(&dir, &[]);
-    assert!(output.status.success(), "{}", printed(&output));
-    assert_eq!(saved(&dir), []);
+    let journal = dir.path().join("old/state.sqlite3-journal");
+    fs::write(&journal, "synthetic").unwrap();
+    let text = printed(&import(&dir, &["--save"]));
+    assert!(text.contains("an unfinished change"), "{text}");
+    assert!(!dir.path().join("bot.sqlite3").exists());
+    // An empty one means nothing.
+    fs::write(&journal, "").unwrap();
+    assert!(import(&dir, &[]).status.success());
+
+    let old = fs::File::options()
+        .write(true)
+        .open(dir.path().join("old/state.sqlite3"))
+        .unwrap();
+    old.set_len(100_000_001).unwrap();
+    let text = printed(&import(&dir, &["--save"]));
+    assert!(text.contains("over 100 MB"), "{text}");
+    assert!(!dir.path().join("bot.sqlite3").exists());
 }
 
 /// Then the last changes are only in the file next to the database.
