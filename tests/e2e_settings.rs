@@ -200,10 +200,6 @@ async fn a_move_of_the_officer_channel_is_told_in_the_old_one() {
     let line = "GET /api/v10/channels/10000000000000005";
     setup.discord.push((line, 200, channel(NEW_CHANNEL, &new)));
     let mut app = TestApp::start(setup).await;
-    // Once this arrives, the officer channel is known to be private.
-    app.event("INTERACTION_CREATE", button_json("roles:help:asked", false))
-        .await;
-    app.discord.wait_for(&channel_line(), 1).await;
     let (officer, moved) = (NEW_OFFICER.to_string(), NEW_CHANNEL.to_string());
     let new = json!({"officerRoleId": officer, "officerChannelId": moved});
     save(&dashboard, 1, new);

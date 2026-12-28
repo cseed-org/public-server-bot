@@ -13,8 +13,10 @@
 //!
 //! A new revision counts as a whole or not at all. It is put together with the files and goes
 //! through the same checks as they do, and through the checks against Discord. If it passes, it is
-//! saved, officers hear what changed, and the bot restarts with it. Otherwise the bot keeps what it
-//! has and tells officers.
+//! saved and the bot restarts with it. Otherwise the bot keeps what it has and tells officers.
+//!
+//! At a start with practice mode off, officers hear what differs from the last time that it was
+//! off, in the channel that was in use then. So they also hear of what changed in practice mode.
 //!
 //! There is one exception: a clear `practiceMode: true` counts at once, whatever else is wrong. It
 //! ends only with a revision that is accepted, also one without the field if the files say `false`.
@@ -49,7 +51,10 @@ use twilight_model::id::{
 
 pub const NAME: &str = "settings";
 
-pub const MIGRATIONS: &[&str] = &[include_str!("0001_settings.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("0001_settings.sql"),
+    include_str!("0002_live.sql"),
+];
 
 /// Reads one setting that was made on this computer.
 pub type Files = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -74,6 +79,9 @@ const ANSWER_MAX: usize = 64 * 1024;
 /// waits as long as Discord says after too many requests, and turning practice mode on must not wait
 /// with it.
 const DISCORD_LIMIT: Duration = Duration::from_secs(120);
+
+/// The notice of changes holds up the start.
+const CHANGES_LIMIT: Duration = Duration::from_secs(15);
 
 const TOO_SLOW: SendError = SendError::Temporary("Discord took too long");
 
@@ -155,6 +163,9 @@ const OFFICER: &str = "ROLES_OFFICER_ID";
 const CHANNEL: &str = "ROLES_OFFICER_CHANNEL_ID";
 const VIEWERS: &str = "ROLES_OFFICER_CHANNEL_VIEWERS";
 const MENTIONS: &str = "MENTIONS_CHANNEL_IDS";
+
+/// Noted with the last live settings once someone was taken off the list of viewers.
+const VIEWERS_CHANGED: &str = "viewersChanged";
 
 /// The field that replaces this setting.
 fn field(setting: &str) -> Option<&'static Field> {
@@ -539,7 +550,6 @@ impl Follower {
                 Ok(()) => {
                     self.log_solved();
                     tracing::info!(revision, "new settings from the dashboard were saved");
-                    self.announce(revision, &chosen).await;
                     self.revision = revision;
                     self.chosen = Some(chosen);
                     self.practice = false;
@@ -640,6 +650,7 @@ impl Follower {
         let roles = Purposes::of(&chosen.over(&self.files));
         let combined = combine(&self.files, chosen, &self.services);
         let live = combined.is_ok_and(|(config, _)| !config.practice_mode);
+        let viewers = chosen.over(&self.files)(VIEWERS).unwrap_or_default();
         let save = self.store.call(move |db| {
             let transaction = db.transaction()?;
             if live {
@@ -650,72 +661,91 @@ impl Follower {
                  SET revision = ?1, settings = ?2, practice = 0, told = ''",
                 params![revision, settings],
             )?;
+            forget_viewers(&transaction, &viewers)?;
             transaction.commit()
         });
         save.await
     }
 
-    /// Tells officers what a revision changes, in the channel that was in use until now. Call it
-    /// once the revision is saved, and before `self` has it. It tries only once: if that fails, or
-    /// the bot stops meanwhile, officers do not hear of it. Telling them before it is saved could
-    /// tell them twice, or of a change that never counts.
-    async fn announce(&self, revision: i64, chosen: &Chosen) {
-        let Ok((config, registry)) = self.current() else {
+    /// Tells officers how the settings differ from the last live ones, in the channel of those. Call
+    /// it at the start, before the bot connects. In practice mode it does nothing, so the next live
+    /// start tells what changed meanwhile.
+    ///
+    /// It first notes that these settings are live, and then tries once. If that fails, or the bot
+    /// stops in between, officers do not hear of it. The other order could tell them twice.
+    pub async fn tell_changes(&self) {
+        let Ok((config, now)) = self.current() else {
             return;
         };
-        let new = combine(&self.files, chosen, &self.services);
-        let practice_next = new.is_ok_and(|(config, _)| config.practice_mode);
-        if practice_next && let Some(outbound) = &self.outbound {
-            // Also if only the files say so. It must not wait for the notice.
-            outbound.practice_from_now_on();
-        }
-        let before = self.chosen.clone().unwrap_or_default().over(&self.files);
-        let changes = changes(&before, &chosen.over(&self.files));
-        if changes.is_empty() || registry.officer_channel.is_none() {
+        if config.practice_mode {
             return;
         }
-        let notice = change_notice(revision, &changes);
-        let telling = async {
-            let outbound = match &self.outbound {
-                Some(outbound) => outbound.clone(),
-                None => {
-                    self.outbound_at_start(&config, &registry, practice_next)
-                        .await
-                }
-            };
-            outbound.officer_notice(&notice).await
+        let chosen = self.chosen.clone().unwrap_or_default();
+        let live = Value::Object(chosen.0.clone()).to_string();
+        let note = self.store.call(move |db| {
+            let transaction = db.transaction()?;
+            let before = read_live(&transaction)?;
+            transaction.execute("UPDATE settings_dashboard SET live = ?1", [live])?;
+            transaction.commit()?;
+            Ok(before)
+        });
+        let before = match note.await {
+            Ok(Some(before)) => before,
+            // Nothing was live before, or an earlier version of the bot did not note it.
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!("the settings could not be compared with the last ones: {error}");
+                return;
+            }
         };
-        let told = tokio::time::timeout(self.discord_limit, telling).await;
-        if let Err(error) = told.unwrap_or(Err(TOO_SLOW)) {
+        let viewers_changed = before.contains_key(VIEWERS_CHANGED);
+        let before = Chosen::parse(&before).unwrap_or_default();
+        let after = chosen.over(&self.files);
+        let changes = changes(&before.over(&self.files), &after, viewers_changed);
+        if changes.is_empty() {
+            return;
+        }
+        let notice = change_notice(self.revision, &changes);
+        let told = match combine(&self.files, &before, &self.services) {
+            Ok((_, before)) => {
+                let telling = self.tell_in_old_channel(&config, before, &now, &notice);
+                let limit = self.discord_limit.min(CHANGES_LIMIT);
+                let told = tokio::time::timeout(limit, telling).await;
+                told.unwrap_or(Err(TOO_SLOW))
+            }
+            Err(_) => Err(SendError::Refused(
+                "the earlier settings do not fit any more",
+            )),
+        };
+        if let Err(error) = told {
             tracing::warn!("officers could not be told about the changed settings: {error}");
         }
     }
 
-    /// Sends with the settings in use until now, before the bot connects.
-    async fn outbound_at_start(
+    async fn tell_in_old_channel(
         &self,
         config: &Config,
-        registry: &Registry,
-        practice_next: bool,
-    ) -> Outbound {
+        mut before: Registry,
+        now: &Registry,
+        notice: &Outgoing,
+    ) -> Result<Sent, SendError> {
+        // A new officer role has to be let into the channel before the bot accepts it.
+        let audience = &mut before.officer_audience;
+        audience.allowed.extend(&now.officer_audience.allowed);
+        audience.never.extend(&now.officer_audience.never);
         let discord = Arc::new(Rest::new(
             &config.discord_token,
             config.guild_id,
-            registry.officer_channel,
-            registry.services.discord_host(),
+            before.officer_channel,
+            before.services.discord_host(),
         ));
-        let outbound = app::outbound(config, registry, self.store.clone(), &discord);
-        if practice_next {
-            outbound.practice_from_now_on();
-        }
-        if !outbound.is_practicing()
-            && let Some(channel) = outbound.officer_channel()
-        {
+        let outbound = app::outbound(config, &before, self.store.clone(), &discord);
+        if let Some(channel) = outbound.officer_channel() {
             // No connection reports changes yet, but the notice follows this check at once.
             channel.note_connection(true);
             channel.check_when_due().await;
         }
-        outbound
+        outbound.officer_notice(notice).await
     }
 
     /// Tells officers about a refused revision, once. True if they still have to hear of it.
@@ -831,6 +861,34 @@ impl Follower {
             tracing::info!("the dashboard's settings can be used again");
         }
     }
+}
+
+/// The last live settings. `None` if there are none, or they cannot be read.
+fn read_live(db: &Connection) -> rusqlite::Result<Option<Map<String, Value>>> {
+    let live: Option<String> =
+        db.query_row("SELECT live FROM settings_dashboard", [], |row| row.get(0))?;
+    Ok(live.and_then(|live| serde_json::from_str(&live).ok()))
+}
+
+/// Takes everyone off the last live list of viewers who is not on this one. PRIVACY.md promises that
+/// their IDs do not stay, and practice mode can last. Only that the list changed is kept.
+fn forget_viewers(db: &Connection, viewers: &str) -> rusqlite::Result<()> {
+    let Some(mut live) = read_live(db)? else {
+        return Ok(());
+    };
+    let name = field(VIEWERS).map_or("", |field| field.name);
+    let Some(Value::Array(ids)) = live.get_mut(name) else {
+        return Ok(());
+    };
+    let kept: Vec<_> = viewers.split(',').map(str::trim).collect();
+    let before = ids.len();
+    ids.retain(|id| id.as_str().is_some_and(|id| kept.contains(&id)));
+    if ids.len() < before {
+        live.insert(VIEWERS_CHANGED.to_owned(), true.into());
+        let live = Value::Object(live).to_string();
+        db.execute("UPDATE settings_dashboard SET live = ?1", [live])?;
+    }
+    Ok(())
 }
 
 /// Stands for a revision and its content, without holding any of it.
@@ -1024,9 +1082,8 @@ const fn explain(problem: NoAnswer) -> &'static str {
     }
 }
 
-/// One line for each setting that differs. Practice mode is left out: whenever it goes on or off,
-/// it is on while officers would be told, so nothing is posted.
-fn changes(before: &Files, after: &Files) -> Vec<String> {
+/// One line for each setting that differs. Practice mode never does: both are live settings.
+fn changes(before: &Files, after: &Files, viewers_changed: bool) -> Vec<String> {
     let (before, after) = (as_fields(before, true), as_fields(after, true));
     let changed = |field: &Field| {
         let ids = |fields: &Value| match &fields[field.name] {
@@ -1039,7 +1096,8 @@ fn changes(before: &Files, after: &Files) -> Vec<String> {
             ids.cloned().collect()
         };
         let (added, removed) = (without(&new, &old), without(&old, &new));
-        if added.is_empty() && removed.is_empty() {
+        let known = viewers_changed && field.replaces[0] == VIEWERS;
+        if added.is_empty() && removed.is_empty() && !known {
             return None;
         }
         let what = match field.replaces[0] {

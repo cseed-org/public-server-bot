@@ -1299,144 +1299,236 @@ async fn what_the_dashboard_changed_is_left_over_without_it() {
 
 const POSTED: &str = "POST /api/v10/channels/";
 
-fn change_notices(fakes: &Fakes) -> Vec<String> {
-    let effects = fakes.world.effects().into_iter();
-    let texts = effects.filter_map(|effect| match effect {
-        Effect::OfficerNotice(message) => Some(message.text),
-        _ => None,
-    });
-    texts.collect()
+const MOVED_CHANNEL: &str = "GET /api/v10/channels/10000000000000005";
+
+/// Starts the bot, up to where it would connect.
+async fn start(rig: &Rig) -> Follower {
+    let mut follower = rig.follower().await;
+    follower.check().await;
+    follower.tell_changes().await;
+    follower
 }
 
-/// Found at the start, so the running bot's `Outbound` is not there yet.
-#[tokio::test]
-async fn a_new_officer_role_and_channel_are_told_once_in_the_old_channel() {
-    let rig = rig_with_real_roles().await;
-    rig.discord
-        .answer((POSTED, 200, crate::testing::payloads::message("", &[])));
-    let [_, officer, new_officer, ..] = SPARE.map(|id| id.to_string());
+/// A revision that the running bot takes over, and the restart with it.
+async fn restart_with(rig: &Rig, revision: i64, settings: Value) {
+    rig.save(revision, settings);
+    let mut running = rig.follower().await;
+    assert!(running.check().await, "{:?}", running.refused);
+    start(rig).await;
+}
+
+fn for_new_officers(id: u64) -> Value {
     let private = [
         overwrite(GUILD, 0, VIEW),
         overwrite(SPARE[2], VIEW, 0),
         overwrite(BOT_ROLE, VIEW, 0),
     ];
-    let private = channel(NEW_CHANNEL, &private);
-    let line = "GET /api/v10/channels/10000000000000005";
-    rig.discord.answer((line, 200, private));
-    let new_channel = NEW_CHANNEL.to_string();
-    rig.save(
-        4,
-        json!({"officerRoleId": new_officer, "officerChannelId": new_channel}),
-    );
-    let mut follower = rig.follower().await;
-    assert!(follower.check().await, "{:?}", follower.refused);
-    assert!(!follower.check().await);
-    assert!(!rig.follower().await.check().await);
-
-    let posted = rig.discord.matching(POSTED);
-    assert_eq!(posted.len(), 1, "{posted:?}");
-    assert_eq!(posted[0].line, "POST /api/v10/channels/300/messages");
-    let body: Value = serde_json::from_str(&posted[0].body).unwrap();
-    let expected = format!(
-        "**Settings changed in the dashboard**\n\
-         The bot accepted revision 4 and uses it from now on.\n\
-         **Officer role**: <@&{officer}> → <@&{new_officer}>\n\
-         **Officer channel**: <#300> → <#{new_channel}>"
-    );
-    assert_eq!(body["content"], expected);
+    channel(id, &private)
 }
 
-#[tokio::test]
-async fn a_change_is_not_told_in_a_channel_that_others_can_see() {
-    let rig = Rig::new(OFF).await;
-    let open = channel(CHANNEL_ID, &[]);
-    rig.discord.answer(("channels/300", 200, open));
-    rig.save(1, json!({"officerChannelId": NEW_CHANNEL.to_string()}));
-    let mut follower = rig.follower().await;
-    assert!(follower.check().await);
-    assert_eq!(officer_channel(&follower), NEW_CHANNEL);
-    assert_eq!(rig.discord.matching(POSTED).len(), 0);
+/// Lets the bot post, and the new officers see their channel.
+fn prepare_move(rig: &Rig) {
+    let message = crate::testing::payloads::message("", &[]);
+    rig.discord.answer((POSTED, 200, message));
+    let moved = for_new_officers(NEW_CHANNEL);
+    rig.discord.answer((MOVED_CHANNEL, 200, moved));
 }
 
-#[tokio::test]
-async fn a_change_counts_although_officers_cannot_be_told() {
-    let held_back = crate::officer_channel::HELD_BACK;
-    let failure = SendError::Refused("synthetic");
-    for problem in [None, Some(failure), Some(held_back)] {
-        let rig = Rig::new(OFF).await;
-        let fakes = Fakes::new();
-        let mut follower = rig.follower().await;
-        follower.outbound = Some(fakes.context.outbound.clone());
-        follower.discord_limit = Duration::from_millis(500);
-        *fakes.world.officers_wait.lock().unwrap() = problem.is_none();
-        fakes.world.fail_with(problem);
-        rig.save(1, json!({"memberRoleId": NEW_MEMBER.to_string()}));
-        let checked = tokio::time::timeout(Duration::from_secs(20), follower.check());
-        assert!(checked.await.expect("it waits for Discord"), "{problem:?}");
-        assert_eq!(rig.follower().await.revision, 1);
-
-        // It is not told later either.
-        *fakes.world.officers_wait.lock().unwrap() = false;
-        fakes.world.fail_with(None);
-        let mut restarted = rig.follower().await;
-        restarted.outbound = Some(fakes.context.outbound.clone());
-        assert!(!restarted.check().await);
-        assert_eq!(change_notices(&fakes), [""; 0]);
-    }
-}
-
-/// Also if only the files say so, and the dashboard leaves the field empty.
-#[tokio::test]
-async fn practice_mode_that_goes_on_or_off_is_not_told_and_waits_for_nothing() {
-    let member = NEW_MEMBER.to_string();
-    for (setup, last) in [
-        (
-            "false",
-            json!({"practiceMode": true, "memberRoleId": member}),
-        ),
-        ("true", json!({"memberRoleId": member})),
-    ] {
-        let rig = Rig::new(&[("PRACTICE_MODE", setup)]).await;
-        rig.save(1, json!({"practiceMode": false}));
-        assert!(rig.follower().await.check().await);
-        let fakes = Fakes::new();
-        *fakes.world.officers_wait.lock().unwrap() = true;
-        let mut follower = rig.follower().await;
-        follower.outbound = Some(fakes.context.outbound.clone());
-        rig.save(2, last);
-        assert!(crate::testing::within(follower.check()).await);
-        assert!(fakes.context.outbound.is_practicing());
-        assert!(practice(&follower));
-
-        // Off again, at a start.
-        let mut follower = rig.follower().await;
-        rig.save(3, json!({"practiceMode": false}));
-        assert!(follower.check().await);
-        assert!(!practice(&follower));
-        assert_eq!(change_notices(&fakes), [""; 0]);
-        assert_eq!(rig.discord.matching(POSTED).len(), 0);
-    }
-}
-
-#[tokio::test]
-async fn a_revision_that_changes_nothing_is_not_told() {
+/// A bot that runs live. Its first start says nothing.
+async fn live_rig() -> Rig {
     let rig = rig_with_real_roles().await;
-    let fakes = Fakes::new();
-    let mut follower = rig.follower().await;
-    follower.outbound = Some(fakes.context.outbound.clone());
-    let [member, officer, new, ..] = SPARE.map(|id| id.to_string());
-    // As in the files.
-    rig.save(1, json!({"memberRoleId": member, "officerRoleId": officer}));
-    assert!(follower.check().await);
-    rig.save(2, json!({}));
-    assert!(follower.check().await);
-    assert_eq!(change_notices(&fakes), [""; 0]);
-    rig.save(3, json!({"memberRoleId": new}));
-    assert!(follower.check().await);
-    let told = change_notices(&fakes);
+    start(&rig).await;
+    prepare_move(&rig);
+    assert_eq!(notices(&rig), []);
+    rig
+}
+
+/// Every notice on Discord: the request line and the text.
+fn notices(rig: &Rig) -> Vec<(String, String)> {
+    let posted = rig.discord.matching(POSTED).into_iter();
+    let read = posted.map(|request| {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        (request.line, body["content"].as_str().unwrap().to_owned())
+    });
+    read.collect()
+}
+
+/// A new officer role and channel, and what officers read about it.
+fn moved(revision: i64, practice_mode: bool) -> (Value, (String, String)) {
+    let [_, officer, new_officer, ..] = SPARE;
+    let settings = json!({
+        "officerRoleId": new_officer.to_string(),
+        "officerChannelId": NEW_CHANNEL.to_string(),
+        "practiceMode": practice_mode,
+    });
+    let text = format!(
+        "**Settings changed in the dashboard**\n\
+         The bot accepted revision {revision} and uses it from now on.\n\
+         **Officer role**: <@&{officer}> → <@&{new_officer}>\n\
+         **Officer channel**: <#300> → <#{NEW_CHANNEL}>"
+    );
+    let line = "POST /api/v10/channels/300/messages".to_owned();
+    (settings, (line, text))
+}
+
+#[tokio::test]
+async fn a_new_officer_role_and_channel_are_told_once_in_the_old_channel() {
+    let rig = live_rig().await;
+    let (settings, expected) = moved(4, false);
+    restart_with(&rig, 4, settings).await;
+    assert_eq!(notices(&rig).len(), 1);
+    start(&rig).await;
+    assert_eq!(notices(&rig), [expected]);
+}
+
+#[tokio::test]
+async fn a_revision_that_is_found_at_the_start_is_told_too() {
+    let rig = live_rig().await;
+    let (settings, expected) = moved(4, false);
+    rig.save(4, settings);
+    start(&rig).await;
+    start(&rig).await;
+    assert_eq!(notices(&rig), [expected]);
+}
+
+/// Or nobody in the old channel would ever hear of it.
+#[tokio::test]
+async fn what_changed_in_practice_mode_is_told_after_it() {
+    let rig = live_rig().await;
+    restart_with(&rig, 1, json!({"practiceMode": true})).await;
+    start(&rig).await;
+    restart_with(&rig, 2, moved(2, true).0).await;
+    start(&rig).await;
+    assert_eq!(notices(&rig), []);
+    let (settings, expected) = moved(3, false);
+    restart_with(&rig, 3, settings).await;
+    start(&rig).await;
+    assert_eq!(notices(&rig), [expected]);
+}
+
+#[tokio::test]
+async fn practice_mode_alone_is_not_told() {
+    let rig = live_rig().await;
+    for (revision, on) in (1..).zip([true, false, true, false]) {
+        restart_with(&rig, revision, json!({"practiceMode": on})).await;
+        start(&rig).await;
+    }
+    // The same settings as in the files.
+    let [member, officer, ..] = SPARE.map(|id| id.to_string());
+    let same = json!({"memberRoleId": member, "officerRoleId": officer});
+    restart_with(&rig, 5, same).await;
+    assert_eq!(notices(&rig), []);
+}
+
+/// Nothing was in use before, so nothing changed.
+#[tokio::test]
+async fn the_first_time_without_practice_mode_is_not_told() {
+    let mut rig = rig_with_real_roles().await;
+    let live = rig.files.clone();
+    let files = live.clone();
+    rig.files = Arc::new(move |name| match name {
+        "PRACTICE_MODE" => Some("true".into()),
+        _ => files(name),
+    });
+    prepare_move(&rig);
+    start(&rig).await;
+    restart_with(&rig, 1, moved(1, true).0).await;
+    restart_with(&rig, 2, moved(2, false).0).await;
+    assert_eq!(notices(&rig), []);
+    // From now on, changes are told.
+    restart_with(&rig, 3, json!({"practiceMode": false})).await;
+    let told = notices(&rig);
     assert_eq!(told.len(), 1, "{told:?}");
-    let expected = format!("**Member role**: <@&{member}> → <@&{new}>");
-    assert!(told[0].ends_with(&expected), "{told:?}");
+    assert!(told[0].0.contains("10000000000000005"), "{told:?}");
+}
+
+#[tokio::test]
+async fn an_update_of_a_live_bot_is_not_told() {
+    let rig = live_rig().await;
+    rig.save(1, json!({"practiceMode": false}));
+    assert!(rig.follower().await.check().await);
+    // As the earlier version left it.
+    let earlier = "UPDATE settings_dashboard SET live = NULL";
+    let update = rig.store.call(move |db| db.execute(earlier, []));
+    update.await.unwrap();
+    start(&rig).await;
+    assert_eq!(notices(&rig), []);
+    let (settings, expected) = moved(2, false);
+    restart_with(&rig, 2, settings).await;
+    assert_eq!(notices(&rig), [expected]);
+}
+
+/// The new role has to be let into the channel first, so the old settings alone would not allow it.
+#[tokio::test]
+async fn a_new_officer_role_is_told_in_a_channel_that_stays() {
+    let rig = live_rig().await;
+    let old = "GET /api/v10/channels/300";
+    rig.discord.answer((old, 200, for_new_officers(CHANNEL_ID)));
+    let new = json!({"officerRoleId": SPARE[2].to_string()});
+    restart_with(&rig, 1, new).await;
+    let told = notices(&rig);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1.contains("**Officer role**"), "{told:?}");
+}
+
+#[tokio::test]
+async fn the_start_goes_on_although_officers_cannot_be_told() {
+    for problem in ["others see the channel", "it is gone", "refused", "slow"] {
+        let rig = live_rig().await;
+        rig.save(1, moved(1, false).0);
+        let old = "GET /api/v10/channels/300";
+        let mut held = None;
+        match problem {
+            "others see the channel" => {
+                rig.discord.answer((old, 200, channel(CHANNEL_ID, &[])));
+            }
+            "it is gone" => rig.discord.answer((old, 404, json!({}))),
+            "refused" => rig.discord.answer((POSTED, 403, json!({}))),
+            _ => held = Some(rig.discord.hold(POSTED).await),
+        }
+        let mut follower = rig.follower().await;
+        assert!(follower.check().await, "{problem}");
+        follower.discord_limit = Duration::from_millis(500);
+        crate::testing::within(follower.tell_changes()).await;
+        assert_eq!(officer_channel(&follower), NEW_CHANNEL);
+        let tries = notices(&rig).len();
+        assert_eq!(tries, usize::from(["refused", "slow"].contains(&problem)));
+        // It is not told later either.
+        drop(held);
+        rig.discord.answer((old, 200, for_new_officers(CHANNEL_ID)));
+        prepare_move(&rig);
+        start(&rig).await;
+        assert_eq!(notices(&rig).len(), tries, "{problem}");
+    }
+}
+
+/// `PRIVACY.md` promises that the bot does not keep their IDs.
+#[tokio::test]
+async fn viewers_who_are_taken_off_the_list_are_forgotten_in_practice_mode_too() {
+    let rig = live_rig().await;
+    let [.., one, two] = SPARE.map(|id| id.to_string());
+    let viewers =
+        |ids: Value, on: bool| json!({"officerChannelViewerIds": ids, "practiceMode": on});
+    restart_with(&rig, 1, viewers(json!([one, two]), false)).await;
+    assert_eq!(notices(&rig).len(), 1);
+    restart_with(&rig, 2, viewers(json!([one]), true)).await;
+    let read = "SELECT settings || live FROM settings_dashboard";
+    let kept = rig
+        .store
+        .call(move |db| db.query_row(read, [], |row| row.get::<_, String>(0)));
+    let kept = kept.await.unwrap();
+    assert!(kept.contains(&one) && !kept.contains(&two), "{kept}");
+    restart_with(&rig, 3, viewers(json!([one]), false)).await;
+    let told = notices(&rig);
+    assert_eq!(told.len(), 2, "{told:?}");
+    let expected = "\n**Others who may see the officer channel**: the list changed";
+    for (_, text) in &told {
+        assert!(text.ends_with(expected), "{text}");
+        assert!(!text.contains(&one) && !text.contains(&two), "{text}");
+    }
+    restart_with(&rig, 4, viewers(json!([one]), true)).await;
+    restart_with(&rig, 5, viewers(json!([one]), false)).await;
+    assert_eq!(notices(&rig).len(), 2);
 }
 
 fn setup_with(settings: &[(&'static str, String)]) -> Files {
@@ -1459,16 +1551,16 @@ fn changed_lists_name_channels_and_no_viewers() {
         "**Others who may see the officer channel**: the list changed".to_owned(),
         format!("**Channels for @mentions**: added <#{three}>; removed <#{one}>"),
     ];
-    assert_eq!(changes(&before, &after), expected);
+    assert_eq!(changes(&before, &after, false), expected);
     // Another order, or one twice.
     let same = setup_with(&[
         (MENTIONS, format!("{two},{one},{two}")),
         (VIEWERS, format!("{person}, {one}")),
     ]);
-    assert_eq!(changes(&before, &same), [""; 0]);
+    assert_eq!(changes(&before, &same, false), [""; 0]);
     let none = setup_with(&[(VIEWERS, format!("{one},{person}"))]);
     let expected = format!("**Channels for @mentions**: added <#{one}>, <#{two}>");
-    assert_eq!(changes(&none, &before), [expected]);
+    assert_eq!(changes(&none, &before, false), [expected]);
 }
 
 /// The files can hold more channels than the dashboard allows.
@@ -1489,6 +1581,7 @@ fn the_longest_list_of_changes_fits_into_one_message() {
     let changes = changes(
         &all(10_000_000_000_000_000_000),
         &all(11_000_000_000_000_000_000),
+        false,
     );
     assert_eq!(changes.len(), FIELDS.len() - 1, "all but practice mode");
     let text = change_notice(i64::MAX, &changes).text;

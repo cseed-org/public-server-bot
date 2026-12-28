@@ -128,6 +128,7 @@ pub async fn run(
             following.remember_roles().await.map_err(|error| {
                 tracing::error!("cannot save what the roles are for: {error}");
             })?;
+            following.tell_changes().await;
             let loaded = following.settings().map_err(|error| {
                 tracing::error!("{error}");
             })?;
