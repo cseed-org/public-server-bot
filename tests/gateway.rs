@@ -5,7 +5,7 @@ use public_server_bot::{
     features::{Context, Feature, Incoming, Mention, parse_custom_id},
     health, outbound,
     testing::{
-        BOT, CHANNEL, Fakes, GUILD, Logs, PERSON, TOKEN,
+        BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
         gateway::FakeGateway,
         payloads::{button_json, command_json, form_json, guild, member_json, message, user},
         until, within,
@@ -22,7 +22,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tracing::Level;
-use twilight_model::{gateway::Intents, id::Id};
+use twilight_model::{channel::message::MessageFlags, gateway::Intents, id::Id};
 
 /// Stands for a member's private words. It must never show up in the logs.
 const PRIVATE: &str = "private-words";
@@ -512,6 +512,110 @@ async fn a_button_does_not_wait_behind_other_events() {
     connection.dispatch(400, "INTERACTION_CREATE", press).await;
     until(|| *feature.presses.lock().unwrap() == 2).await;
     assert_eq!(*feature.joins.lock().unwrap(), 16);
+}
+
+/// Holds every press of `held:slow` until released, and counts the presses of each kind.
+#[derive(Default)]
+struct Held {
+    release: Notify,
+    slow: Mutex<usize>,
+    ended: Mutex<usize>,
+    quick: Mutex<usize>,
+}
+
+impl Feature for Held {
+    fn name(&self) -> &'static str {
+        "held"
+    }
+
+    fn handle<'a>(&'a self, incoming: Incoming, _: &'a Context) -> Boxed<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            let Incoming::Interaction(press) = incoming else {
+                return Ok(());
+            };
+            if parse_custom_id(&press) == Some(("held", "slow")) {
+                *self.slow.lock().unwrap() += 1;
+                self.release.notified().await;
+                *self.ended.lock().unwrap() += 1;
+            } else {
+                *self.quick.lock().unwrap() += 1;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn press_by(who: u64, custom_id: &str) -> Value {
+    let mut press = button_json(custom_id, true);
+    press["member"]["user"] = user(who, false);
+    press
+}
+
+/// How many presses were refused. Nothing else may have been sent.
+fn refusals(bot: &Bot) -> usize {
+    let effects = bot.fakes.world.effects();
+    for effect in &effects {
+        let Effect::Response(response) = effect else {
+            panic!("only an answer may go out");
+        };
+        let data = response.data.as_ref().unwrap();
+        assert_eq!(data.flags, Some(MessageFlags::EPHEMERAL));
+        let text = "Something went wrong. Please try again in a few minutes.";
+        assert_eq!(data.content.as_deref(), Some(text));
+    }
+    effects.len()
+}
+
+#[tokio::test]
+async fn one_persons_slow_presses_leave_places_for_others() {
+    let server = FakeGateway::start().await;
+    let feature = Arc::new(Held::default());
+    let bot = Bot::start(&server.url, vec![feature.clone()]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    for sequence in 2..22 {
+        let slow = press_by(PERSON, "held:slow");
+        connection
+            .dispatch(sequence, "INTERACTION_CREATE", slow)
+            .await;
+    }
+    until(|| *feature.slow.lock().unwrap() == 16).await;
+    let other = press_by(5000, "held:quick");
+    connection.dispatch(22, "INTERACTION_CREATE", other).await;
+    until(|| *feature.quick.lock().unwrap() == 1).await;
+    until(|| refusals(&bot) == 4).await;
+
+    // Once those have ended, the same person has places again.
+    feature.release.notify_waiters();
+    until(|| *feature.ended.lock().unwrap() == 16).await;
+    let again = press_by(PERSON, "held:quick");
+    connection.dispatch(23, "INTERACTION_CREATE", again).await;
+    until(|| *feature.quick.lock().unwrap() == 2).await;
+}
+
+#[tokio::test]
+async fn a_press_that_finds_every_place_taken_is_answered() {
+    let server = FakeGateway::start().await;
+    let feature = Arc::new(Held::default());
+    let bot = Bot::start(&server.url, vec![feature.clone()]);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    let mut sequence = 1;
+    for person in 0..16 {
+        for _ in 0..16 {
+            sequence += 1;
+            let slow = press_by(5000 + person, "held:slow");
+            connection
+                .dispatch(sequence, "INTERACTION_CREATE", slow)
+                .await;
+        }
+        // Not all at once, because the queue holds only 256.
+        let sent = 16 * (usize::try_from(person).unwrap() + 1);
+        until(|| *feature.slow.lock().unwrap() == sent).await;
+    }
+    assert_eq!(refusals(&bot), 0);
+    let other = press_by(PERSON, "held:quick");
+    connection.dispatch(300, "INTERACTION_CREATE", other).await;
+    until(|| refusals(&bot) == 1).await;
+    assert_eq!(*feature.quick.lock().unwrap(), 0);
 }
 
 #[tokio::test]
