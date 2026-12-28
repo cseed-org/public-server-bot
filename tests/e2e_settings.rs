@@ -207,7 +207,7 @@ async fn a_move_of_the_officer_channel_is_told_in_the_old_one() {
     asked_again(&dashboard).await;
     app.stop().await;
     let mut posted = app.discord.matching("POST /api/v10/channels/");
-    posted.retain(|sent| sent.body.contains("Settings changed in the dashboard"));
+    posted.retain(|sent| sent.body.contains("**Settings changed**"));
     assert_eq!(posted.len(), 1, "{posted:?}");
     assert_eq!(posted[0].line, channel_line());
     let expected = format!("<@&{OFFICER_ROLE}> → <@&{officer}>");

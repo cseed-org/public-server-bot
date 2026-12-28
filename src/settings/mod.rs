@@ -29,7 +29,7 @@ use crate::{
     config::{Config, ConfigError},
     dashboard::{Dashboard, NoAnswer},
     discord::rest::{BAD_TOKEN, IS_THREAD, NOT_IN_SERVER, Rest},
-    error::SendError,
+    error::{Failure, SendError},
     features::{Context, Registry},
     officer_channel::{ChannelPrivacy, NotPrivate, Viewer},
     outbound::{ChannelMessages as _, Outbound, Outgoing, RoleChanges, Sent},
@@ -46,7 +46,7 @@ use std::{
 };
 use twilight_model::id::{
     Id,
-    marker::{GuildMarker, RoleMarker},
+    marker::{GenericMarker, GuildMarker, RoleMarker},
 };
 
 pub const NAME: &str = "settings";
@@ -80,7 +80,7 @@ const ANSWER_MAX: usize = 64 * 1024;
 /// with it.
 const DISCORD_LIMIT: Duration = Duration::from_secs(120);
 
-/// The notice of changes holds up the start.
+/// Telling officers what changed holds up the start.
 const CHANGES_LIMIT: Duration = Duration::from_secs(15);
 
 const TOO_SLOW: SendError = SendError::Temporary("Discord took too long");
@@ -163,9 +163,6 @@ const OFFICER: &str = "ROLES_OFFICER_ID";
 const CHANNEL: &str = "ROLES_OFFICER_CHANNEL_ID";
 const VIEWERS: &str = "ROLES_OFFICER_CHANNEL_VIEWERS";
 const MENTIONS: &str = "MENTIONS_CHANNEL_IDS";
-
-/// Noted with the last live settings once someone was taken off the list of viewers.
-const VIEWERS_CHANGED: &str = "viewersChanged";
 
 /// The field that replaces this setting.
 fn field(setting: &str) -> Option<&'static Field> {
@@ -650,7 +647,12 @@ impl Follower {
         let roles = Purposes::of(&chosen.over(&self.files));
         let combined = combine(&self.files, chosen, &self.services);
         let live = combined.is_ok_and(|(config, _)| !config.practice_mode);
-        let viewers = chosen.over(&self.files)(VIEWERS).unwrap_or_default();
+        let viewers = |chosen: &Chosen| {
+            let viewers = chosen.over(&self.files)(VIEWERS).unwrap_or_default();
+            let ids = viewers.split(',').filter_map(|id| id.trim().parse().ok());
+            ids.collect::<BTreeSet<u64>>()
+        };
+        let viewers_changed = viewers(chosen) != viewers(&self.chosen.clone().unwrap_or_default());
         let save = self.store.call(move |db| {
             let transaction = db.transaction()?;
             if live {
@@ -658,10 +660,10 @@ impl Follower {
             }
             transaction.execute(
                 "UPDATE settings_dashboard
-                 SET revision = ?1, settings = ?2, practice = 0, told = ''",
-                params![revision, settings],
+                 SET revision = ?1, settings = ?2, practice = 0, told = '',
+                     viewers_changed = viewers_changed OR ?3",
+                params![revision, settings, viewers_changed],
             )?;
-            forget_viewers(&transaction, &viewers)?;
             transaction.commit()
         });
         save.await
@@ -670,82 +672,68 @@ impl Follower {
     /// Tells officers how the settings differ from the last live ones, in the channel of those. Call
     /// it at the start, before the bot connects. In practice mode it does nothing, so the next live
     /// start tells what changed meanwhile.
-    ///
-    /// It first notes that these settings are live, and then tries once. If that fails, or the bot
-    /// stops in between, officers do not hear of it. The other order could tell them twice.
     pub async fn tell_changes(&self) {
-        let Ok((config, now)) = self.current() else {
-            return;
-        };
-        if config.practice_mode {
-            return;
-        }
-        let chosen = self.chosen.clone().unwrap_or_default();
-        let live = Value::Object(chosen.0.clone()).to_string();
-        let note = self.store.call(move |db| {
-            let transaction = db.transaction()?;
-            let before = read_live(&transaction)?;
-            transaction.execute("UPDATE settings_dashboard SET live = ?1", [live])?;
-            transaction.commit()?;
-            Ok(before)
-        });
-        let before = match note.await {
-            Ok(Some(before)) => before,
-            // Nothing was live before, or an earlier version of the bot did not note it.
-            Ok(None) => return,
-            Err(error) => {
-                tracing::error!("the settings could not be compared with the last ones: {error}");
-                return;
-            }
-        };
-        let viewers_changed = before.contains_key(VIEWERS_CHANGED);
-        let before = Chosen::parse(&before).unwrap_or_default();
-        let after = chosen.over(&self.files);
-        let changes = changes(&before.over(&self.files), &after, viewers_changed);
-        if changes.is_empty() {
-            return;
-        }
-        let notice = change_notice(self.revision, &changes);
-        let told = match combine(&self.files, &before, &self.services) {
-            Ok((_, before)) => {
-                let telling = self.tell_in_old_channel(&config, before, &now, &notice);
-                let limit = self.discord_limit.min(CHANGES_LIMIT);
-                let told = tokio::time::timeout(limit, telling).await;
-                told.unwrap_or(Err(TOO_SLOW))
-            }
-            Err(_) => Err(SendError::Refused(
-                "the earlier settings do not fit any more",
-            )),
-        };
-        if let Err(error) = told {
+        let limit = self.discord_limit.min(CHANGES_LIMIT);
+        let told = tokio::time::timeout(limit, self.compare_and_tell()).await;
+        if let Err(error) = told.unwrap_or(Err(SendError::Temporary("it took too long"))) {
             tracing::warn!("officers could not be told about the changed settings: {error}");
         }
     }
 
-    async fn tell_in_old_channel(
-        &self,
-        config: &Config,
-        mut before: Registry,
-        now: &Registry,
-        notice: &Outgoing,
-    ) -> Result<Sent, SendError> {
-        // A new officer role has to be let into the channel before the bot accepts it.
-        let audience = &mut before.officer_audience;
-        audience.allowed.extend(&now.officer_audience.allowed);
-        audience.never.extend(&now.officer_audience.never);
+    /// It first notes that these settings are live, and then tries once. If that fails, or the bot
+    /// stops in between, officers do not hear of it. The other order could tell them twice.
+    async fn compare_and_tell(&self) -> Result<(), SendError> {
+        let Ok((config, mut registry)) = self.current() else {
+            return Ok(());
+        };
+        if config.practice_mode {
+            return Ok(());
+        }
+        let after = without_people(&self.chosen.clone().unwrap_or_default().over(&self.files));
+        let live = after.to_string();
+        let note = self.store.call(move |db| {
+            let transaction = db.transaction()?;
+            let before = transaction.query_row(
+                "SELECT live, viewers_changed FROM settings_dashboard",
+                [],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
+            )?;
+            transaction.execute(
+                "UPDATE settings_dashboard SET live = ?1, viewers_changed = 0",
+                [live],
+            )?;
+            transaction.commit()?;
+            Ok(before)
+        });
+        let (before, viewers_changed) = note.await.map_err(Failure::from)?;
+        // Nothing was live before, or an earlier version of the bot did not note it.
+        let Some(before) = before.and_then(|live| serde_json::from_str::<Value>(&live).ok()) else {
+            return Ok(());
+        };
+        let changes = changes(&before, &after, viewers_changed);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let id = |setting| -> Option<Id<GenericMarker>> {
+            before[field(setting)?.name].as_str()?.parse().ok()
+        };
+        registry.officer_channel = id(CHANNEL).map(Id::cast);
+        // The channel may still be open to the officers from before, but to nobody else from then.
+        registry.officer_audience.allowed.extend(id(OFFICER));
         let discord = Arc::new(Rest::new(
             &config.discord_token,
             config.guild_id,
-            before.officer_channel,
-            before.services.discord_host(),
+            registry.officer_channel,
+            registry.services.discord_host(),
         ));
-        let outbound = app::outbound(config, &before, self.store.clone(), &discord);
+        let outbound = app::outbound(&config, &registry, self.store.clone(), &discord);
         if let Some(channel) = outbound.officer_channel() {
             // No connection reports changes yet, but the notice follows this check at once.
             channel.note_connection(true);
             channel.check_when_due().await;
         }
-        outbound.officer_notice(notice).await
+        let sent = outbound.officer_notice(&change_notice(&changes)).await;
+        sent.map(|_| ())
     }
 
     /// Tells officers about a refused revision, once. True if they still have to hear of it.
@@ -863,34 +851,6 @@ impl Follower {
     }
 }
 
-/// The last live settings. `None` if there are none, or they cannot be read.
-fn read_live(db: &Connection) -> rusqlite::Result<Option<Map<String, Value>>> {
-    let live: Option<String> =
-        db.query_row("SELECT live FROM settings_dashboard", [], |row| row.get(0))?;
-    Ok(live.and_then(|live| serde_json::from_str(&live).ok()))
-}
-
-/// Takes everyone off the last live list of viewers who is not on this one. PRIVACY.md promises that
-/// their IDs do not stay, and practice mode can last. Only that the list changed is kept.
-fn forget_viewers(db: &Connection, viewers: &str) -> rusqlite::Result<()> {
-    let Some(mut live) = read_live(db)? else {
-        return Ok(());
-    };
-    let name = field(VIEWERS).map_or("", |field| field.name);
-    let Some(Value::Array(ids)) = live.get_mut(name) else {
-        return Ok(());
-    };
-    let kept: Vec<_> = viewers.split(',').map(str::trim).collect();
-    let before = ids.len();
-    ids.retain(|id| id.as_str().is_some_and(|id| kept.contains(&id)));
-    if ids.len() < before {
-        live.insert(VIEWERS_CHANGED.to_owned(), true.into());
-        let live = Value::Object(live).to_string();
-        db.execute("UPDATE settings_dashboard SET live = ?1", [live])?;
-    }
-    Ok(())
-}
-
 /// Stands for a revision and its content, without holding any of it.
 fn key(revision: i64, settings: &Map<String, Value>) -> String {
     let mut hash = DefaultHasher::new();
@@ -922,6 +882,18 @@ fn as_fields(get: &Files, practice_mode: bool) -> Value {
         (field.name.to_owned(), value)
     });
     Value::Object(fields.collect())
+}
+
+/// The roles and channels in these settings, without who else may see the officer channel: that
+/// can name people, and PRIVACY.md promises that their IDs do not stay.
+fn without_people(get: &Files) -> Value {
+    let mut fields = as_fields(get, false);
+    if let Value::Object(fields) = &mut fields {
+        for setting in [VIEWERS, "PRACTICE_MODE"] {
+            fields.remove(field(setting).map_or("", |field| field.name));
+        }
+    }
+    fields
 }
 
 /// The files with the dashboard's fields in their place, through the same checks as the files.
@@ -1082,43 +1054,46 @@ const fn explain(problem: NoAnswer) -> &'static str {
     }
 }
 
-/// One line for each setting that differs. Practice mode never does: both are live settings.
-fn changes(before: &Files, after: &Files, viewers_changed: bool) -> Vec<String> {
-    let (before, after) = (as_fields(before, true), as_fields(after, true));
+/// One line for each setting that differs. `before` and `after` are [`without_people`].
+fn changes(before: &Value, after: &Value, viewers_changed: bool) -> Vec<String> {
     let changed = |field: &Field| {
-        let ids = |fields: &Value| match &fields[field.name] {
-            Value::Array(ids) => ids.iter().filter_map(id_text).collect(),
-            one => id_text(one).into_iter().collect::<Vec<_>>(),
-        };
-        let (old, new) = (ids(&before), ids(&after));
-        let without = |ids: &[String], others: &[String]| -> Vec<String> {
-            let ids = ids.iter().filter(|id| !others.contains(id));
-            ids.cloned().collect()
-        };
-        let (added, removed) = (without(&new, &old), without(&old, &new));
-        let known = viewers_changed && field.replaces[0] == VIEWERS;
-        if added.is_empty() && removed.is_empty() && !known {
-            return None;
-        }
-        let what = match field.replaces[0] {
-            // It can name people.
-            VIEWERS => "the list changed".to_owned(),
-            MENTIONS => {
-                let parts = [("added", added), ("removed", removed)].into_iter();
-                let parts = parts.filter(|(_, ids)| !ids.is_empty());
-                let parts = parts.map(|(what, ids)| format!("{what} {}", mentions("#", &ids)));
-                parts.collect::<Vec<_>>().join("; ")
+        let what = if field.replaces[0] == VIEWERS {
+            viewers_changed.then(|| "the list changed".to_owned())?
+        } else {
+            // A later version may know more fields.
+            let (old, new) = (ids(before.get(field.name)?), ids(after.get(field.name)?));
+            let without = |ids: &[String], others: &[String]| -> Vec<String> {
+                let ids = ids.iter().filter(|id| !others.contains(id));
+                ids.cloned().collect()
+            };
+            let (added, removed) = (without(&new, &old), without(&old, &new));
+            if added.is_empty() && removed.is_empty() {
+                return None;
             }
-            CHANNEL => format!("{} → {}", mentions("#", &old), mentions("#", &new)),
-            _ => format!("{} → {}", mentions("@&", &old), mentions("@&", &new)),
+            match field.replaces[0] {
+                MENTIONS => {
+                    let parts = [("added", added), ("removed", removed)].into_iter();
+                    let parts = parts.filter(|(_, ids)| !ids.is_empty());
+                    let parts = parts.map(|(what, ids)| format!("{what} {}", mentions("#", &ids)));
+                    parts.collect::<Vec<_>>().join("; ")
+                }
+                CHANNEL => format!("{} → {}", mentions("#", &old), mentions("#", &new)),
+                _ => format!("{} → {}", mentions("@&", &old), mentions("@&", &new)),
+            }
         };
         Some(format!("**{}**: {what}", field.label))
     };
     FIELDS.iter().filter_map(changed).collect()
 }
 
-fn id_text(id: &Value) -> Option<String> {
-    id.as_str().map(str::to_owned)
+/// The IDs in one of [`as_fields`].
+fn ids(value: &Value) -> Vec<String> {
+    let one = std::slice::from_ref(value);
+    let ids = value.as_array().map_or(one, Vec::as_slice);
+    ids.iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Discord shows these as names.
@@ -1134,11 +1109,10 @@ fn mentions(sign: &str, ids: &[String]) -> String {
     text
 }
 
-fn change_notice(revision: i64, changes: &[String]) -> Outgoing {
+fn change_notice(changes: &[String]) -> Outgoing {
     Outgoing {
         text: format!(
-            "**Settings changed in the dashboard**\nThe bot accepted revision {revision} and uses \
-             it from now on.\n{}",
+            "**Settings changed**\nThe bot uses the new ones from now on.\n{}",
             changes.join("\n")
         ),
         components: vec![],

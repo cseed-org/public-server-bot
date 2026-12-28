@@ -1271,7 +1271,7 @@ async fn nothing_goes_out_while_a_revision_with_practice_mode_is_checked() {
     following.abort();
 }
 
-/// So it is no protection to turn practice mode on in the files. `docs/settings.md` warns of that.
+/// So it is no protection to turn practice mode on in the files. `docs/configuration.md` warns of that.
 #[tokio::test]
 async fn a_saved_false_wins_over_the_files_without_the_dashboard() {
     let rig = Rig::new(&[("PRACTICE_MODE", "true")]).await;
@@ -1354,7 +1354,7 @@ fn notices(rig: &Rig) -> Vec<(String, String)> {
 }
 
 /// A new officer role and channel, and what officers read about it.
-fn moved(revision: i64, practice_mode: bool) -> (Value, (String, String)) {
+fn moved(practice_mode: bool) -> (Value, (String, String)) {
     let [_, officer, new_officer, ..] = SPARE;
     let settings = json!({
         "officerRoleId": new_officer.to_string(),
@@ -1362,8 +1362,8 @@ fn moved(revision: i64, practice_mode: bool) -> (Value, (String, String)) {
         "practiceMode": practice_mode,
     });
     let text = format!(
-        "**Settings changed in the dashboard**\n\
-         The bot accepted revision {revision} and uses it from now on.\n\
+        "**Settings changed**\n\
+         The bot uses the new ones from now on.\n\
          **Officer role**: <@&{officer}> → <@&{new_officer}>\n\
          **Officer channel**: <#300> → <#{NEW_CHANNEL}>"
     );
@@ -1374,7 +1374,7 @@ fn moved(revision: i64, practice_mode: bool) -> (Value, (String, String)) {
 #[tokio::test]
 async fn a_new_officer_role_and_channel_are_told_once_in_the_old_channel() {
     let rig = live_rig().await;
-    let (settings, expected) = moved(4, false);
+    let (settings, expected) = moved(false);
     restart_with(&rig, 4, settings).await;
     assert_eq!(notices(&rig).len(), 1);
     start(&rig).await;
@@ -1384,7 +1384,7 @@ async fn a_new_officer_role_and_channel_are_told_once_in_the_old_channel() {
 #[tokio::test]
 async fn a_revision_that_is_found_at_the_start_is_told_too() {
     let rig = live_rig().await;
-    let (settings, expected) = moved(4, false);
+    let (settings, expected) = moved(false);
     rig.save(4, settings);
     start(&rig).await;
     start(&rig).await;
@@ -1397,10 +1397,10 @@ async fn what_changed_in_practice_mode_is_told_after_it() {
     let rig = live_rig().await;
     restart_with(&rig, 1, json!({"practiceMode": true})).await;
     start(&rig).await;
-    restart_with(&rig, 2, moved(2, true).0).await;
+    restart_with(&rig, 2, moved(true).0).await;
     start(&rig).await;
     assert_eq!(notices(&rig), []);
-    let (settings, expected) = moved(3, false);
+    let (settings, expected) = moved(false);
     restart_with(&rig, 3, settings).await;
     start(&rig).await;
     assert_eq!(notices(&rig), [expected]);
@@ -1432,8 +1432,8 @@ async fn the_first_time_without_practice_mode_is_not_told() {
     });
     prepare_move(&rig);
     start(&rig).await;
-    restart_with(&rig, 1, moved(1, true).0).await;
-    restart_with(&rig, 2, moved(2, false).0).await;
+    restart_with(&rig, 1, moved(true).0).await;
+    restart_with(&rig, 2, moved(false).0).await;
     assert_eq!(notices(&rig), []);
     // From now on, changes are told.
     restart_with(&rig, 3, json!({"practiceMode": false})).await;
@@ -1453,7 +1453,7 @@ async fn an_update_of_a_live_bot_is_not_told() {
     update.await.unwrap();
     start(&rig).await;
     assert_eq!(notices(&rig), []);
-    let (settings, expected) = moved(2, false);
+    let (settings, expected) = moved(false);
     restart_with(&rig, 2, settings).await;
     assert_eq!(notices(&rig), [expected]);
 }
@@ -1475,7 +1475,7 @@ async fn a_new_officer_role_is_told_in_a_channel_that_stays() {
 async fn the_start_goes_on_although_officers_cannot_be_told() {
     for problem in ["others see the channel", "it is gone", "refused", "slow"] {
         let rig = live_rig().await;
-        rig.save(1, moved(1, false).0);
+        rig.save(1, moved(false).0);
         let old = "GET /api/v10/channels/300";
         let mut held = None;
         match problem {
@@ -1502,33 +1502,115 @@ async fn the_start_goes_on_although_officers_cannot_be_told() {
     }
 }
 
-/// `PRIVACY.md` promises that the bot does not keep their IDs.
+/// The files with another value for some settings.
+fn change_files(rig: &mut Rig, new: &[(&'static str, u64)]) {
+    let (files, new) = (rig.files.clone(), new.to_vec());
+    rig.files = Arc::new(move |name| {
+        let new = new.iter().find(|(changed, _)| *changed == name);
+        new.map(|(_, id)| id.to_string()).or_else(|| files(name))
+    });
+}
+
 #[tokio::test]
-async fn viewers_who_are_taken_off_the_list_are_forgotten_in_practice_mode_too() {
+async fn a_change_in_the_files_is_told_too() {
+    let mut rig = live_rig().await;
+    change_files(
+        &mut rig,
+        &[(super::OFFICER, SPARE[2]), (CHANNEL, NEW_CHANNEL)],
+    );
+    start(&rig).await;
+    start(&rig).await;
+    assert_eq!(notices(&rig), [moved(false).1]);
+}
+
+/// What the files said before is not to be found in them any more.
+#[tokio::test]
+async fn a_move_is_told_although_the_files_follow_it() {
+    let mut rig = live_rig().await;
+    let (settings, expected) = moved(false);
+    rig.save(1, settings);
+    assert!(rig.follower().await.check().await);
+    change_files(
+        &mut rig,
+        &[(super::OFFICER, SPARE[2]), (CHANNEL, NEW_CHANNEL)],
+    );
+    start(&rig).await;
+    assert_eq!(notices(&rig), [expected]);
+}
+
+#[tokio::test]
+async fn nothing_is_told_where_a_removed_viewer_still_reads() {
+    let mut rig = rig_with_real_roles().await;
+    let viewer = SPARE[4];
+    change_files(&mut rig, &[(VIEWERS, viewer)]);
+    let seen = [
+        overwrite(GUILD, 0, VIEW),
+        overwrite(BOT_ROLE, VIEW, 0),
+        overwrite(viewer, VIEW, 0),
+    ];
+    let old = "GET /api/v10/channels/300";
+    rig.discord.answer((old, 200, channel(CHANNEL_ID, &seen)));
+    start(&rig).await;
+    prepare_move(&rig);
+    let mut settings = moved(false).0;
+    settings["officerChannelViewerIds"] = json!([]);
+    restart_with(&rig, 1, settings).await;
+    assert_eq!(notices(&rig), []);
+}
+
+/// `PRIVACY.md` promises that their IDs do not stay.
+#[tokio::test]
+async fn a_changed_list_of_viewers_is_told_without_noting_who_was_on_it() {
     let rig = live_rig().await;
     let [.., one, two] = SPARE.map(|id| id.to_string());
     let viewers =
         |ids: Value, on: bool| json!({"officerChannelViewerIds": ids, "practiceMode": on});
-    restart_with(&rig, 1, viewers(json!([one, two]), false)).await;
-    assert_eq!(notices(&rig).len(), 1);
-    restart_with(&rig, 2, viewers(json!([one]), true)).await;
-    let read = "SELECT settings || live FROM settings_dashboard";
-    let kept = rig
-        .store
-        .call(move |db| db.query_row(read, [], |row| row.get::<_, String>(0)));
-    let kept = kept.await.unwrap();
-    assert!(kept.contains(&one) && !kept.contains(&two), "{kept}");
-    restart_with(&rig, 3, viewers(json!([one]), false)).await;
-    let told = notices(&rig);
-    assert_eq!(told.len(), 2, "{told:?}");
+    for (revision, settings, told) in [
+        (1, viewers(json!([one, two]), false), 1),
+        (2, viewers(json!([two, one]), false), 1),
+        (3, viewers(json!([one]), true), 1),
+        (4, viewers(json!([one]), true), 1),
+        (5, viewers(json!([one]), false), 2),
+        (6, viewers(json!([one]), true), 2),
+        (7, viewers(json!([one]), false), 2),
+        // Back to the files.
+        (8, json!({}), 3),
+    ] {
+        restart_with(&rig, revision, settings).await;
+        assert_eq!(notices(&rig).len(), told, "{revision}");
+        let read = "SELECT live FROM settings_dashboard";
+        let live = rig
+            .store
+            .call(move |db| db.query_row(read, [], |row| row.get::<_, String>(0)));
+        let live = live.await.unwrap();
+        assert!(!live.contains(&one) && !live.contains(&two), "{live}");
+    }
     let expected = "\n**Others who may see the officer channel**: the list changed";
-    for (_, text) in &told {
+    for (_, text) in notices(&rig) {
         assert!(text.ends_with(expected), "{text}");
         assert!(!text.contains(&one) && !text.contains(&two), "{text}");
     }
-    restart_with(&rig, 4, viewers(json!([one]), true)).await;
-    restart_with(&rig, 5, viewers(json!([one]), false)).await;
-    assert_eq!(notices(&rig).len(), 2);
+}
+
+#[tokio::test]
+async fn a_busy_database_does_not_hold_up_the_start_for_longer() {
+    let rig = live_rig().await;
+    rig.save(1, moved(false).0);
+    let mut follower = rig.follower().await;
+    assert!(follower.check().await);
+    follower.discord_limit = Duration::from_millis(100);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let busy = rig.store.call(move |_| {
+        let _ = held.recv();
+        Ok(())
+    });
+    let telling = async {
+        crate::testing::within(follower.tell_changes()).await;
+        drop(release);
+    };
+    let (busy, ()) = tokio::join!(busy, telling);
+    busy.unwrap();
+    assert_eq!(notices(&rig), []);
 }
 
 fn setup_with(settings: &[(&'static str, String)]) -> Files {
@@ -1538,27 +1620,19 @@ fn setup_with(settings: &[(&'static str, String)]) -> Files {
 
 #[test]
 fn changed_lists_name_channels_and_no_viewers() {
-    let [one, two, three, person, ..] = SPARE;
-    let before = setup_with(&[
-        (MENTIONS, format!("{one},{two}")),
-        (VIEWERS, format!("{one},{person}")),
-    ]);
-    let after = setup_with(&[
-        (MENTIONS, format!("{three}, {two}")),
-        (VIEWERS, person.to_string()),
-    ]);
+    let [one, two, three, ..] = SPARE;
+    let mentions = |ids: String| without_people(&setup_with(&[(MENTIONS, ids)]));
+    let before = mentions(format!("{one},{two}"));
+    let after = mentions(format!("{three}, {two}"));
     let expected = [
         "**Others who may see the officer channel**: the list changed".to_owned(),
         format!("**Channels for @mentions**: added <#{three}>; removed <#{one}>"),
     ];
-    assert_eq!(changes(&before, &after, false), expected);
+    assert_eq!(changes(&before, &after, true), expected);
     // Another order, or one twice.
-    let same = setup_with(&[
-        (MENTIONS, format!("{two},{one},{two}")),
-        (VIEWERS, format!("{person}, {one}")),
-    ]);
+    let same = mentions(format!("{two},{one},{two}"));
     assert_eq!(changes(&before, &same, false), [""; 0]);
-    let none = setup_with(&[(VIEWERS, format!("{one},{person}"))]);
+    let none = mentions(String::new());
     let expected = format!("**Channels for @mentions**: added <#{one}>, <#{two}>");
     assert_eq!(changes(&none, &before, false), [expected]);
 }
@@ -1576,15 +1650,15 @@ fn the_longest_list_of_changes_fits_into_one_message() {
             };
             (field.replaces[0], ids)
         });
-        setup_with(&fields.collect::<Vec<_>>())
+        without_people(&setup_with(&fields.collect::<Vec<_>>()))
     };
     let changes = changes(
         &all(10_000_000_000_000_000_000),
         &all(11_000_000_000_000_000_000),
-        false,
+        true,
     );
     assert_eq!(changes.len(), FIELDS.len() - 1, "all but practice mode");
-    let text = change_notice(i64::MAX, &changes).text;
+    let text = change_notice(&changes).text;
     assert!(text.chars().count() < 2000, "{text}");
     assert_eq!(text.matches(" and 190 more").count(), 2, "{text}");
 }

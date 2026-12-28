@@ -51,7 +51,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 **Settings**
 
 - The bot can work with the files alone. [Dashboard settings](configuration.md#change-settings-in-the-dashboard) win field by field. If the dashboard is down, unclear, or back at revision 0, nothing changes.
-- At a start with practice mode off, the bot compares the dashboard's settings with the last live ones, and tells officers once what differs, in the channel of those. It saves the new ones first, so a crash can lose the notice but not repeat it.
+- At a start with practice mode off, the bot compares its roles and channels, from the dashboard or the files, with the last live ones, and tells officers once what differs, in the channel of those. It saves the new ones first, so a crash can lose the notice but not repeat it. Of who else may see the officer channel, it notes only that the dashboard changed the list.
 - The bot reports to the dashboard the settings in use and in the files, with the revision and a refused field's name. Roles, channels and people are only IDs.
 - About once a minute it reports its version, start time, practice mode and which connections work, with no free text and no names or IDs of people. While its keys are refused, it tries every 10 minutes.
 
