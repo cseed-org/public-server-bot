@@ -64,6 +64,7 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/unchecked-workflows.test.sh
+      - run: scripts/mutation-report.test.sh
 
   # The Raspberry Pi is ARM64.
   test:

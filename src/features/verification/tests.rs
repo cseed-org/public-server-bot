@@ -2187,6 +2187,23 @@ async fn someone_who_left_is_not_contacted() {
     assert_eq!(messages(&bot.round().await), invite(401));
 }
 
+#[tokio::test]
+async fn nothing_is_kept_about_someone_who_left_uncontacted() {
+    const UNCONTACTED: &str =
+        "SELECT (SELECT count(*) FROM verification_people WHERE discord_id = 401)
+         + (SELECT count(*) FROM verification_met WHERE discord_id = 401)";
+    let mut bot = Bot::new();
+    bot.invited(402).await;
+    bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
+    assert_eq!(bot.number(UNCONTACTED).await, 2);
+    bot.send(left(401)).await.0.unwrap();
+    assert_eq!(bot.number(UNCONTACTED).await, 0);
+    // Someone who was contacted stays known, so that they are not invited twice.
+    bot.send(left(402)).await.0.unwrap();
+    let met = "SELECT count(*) FROM verification_met WHERE discord_id = 402";
+    assert_eq!(bot.number(met).await, 1);
+}
+
 // ---- Practice mode, the command and settings ----
 
 #[tokio::test]
