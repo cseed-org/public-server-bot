@@ -3040,7 +3040,7 @@ struct SmallDisk(tempfile::TempDir);
 impl SmallDisk {
     fn new() -> Self {
         let place = std::env::var_os("SMALL_DISK");
-        let place = place.expect("SMALL_DISK must name a small file system: see docs/development.md");
+        let place = place.expect("Set SMALL_DISK to a small file system: see docs/development.md");
         Self(tempfile::tempdir_in(place).unwrap())
     }
 
