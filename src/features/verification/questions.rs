@@ -61,7 +61,7 @@ pub(super) fn joined(tx: &Transaction<'_>, who: &Seen, now: i64) -> rusqlite::Re
         return owe_role(tx, id, now);
     }
     tx.execute(
-        "INSERT OR IGNORE INTO verification_questions (discord_id, had_role, since)
+        "INSERT OR REPLACE INTO verification_questions (discord_id, had_role, since)
          VALUES (?1, 0, ?2)",
         [id, now],
     )?;

@@ -365,6 +365,29 @@ async fn a_role_that_officers_took_is_not_given_back() {
     assert_eq!(roles_given(&bot.fakes.world.effects()), 0);
 }
 
+/// The bot may only see the role when it reads the list at a start, or before an invitation.
+#[tokio::test]
+async fn whoever_was_seen_with_the_role_is_owed_nothing() {
+    for restart in [true, false] {
+        let mut bot = Bot::started().await;
+        bot.stored(401, "m-1");
+        bot.silence(NEVER);
+        let mut verified = newcomer(401, 60);
+        bot.joins(verified.clone()).await;
+        verified.roles.push(Id::new(MEMBER_ROLE));
+        bot.fakes.world.join(verified);
+        if restart {
+            bot.restart();
+        }
+        assert_eq!(messages(&bot.round().await), []);
+        // Officers take it again.
+        bot.fakes.world.join(newcomer(401, 60));
+        bot.answer_again();
+        bot.days(1).await;
+        assert_eq!(roles_given(&bot.fakes.world.effects()), 0, "{restart}");
+    }
+}
+
 // ---- A start with an empty database ----
 
 fn holder(who: u64) -> Member {
@@ -483,6 +506,21 @@ async fn the_notice_waits_until_the_whole_list_was_read() {
         [told("memberships of 0 people", others)]
     );
     assert_eq!(bot.asked().concat().len(), 1500);
+}
+
+#[tokio::test]
+async fn whoever_returns_during_the_reading_gets_the_role() {
+    let mut bot = Bot::new();
+    bot.fakes.world.join(holder(401));
+    bot.stored(401, "m-1");
+    bot.silence(BROKEN);
+    bot.round().await;
+    // They leave while the bot is off.
+    bot.fakes.clock.advance(60);
+    bot.restart();
+    bot.joins(newcomer(401, 60)).await;
+    bot.answer_again();
+    assert_eq!(roles_given(&bot.round().await), 1);
 }
 
 #[tokio::test]

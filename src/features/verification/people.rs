@@ -133,7 +133,9 @@ pub(super) fn note(
                 params![id, stage, now],
             )?;
         }
-        if joined && !person.skip {
+        if person.holder {
+            questions::has_role(&tx, person.id)?;
+        } else if joined && !person.skip {
             questions::joined(&tx, person, now)?;
         }
     }
@@ -229,6 +231,9 @@ pub(super) fn end_message(
          WHERE discord_id = ?1 AND stage = ?2",
         params![id, sending, next, now + RETRY_DELAY],
     )?;
+    if ended == Ended::Unneeded {
+        questions::has_role(db, due.person)?;
+    }
     if ended == Ended::Left {
         forget_uncontacted(db, due.person)?;
     }

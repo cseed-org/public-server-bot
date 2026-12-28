@@ -84,7 +84,7 @@ Roles in Discord stay, and the bot reads the dashboard's settings again. It also
 This is lost:
 
 - **Which roles the bot gave.** It does not suggest taking those away.
-- **Who was invited, and who wants no messages.** People in the server get no invitation. Someone who left and returns gets one, **even if they had declined**.
+- **Who was invited, and who wants no messages.** People in the server get no invitation. Someone who left and returns can get one, **even if they had declined**.
 - **What was waiting:** reminders, codes, roles still owed and open requests.
 - **Which roles were used for officers or given out.** The bot can no longer refuse to mix them up.
 
