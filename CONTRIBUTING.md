@@ -1,6 +1,6 @@
 # Contributing
 
-This repository holds two bots until the switch-over: the Python bot in `bot/`, which is live, and the Rust bot in `src/`, which will replace it. The [README](README.md) covers the Python bot. [docs/architecture.md](docs/architecture.md) explains the Rust bot and how to add a feature.
+The [README](README.md) says what the bot does and how to set it up. [docs/architecture.md](docs/architecture.md) explains how it works and how to add a feature.
 
 ## Branches and pull requests
 
@@ -20,10 +20,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo llvm-cov --locked --ignore-filename-regex 'src/testing/' --fail-under-lines 85  # 0.9.4
 cargo deny --locked check                                                             # 0.22.3
-docker build --file Dockerfile.rust --tag public-server-bot-rust .
+docker build --tag public-server-bot .
 scripts/smoke-test-image.sh
 scripts/unchecked-workflows.test.sh
-python -m unittest discover -s tests -v                                               # the Python bot
 ```
 
 Do not put `[skip ci]` or similar in a commit message or pull request description: GitHub then checks nothing on `main`. A daily job opens an issue if that happened. To check such a commit, start CI, Security and CodeQL with **Run workflow**.
@@ -42,41 +41,26 @@ docker run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/target \
 
 Give each checkout or worktree its own target volume. They all mount at `/src`, so cargo would mix up their builds in a shared one.
 
-To raise the Rust version, change `rust-toolchain.toml`, `Cargo.toml` and `Dockerfile.rust` together.
+To raise the Rust version, change `rust-toolchain.toml`, `Cargo.toml` and `Dockerfile` together.
 
-## Run the Rust bot
+## Run the bot
 
-It connects to Discord and records sign-ins, but has no features yet. Use a test server, and never run it next to the Python bot on the real one.
+Use a test server with its own bot, and never run two bots on one server. Set it up as the [README](README.md) says, but use the image you built:
 
-1. Copy `bot.env.example` to `bot.env` and set the server's ID. Practice mode is on unless `PRACTICE_MODE=false`.
-2. Put each secret in its own file in `secrets/`. The bot token goes in `secrets/discord_token`.
-3. On Linux, give the files to the container's user. Docker Compose ignores ownership settings for secret files, so it has to be done on the host:
+```sh
+docker build --tag public-server-bot .
+BOT_IMAGE=public-server-bot docker compose up --detach
+```
 
-   ```sh
-   sudo chown -R 65532:65532 secrets
-   sudo chmod 700 secrets
-   sudo chmod 400 secrets/*
-   ```
+## Release a version
 
-4. Start it with `docker compose -f compose.rust.yaml up --detach --build`, and check it with `docker compose -f compose.rust.yaml ps`. It is healthy while it is connected and the server is available.
+1. Set the version in `Cargo.toml` and `Cargo.lock` in a pull request.
+2. Once it is on `main` and CI, Security and CodeQL have passed there, tag that commit: `git tag v1.2.3 <commit>`, then `git push origin v1.2.3`.
+3. The Release workflow refuses a commit that is not on `main` or has not passed. It builds and tests the image for x64 and ARM64, publishes it with proof of where it was built, and shows the line with its digest on the run's page.
 
-If Discord refuses the token or the intents, the bot stays up but unhealthy. Fix the cause that the log names, then restart it.
+After the very first release, an owner has to make the package `public-server-bot` public in its settings on GitHub. Otherwise the computer that runs the bot cannot download it.
 
-### Change settings in the dashboard
-
-Set everything up in `bot.env` and `secrets/` first. If the roles feature is set up and the dashboard's token has the scope `bot:settings`, owners can then change the roles, the officer channel, the @mention channels and practice mode in the officer dashboard. The bot uses a change within about 5 minutes, by restarting.
-
-- What the dashboard sets wins over `bot.env`. **`PRACTICE_MODE=true` in `bot.env` does not stop a bot whose practice mode was turned off in the dashboard.** Turn it on there, or stop the container.
-- If the bot refuses a change, it keeps its settings, logs the field and tells officers in their channel. Turning practice mode on is the exception: it works even if the rest of the change is refused or Discord does not answer. In practice mode, a refusal is only logged.
-- Turning practice mode on does **not** work while the bot cannot reach the dashboard, or if its token lacks the scope `bot:settings`. Then stop the bot on its machine.
-- After you stopped the bot in an emergency, start it again only while the dashboard answers, and practice mode is on there. "In use now" does not prove that the bot saved it: if it did not, the log says "could not be saved".
-- If a change leaves practice mode empty, the value from `bot.env` counts. So with `PRACTICE_MODE=false` there, going back to the setup's values also ends practice mode.
-- After a change of the officer channel, the bot no longer watches the old one, and does not post its open requests again in the new one. Deal with them first.
-- A role that the bot gives out, or once gave out, can never become the officer role or see the officer channel. A role that once made officers can never be given out. The bot cannot recognise a role that many people have for another reason, so check who has a role before you make it the officer role.
-- Such a role stays blocked. Create a new role in Discord and use that one. Roles that were only used in practice mode are not blocked, so check the roles before you turn practice mode off for the first time.
-- If you take the roles feature out of `bot.env` afterwards, the bot stays in practice mode and unhealthy.
-- For another server, use a new database.
-- Before you start the bot with a restored database, check that the dashboard answers and says what you want for practice mode: an older copy can turn it off, whatever `bot.env` says. The bot also no longer recognises roles that it used after that copy. With a new database, set `PRACTICE_MODE=true` in `bot.env` first.
+Releasing deploys nothing. The [README](README.md#update) says how to update the bot.
 
 ## Privacy check
 

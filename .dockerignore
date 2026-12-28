@@ -1,7 +1,6 @@
-.git
-.env
-.env.*
-.venv
-data
-__pycache__
-tests
+*
+!Cargo.toml
+!Cargo.lock
+!migrations
+!src
+!knowledge/cseed.md

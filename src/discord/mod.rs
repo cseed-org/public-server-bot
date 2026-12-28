@@ -450,7 +450,7 @@ mod tests {
     /// Docker kills a bot that takes longer to stop than this.
     #[test]
     fn stopping_fits_in_the_grace_period() {
-        let compose = include_str!("../../compose.rust.yaml");
+        let compose = include_str!("../../compose.yaml");
         let mut lines = compose.lines().map(str::trim);
         let grace = lines.find_map(|line| line.strip_prefix("stop_grace_period: "));
         let grace: u64 = grace.unwrap().strip_suffix('s').unwrap().parse().unwrap();
