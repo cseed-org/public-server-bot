@@ -715,6 +715,10 @@ async fn slash_commands_are_for_officers_by_default() {
     let failing = FakeHttp::start(vec![]).await;
     let result = rest(&failing).set_commands(vec![]).await;
     assert!(matches!(result, Err(SendError::Refused(_))));
+
+    server.answer(("PUT ", 503, json!({"code": 0, "message": "synthetic"})));
+    let result = rest(&server).set_commands(vec![]).await;
+    assert!(matches!(result, Err(SendError::Temporary(_))));
 }
 
 #[tokio::test]
