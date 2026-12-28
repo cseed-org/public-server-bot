@@ -1,6 +1,13 @@
-//! The guides must fit each other and the bot.
+//! The guides must fit each other and the bot, and what the bot has must be named by the rules.
 
-use public_server_bot::{config::Config, features::Registry};
+mod repository;
+
+use public_server_bot::{
+    config::Config,
+    discord::FORBIDDEN_INTENTS,
+    features::{MIGRATIONS, Registry},
+};
+use repository::{check, files, root};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -18,37 +25,30 @@ const NOT_IN_EXAMPLE: &[(&str, &str)] = &[
     ("HEALTH_FILE", "the default is right in the image"),
 ];
 
+/// Settings that belong to no feature.
+const SHARED: &[&str] = &[
+    "DATABASE_FILE",
+    "DISCORD_GUILD_ID",
+    "DISCORD_TOKEN_FILE",
+    "HEALTH_FILE",
+    "LOG_LEVEL",
+    "PRACTICE_MODE",
+];
+
+/// Parts of a setting's name that hint at a secret.
+const SECRETS: &[&str] = &["KEY", "PASSWORD", "SECRET", "TOKEN"];
+
 /// Agents read all of it each time.
 const AGENTS_LINES: usize = 90;
-
-fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
 
 fn read(path: &str) -> String {
     fs::read_to_string(root().join(path)).unwrap()
 }
 
-/// Every guide by its path from the root. Not those of other checkouts inside this one.
+/// Every guide by its path from the root.
 fn guides() -> BTreeMap<String, String> {
-    let mut guides = BTreeMap::new();
-    let mut waiting = vec![root().to_owned()];
-    while let Some(directory) = waiting.pop() {
-        for entry in fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap_or_default();
-            if path.is_dir() {
-                let is_hidden = name.starts_with('.') && name != ".github";
-                if !is_hidden && name != "target" && !path.join(".git").exists() {
-                    waiting.push(path);
-                }
-            } else if name.ends_with(".md") {
-                let name = path.strip_prefix(root()).unwrap().to_str().unwrap();
-                guides.insert(name.replace('\\', "/"), read(name));
-            }
-        }
-    }
-    guides
+    let guides = files(&[""], ".md").into_iter();
+    guides.map(|file| (file.path, file.text)).collect()
 }
 
 /// The numbered lines that are not in a block of code.
@@ -184,23 +184,35 @@ fn synthetic(name: &str) -> Option<String> {
     }
 }
 
-/// The bot with every feature on, and the name of each setting it reads.
-fn bot() -> (Registry, BTreeSet<String>) {
+/// The name of each setting that the bot reads, and those it reads as a secret in a file.
+fn settings() -> (BTreeSet<String>, BTreeSet<String>) {
     let read = RefCell::new(BTreeSet::new());
-    let note = |name: &str| read.borrow_mut().insert(name.to_owned());
-    // Some settings may be read only while others are empty.
-    let nothing = Config::load(&|name| {
-        note(name);
-        None
-    });
-    assert!(nothing.is_err());
-    let loaded = Config::load(&|name| {
-        note(name);
-        synthetic(name)
-    });
+    let load = |value: &dyn Fn(&str) -> Option<String>| {
+        let loaded = Config::load(&|name| {
+            read.borrow_mut().insert(name.to_owned());
+            value(name)
+        });
+        loaded.err().map(|error| error.to_string())
+    };
+    // Some settings may be read only while others are empty, wrong or right.
+    let missing = root().join("none/missing").display().to_string();
+    let problems = load(&|_| Some(missing.clone())).unwrap_or_default();
+    load(&|_| None);
+    load(&synthetic);
+    let secrets = problems
+        .lines()
+        .filter(|line| line.contains("names a file"));
+    let secrets = secrets.filter_map(|line| line.split_whitespace().next());
+    let secrets: BTreeSet<_> = secrets.map(str::to_owned).collect();
+    assert!(!secrets.is_empty(), "no secret was read: {problems}");
+    (read.into_inner(), secrets)
+}
+
+/// The bot with every feature on.
+fn bot() -> Registry {
     let advice = "Give each new setting that turns a feature on a valid value in `synthetic` in \
                   tests/docs.rs";
-    let registry = match loaded {
+    let registry = match Config::load(&synthetic) {
         Ok((_, registry)) => registry,
         Err(error) => panic!("\n\n{advice}: {error}\n"),
     };
@@ -214,12 +226,7 @@ fn bot() -> (Registry, BTreeSet<String>) {
              src/features/mod.rs registers it.\n"
         );
     }
-    (registry, read.into_inner())
-}
-
-#[track_caller]
-fn check(problems: &[String]) {
-    assert!(problems.is_empty(), "\n\n{}\n", problems.join("\n\n"));
+    registry
 }
 
 #[test]
@@ -230,7 +237,7 @@ fn links_lead_somewhere() {
 
 #[test]
 fn settings_are_documented() {
-    let (_, read_by_bot) = bot();
+    let (read_by_bot, _) = settings();
     let mut problems = Vec::new();
 
     let example = read("bot.env.example");
@@ -275,7 +282,7 @@ fn settings_are_documented() {
 
 #[test]
 fn slash_commands_are_documented() {
-    let (registry, _) = bot();
+    let registry = bot();
     let features = &registry.features;
     let commands = features.iter().flat_map(|feature| feature.commands());
     let commands: BTreeSet<_> = commands.map(|command| command.name).collect();
@@ -307,6 +314,105 @@ fn slash_commands_are_documented() {
             "The bot has the slash command /{name}, but README.md does not name it. Add a line for \
              `/{name}` under \"What it can do\" there."
         ));
+    }
+    check(&problems);
+}
+
+#[test]
+fn commands_are_named_after_their_feature() {
+    let registry = bot();
+    let mut problems = Vec::new();
+    for feature in &registry.features {
+        let name = feature.name();
+        for command in feature.commands() {
+            if !command.name.starts_with(&format!("{name}-")) {
+                problems.push(format!(
+                    "The slash command /{} never reaches its feature, {name}. Start its name with \
+                     `{name}-`.",
+                    command.name
+                ));
+            }
+        }
+    }
+    check(&problems);
+}
+
+#[test]
+fn settings_are_named_by_the_rules() {
+    let (settings, secrets) = settings();
+    let starts = MIGRATIONS.iter().map(|(owner, _)| *owner);
+    let starts = starts.filter(|owner| root().join("src/features").join(owner).is_dir());
+    let starts: Vec<_> = starts
+        .map(|name| format!("{}_", name.to_uppercase()))
+        .collect();
+    let mut problems = Vec::new();
+    for name in &settings {
+        if !SHARED.contains(&name.as_str()) && !starts.iter().any(|start| name.starts_with(start)) {
+            problems.push(format!(
+                "The setting {name} does not say which feature it belongs to. Start its name with \
+                 one of {}, or add it to SHARED in tests/docs.rs if it is for the whole bot.",
+                starts.join(", ")
+            ));
+        }
+        let is_secret = secrets.contains(name) || SECRETS.iter().any(|hint| name.contains(hint));
+        if is_secret && !name.ends_with("_FILE") {
+            problems.push(format!(
+                "The setting {name} is for a secret. End its name with _FILE, and read it with \
+                 `Reader::secret` from the file that it names, so that the secret itself is never \
+                 in bot.env."
+            ));
+        }
+    }
+    check(&problems);
+}
+
+#[test]
+fn settings_for_owners_are_marked() {
+    // The list is private, so this reads its text.
+    let source = read("src/settings/mod.rs");
+    let lists = source.split("replaces: &[").skip(1);
+    let lists = lists.filter_map(|rest| rest.split(']').next());
+    let fields: BTreeSet<_> = lists
+        .flat_map(|list| list.split('"').skip(1).step_by(2))
+        .collect();
+    assert!(
+        !fields.is_empty(),
+        "FIELDS in src/settings/mod.rs looks different now"
+    );
+    let guide = read("docs/configuration.md");
+    let rows = prose(&guide).filter_map(|(_, line)| line.strip_prefix('|')?.split('|').next());
+    let marked = rows.filter(|cell| cell.contains("**D**"));
+    let marked: BTreeSet<_> = marked.flat_map(code).collect();
+    let mut problems = Vec::new();
+    for name in fields.difference(&marked) {
+        problems.push(format!(
+            "Owners can change {name} in the dashboard, but docs/configuration.md does not say so. \
+             Put **D** after its name in the table there."
+        ));
+    }
+    for name in marked.difference(&fields) {
+        problems.push(format!(
+            "docs/configuration.md marks {name} with **D**, but FIELDS in src/settings/mod.rs does \
+             not have it, so owners cannot change it in the dashboard. Remove the mark, or add it \
+             to FIELDS as AGENTS.md says."
+        ));
+    }
+    check(&problems);
+}
+
+#[test]
+fn no_feature_asks_for_forbidden_events() {
+    let mut problems = Vec::new();
+    for feature in &bot().features {
+        let forbidden = feature.intents() & FORBIDDEN_INTENTS;
+        if !forbidden.is_empty() {
+            problems.push(format!(
+                "The feature `{}` asks for {forbidden:?}, which the bot never gets: it \
+                 must not see direct messages, or the text of messages that do not mention it. \
+                 Take it out of the feature's `intents`, and work without it.",
+                feature.name()
+            ));
+        }
     }
     check(&problems);
 }

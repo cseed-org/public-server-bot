@@ -3,7 +3,10 @@
 //! They look at words, not at what the compiler sees. So they miss what a macro writes, a thing
 //! that another file passes on under a new name, and a value whose type is never named.
 
-use std::{collections::BTreeSet, fs, path::Path};
+mod repository;
+
+use repository::{File, check, files};
+use std::collections::BTreeSet;
 
 /// Features that use another one: the file, the other feature, and why. Do not add to it.
 const FEATURE_USES: &[(&str, &str, &str)] = &[(
@@ -121,32 +124,6 @@ const LIMITED: &[Limited] = &[
                   is reported and tests/docs.rs sees it",
     },
 ];
-
-struct File {
-    /// From the root of the repository, with slashes.
-    path: String,
-    text: String,
-}
-
-/// Every Rust file in these directories.
-fn files(directories: &[&str]) -> Vec<File> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut found = Vec::new();
-    let mut waiting: Vec<_> = directories.iter().map(|name| root.join(name)).collect();
-    while let Some(path) = waiting.pop() {
-        if path.is_dir() {
-            waiting.extend(fs::read_dir(path).unwrap().map(|one| one.unwrap().path()));
-        } else if path.extension().is_some_and(|end| end == "rs") {
-            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
-            found.push(File {
-                path: name.replace('\\', "/"),
-                text: fs::read_to_string(&path).unwrap(),
-            });
-        }
-    }
-    found.sort_by(|one, other| one.path.cmp(&other.path));
-    found
-}
 
 /// A name, a number, `::` or another single character, and its line.
 type Word<'a> = (usize, &'a str);
@@ -384,19 +361,14 @@ fn feature_problems(files: &[File], exceptions: &[(&str, &str, &str)]) -> Vec<St
     problems
 }
 
-#[track_caller]
-fn check(problems: &[String]) {
-    assert!(problems.is_empty(), "\n\n{}\n", problems.join("\n\n"));
-}
-
 #[test]
 fn features_do_not_use_each_other() {
-    check(&feature_problems(&files(&["src"]), FEATURE_USES));
+    check(&feature_problems(&files(&["src"], ".rs"), FEATURE_USES));
 }
 
 #[test]
 fn changes_outside_the_bot_go_through_outbound() {
-    check(&limited_problems(&files(&["src"]), LIMITED));
+    check(&limited_problems(&files(&["src"], ".rs"), LIMITED));
 }
 
 #[test]

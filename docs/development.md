@@ -32,7 +32,7 @@ Every test runs offline with synthetic values.
 | Layer | Where | Run it |
 | --- | --- | --- |
 | Unit | Beside the code | `cargo test --lib` |
-| Rules for the code and the guides | `tests/architecture.rs`, `tests/docs.rs` | `cargo test --test architecture --test docs` |
+| Rules for the code, tables and guides | `tests/architecture.rs`, `tests/database.rs`, `tests/docs.rs` | `cargo test --test architecture` |
 | One part against fakes | `tests/` | `cargo test --test outbound` |
 | The real bot against local servers | `tests/journey.rs`, `tests/e2e_*.rs` | `cargo test --test journey` |
 | Random input | `tests/properties.rs`, `tests/mentions_properties.rs` | `cargo test --test properties` |
