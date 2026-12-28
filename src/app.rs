@@ -3,6 +3,7 @@
 use crate::{
     config::{self, Config},
     discord::{self, Gateway, GatewayError, rest::Rest},
+    error::SendError,
     features::{Context, Feature, Registry},
     health,
     officer_channel::OfficerChannel,
@@ -25,6 +26,10 @@ use tracing_subscriber::{
 };
 
 const SILENCE_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long to wait before setting the slash commands again. Each wait is twice the one before.
+const FIRST_PAUSE: Duration = Duration::from_secs(10);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 
 /// Our own messages at `level`. Libraries only warn, because their detail can hold event data.
 pub fn logging<W>(level: Level, writer: W) -> impl Subscriber + Send + Sync
@@ -174,26 +179,24 @@ pub async fn run(
         .flat_map(|feature| feature.commands())
         .collect();
     let context = context(&config, &registry, store, discord.clone());
-    let (officer_role, checked) = (registry.officer_role, discord.clone());
-    tokio::spawn(async move {
-        // The bot works without them, so a failure here must not stop it.
-        if let Err(error) = discord.set_commands(commands).await {
-            tracing::error!("the slash commands could not be set: {error}");
-        }
-    });
+    let officer_role = registry.officer_role;
     let new_settings = match follower {
         Some(follower) => Either::Left(follower.follow(context.clone())),
         None => Either::Right(std::future::pending()),
     };
-    let log_unusable = async {
-        settings::log_unusable(&checked, officer_role).await;
+    // The bot works without either, so they must not stop it.
+    let beside = async {
+        tokio::join!(
+            settings::log_unusable(&discord, officer_role),
+            set_commands(|| discord.set_commands(commands.clone())),
+        );
         std::future::pending::<()>().await;
     };
     let shutdown = async {
         tokio::select! {
             () = &mut shutdown => {}
             () = new_settings => {}
-            () = log_unusable => {}
+            () = beside => {}
         }
     };
     tokio::pin!(shutdown);
@@ -219,6 +222,31 @@ pub async fn run(
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Tries again only if the failure may pass by itself.
+async fn set_commands<Attempt>(attempt: impl Fn() -> Attempt)
+where
+    Attempt: Future<Output = Result<(), SendError>>,
+{
+    let mut pause = FIRST_PAUSE;
+    loop {
+        match attempt().await {
+            Ok(()) => return,
+            Err(error @ SendError::Temporary(_)) => {
+                tracing::warn!(
+                    "the slash commands could not be set, next try in {} seconds: {error}",
+                    pause.as_secs()
+                );
+            }
+            Err(error) => {
+                tracing::error!("the slash commands could not be set: {error}");
+                return;
+            }
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -286,7 +314,8 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{pin::pin, process::Command};
+    use std::{cell::RefCell, pin::pin, process::Command};
+    use tokio::time::Instant;
 
     /// Tells this test program to wait for the signal to stop, instead of testing.
     const WAIT: &str = "TEST_WAIT_TO_BE_STOPPED";
@@ -323,6 +352,39 @@ mod tests {
         assert!(sent.success());
         let wait = Duration::from_secs(20);
         tokio::time::timeout(wait, stopped).await.unwrap();
+    }
+
+    /// The seconds from the start to each try, when Discord gives these answers in turn.
+    async fn tries(answers: Vec<Result<(), SendError>>) -> Vec<u64> {
+        let start = Instant::now();
+        let (answers, tries) = (RefCell::new(answers.into_iter()), RefCell::default());
+        set_commands(|| {
+            let tries: &RefCell<Vec<u64>> = &tries;
+            tries.borrow_mut().push(start.elapsed().as_secs());
+            std::future::ready(answers.borrow_mut().next().unwrap())
+        })
+        .await;
+        assert_eq!(answers.borrow().len(), 0, "it must not give up early");
+        tries.into_inner()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slash_commands_are_set_again_after_an_outage() {
+        let outage = Err(SendError::Temporary("synthetic"));
+        assert_eq!(tries(vec![outage, Ok(())]).await, [0, 10]);
+
+        let mut long = vec![outage; 12];
+        long.push(Ok(()));
+        let tries = tries(long).await;
+        let pauses: Vec<_> = tries.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let expected = [10, 20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600, 3600];
+        assert_eq!(pauses, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_slash_commands_are_not_sent_again() {
+        let refused = Err(SendError::Refused("synthetic"));
+        assert_eq!(tries(vec![refused]).await, [0]);
     }
 
     #[test]

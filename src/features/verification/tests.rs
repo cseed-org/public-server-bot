@@ -512,7 +512,7 @@ async fn known_and_unknown_addresses_get_the_same_replies() {
 /// Returns everything they see.
 async fn asked_by_many(address: &str, bot: &Bot) -> Vec<Effect> {
     let mut seen = Vec::new();
-    for day in 0..3 {
+    for day in 0..4 {
         for who in 0..5 {
             let who = 500 + 10 * day + who;
             bot.fakes.world.join(member(who, &[]));
@@ -527,22 +527,22 @@ async fn asked_by_many(address: &str, bot: &Bot) -> Vec<Effect> {
 }
 
 #[tokio::test]
-async fn an_address_gets_four_emails_a_day_and_six_a_month() {
+async fn an_address_gets_four_emails_a_day_and_twelve_a_month() {
     let is_answer = |effect: &Effect| matches!(effect, Effect::Response(_) | Effect::Edit(_));
     let mut all = Vec::new();
     for address in [EMAIL, UNKNOWN] {
         let bot = Bot::new();
         let mut seen = asked_by_many(address, &bot).await;
         let emails = seen.iter().filter(|e| matches!(e, Effect::Mail { .. }));
-        // Four on the first day, two on the second, none on the third, and one a month later.
-        let expected = if address == EMAIL { 7 } else { 0 };
+        // Four on each of the first three days, none on the fourth, and one a month later.
+        let expected = if address == EMAIL { 13 } else { 0 };
         assert_eq!(emails.count(), expected);
         seen.retain(is_answer);
         let accepted = edits(&seen)
             .iter()
             .filter(|edit| edit.text == bot.feature.0.texts.code_sent)
             .count();
-        assert_eq!(accepted, 16, "{address}");
+        assert_eq!(accepted, 21, "{address}");
         all.push(seen);
     }
     assert_eq!(all[0], all[1]);
@@ -759,14 +759,19 @@ async fn people_and_addresses_have_daily_and_monthly_limits() {
     assert_eq!(emails(), 4);
     bot.fakes.clock.advance(DAY);
     assert_eq!(ask(PERSON, "d@uw.edu").await, texts.code_sent);
-    // The one that got no email does not count, so two are left.
-    for (who, sent) in [(506, 5), (507, 6), (508, 6)] {
-        assert_eq!(ask(who, EMAIL).await, texts.code_sent);
-        assert_eq!(emails(), sent);
+    // Those that got no email do not count: four more on each of two days, and then none.
+    for (first, sent) in [(506, [5, 6, 7, 8, 8]), (511, [9, 10, 11, 12, 12])] {
+        for (who, sent) in (first..).zip(sent) {
+            assert_eq!(ask(who, EMAIL).await, texts.code_sent);
+            assert_eq!(emails(), sent);
+        }
+        bot.fakes.clock.advance(DAY);
     }
+    assert_eq!(ask(516, EMAIL).await, texts.code_sent);
+    assert_eq!(emails(), 12);
     bot.fakes.clock.advance(30 * DAY);
-    assert_eq!(ask(509, EMAIL).await, texts.code_sent);
-    assert_eq!(emails(), 7);
+    assert_eq!(ask(517, EMAIL).await, texts.code_sent);
+    assert_eq!(emails(), 13);
 }
 
 #[tokio::test]
@@ -2804,9 +2809,9 @@ async fn the_owner_of_an_address_can_ask_three_times_a_month() {
 }
 
 /// One person's wrong codes count only in part, so an address can get more than 20. The limit of
-/// six codes a month still keeps it at 30.
+/// twelve codes a month, with five tries each, still keeps it at 60 at most.
 #[tokio::test]
-async fn many_accounts_get_at_most_thirty_guesses_a_month() {
+async fn many_accounts_get_at_most_sixty_guesses_a_month() {
     let bot = Bot::new();
     let mut guesses = 0;
     for day in 0..10 {
@@ -2824,7 +2829,7 @@ async fn many_accounts_get_at_most_thirty_guesses_a_month() {
         }
         bot.fakes.clock.advance(DAY);
     }
-    assert!((20..=30).contains(&guesses), "{guesses}");
+    assert!((20..=60).contains(&guesses), "{guesses}");
 }
 
 /// One person can use up their own share of an address, but not the owner's day.
@@ -2838,6 +2843,25 @@ async fn one_account_leaves_the_owner_a_code_on_the_same_day() {
     }
     let owner = bot.email(PERSON, EMAIL).await;
     assert!(mailed(&owner).is_some());
+}
+
+#[tokio::test]
+async fn the_owner_still_gets_a_code_after_two_others_used_their_share() {
+    let bot = Bot::new();
+    // Four requests on the first day, which is all the address gets, and two on the second.
+    for (who, times, wait) in [(401, 3, 0), (402, 1, DAY), (402, 2, 0)] {
+        bot.fakes.world.join(member(who, &[]));
+        for _ in 0..times {
+            let (_, code) = mailed(&bot.email(who, EMAIL).await).unwrap();
+            for _ in 0..5 {
+                bot.code(who, wrong(&code)).await;
+            }
+            bot.fakes.clock.advance(61);
+        }
+        bot.fakes.clock.advance(wait);
+    }
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    assert_eq!(roles_given(&bot.code(PERSON, &code).await), 1);
 }
 
 /// Officers hear of each limit once a day, whatever became of the requests.
@@ -3638,6 +3662,7 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
         &"synthetic-address-key".into(),
     );
     let address = keys.address_hash(&address::Address::parse(EMAIL).unwrap());
+    let mut most = 0;
     for seed in 1..=60_u64 {
         let mut state = seed;
         let mut next = |limit: u64| {
@@ -3659,7 +3684,7 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
         let mut asked: Vec<(i64, Person, bool)> = Vec::new();
         for step in 0..150 {
             now += [1, 30, 61, 300, 3600, DAY / 2][usize::try_from(next(6)).unwrap()];
-            let person: Person = Id::new(PERSON + next(3));
+            let person: Person = Id::new(PERSON + next(5));
             let asks = next(3) == 0;
             let results = worlds.each_mut().map(|(db, membership)| {
                 if !asks {
@@ -3694,7 +3719,8 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
             let earlier = &asked[..=index];
             let within = |period: i64| earlier.iter().filter(move |other| other.0 > at - period);
             let sent = |period: i64| within(period).filter(|other| other.2).count();
-            assert!(sent(DAY) <= 4 && sent(30 * DAY) <= 6, "seed {seed}");
+            assert!(sent(DAY) <= 4 && sent(30 * DAY) <= 12, "seed {seed}");
+            most = most.max(sent(30 * DAY));
             let own = within(30 * DAY).filter(|other| other.1 == *person);
             assert!(own.count() <= 3, "seed {seed}");
         }
@@ -3710,4 +3736,5 @@ fn random_sequences_keep_the_limits_and_give_nothing_away() {
             assert!(wrong <= 20, "seed {seed}: {wrong}");
         }
     }
+    assert_eq!(most, 12, "the month's limit must be reached");
 }

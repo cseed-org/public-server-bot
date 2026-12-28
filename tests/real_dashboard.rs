@@ -236,11 +236,10 @@ async fn posted(app: &TestApp, channel: u64, text: &str) {
 }
 
 #[tokio::test]
+#[ignore = "needs REAL_DASHBOARD_URL, which scripts/real-dashboard.sh sets"]
 async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
-    // Like the full-disk tests, it checks nothing without its surroundings. See `docs/testing.md`.
-    let Ok(url) = std::env::var("REAL_DASHBOARD_URL") else {
-        return;
-    };
+    let url = std::env::var("REAL_DASHBOARD_URL");
+    let url = url.expect("REAL_DASHBOARD_URL must be set: run scripts/real-dashboard.sh");
     let owner = Owner::sign_in(url).await;
     let mut app = TestApp::start(setup(&owner.url, owner.token().await)).await;
 
