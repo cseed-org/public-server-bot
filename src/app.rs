@@ -277,3 +277,51 @@ async fn shutdown() {
         _ = tokio::signal::ctrl_c() => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{pin::pin, process::Command};
+
+    /// Tells this test program to wait for the signal to stop, instead of testing.
+    const WAIT: &str = "TEST_WAIT_TO_BE_STOPPED";
+
+    /// In a program of its own: once a program has listened for the signal, the signal no longer
+    /// ends it. A test that never ends could then not be stopped.
+    #[test]
+    fn the_bot_runs_until_it_is_told_to_stop() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::waits_to_be_stopped"])
+            .env(WAIT, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn waits_to_be_stopped() {
+        if std::env::var_os(WAIT).is_none() {
+            return;
+        }
+        let mut stopped = pin!(shutdown());
+        // Asking once also starts listening, so the signal cannot end the test program.
+        let early = tokio::select! {
+            biased;
+            () = &mut stopped => true,
+            () = std::future::ready(()) => false,
+        };
+        assert!(!early);
+        let stop = format!("kill -TERM {}", std::process::id());
+        let sent = Command::new("sh").args(["-c", &stop]).status().unwrap();
+        assert!(sent.success());
+        let wait = Duration::from_secs(20);
+        tokio::time::timeout(wait, stopped).await.unwrap();
+    }
+
+    #[test]
+    fn a_long_wait_to_sign_in_is_not_silence() {
+        assert!(SILENCE_LIMIT > discord::LONGEST_SIGN_IN_WAIT);
+    }
+}

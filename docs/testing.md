@@ -11,7 +11,7 @@ Every test runs offline with synthetic values. None needs a secret, or contacts 
 | Privacy | In every journey | No message, email, code or token in the logs or the database | `cargo test --test journey` |
 | Migration | `src/store.rs` | Features' migrations apply in any order, and a failed one changes nothing | `cargo test --lib store` |
 | Container | `scripts/smoke-test-image.sh` | The image starts, reports its health and stops cleanly, on x64 and ARM64 | See [CONTRIBUTING.md](../CONTRIBUTING.md#checks) |
-| Test strength | `.github/workflows/mutants.yml` | Tests fail when the code is broken on purpose | Weekly, or **Run workflow** on GitHub |
+| Test strength | `.github/workflows/mutants.yml` | Tests fail when the code is broken on purpose | Weekly, or **Run workflow** on GitHub. The report fails and says INCOMPLETE if any part did not finish |
 
 `cargo test --locked` runs everything except the last two.
 

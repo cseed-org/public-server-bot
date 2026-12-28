@@ -1247,6 +1247,43 @@ mod tests {
     }
 
     #[test]
+    fn every_look_alike_letter_is_read_only_among_latin_letters() {
+        let look_alikes = [
+            ('\u{430}', 'a'),
+            ('\u{3b1}', 'a'),
+            ('\u{441}', 'c'),
+            ('\u{501}', 'd'),
+            ('\u{435}', 'e'),
+            ('\u{3b5}', 'e'),
+            ('\u{4bb}', 'h'),
+            ('\u{456}', 'i'),
+            ('\u{3b9}', 'i'),
+            ('\u{458}', 'j'),
+            ('\u{43a}', 'k'),
+            ('\u{3ba}', 'k'),
+            ('\u{4cf}', 'l'),
+            ('\u{43e}', 'o'),
+            ('\u{3bf}', 'o'),
+            ('\u{440}', 'p'),
+            ('\u{3c1}', 'p'),
+            ('\u{455}', 's'),
+            ('\u{442}', 't'),
+            ('\u{3c4}', 't'),
+            ('\u{3c5}', 'u'),
+            ('\u{443}', 'y'),
+            ('\u{445}', 'x'),
+            ('\u{3c7}', 'x'),
+        ];
+        for (letter, latin) in look_alikes {
+            let read = without_disguise(&format!("z{letter}z"), 'i');
+            assert_eq!(read, format!("z{latin}z"), "{letter:?}");
+            // Without a Latin letter, it is another language.
+            let other = format!("ж{letter}ж");
+            assert_eq!(without_disguise(&other, 'i'), other, "{letter:?}");
+        }
+    }
+
+    #[test]
     fn disguised_letters_are_read() {
         let disguised = [
             "I don‘t want to be here",

@@ -201,7 +201,10 @@ async fn events_reach_the_right_features() {
         ("INTERACTION_CREATE", elsewhere),
         ("GUILD_MEMBER_ADD", member_json(PERSON, &[])),
         ("GUILD_MEMBER_ADD", other_member.clone()),
+        // Twice, so that mixing up the servers changes the numbers below.
+        ("GUILD_MEMBER_UPDATE", other_member.clone()),
         ("GUILD_MEMBER_UPDATE", other_member),
+        ("GUILD_MEMBER_REMOVE", other_left.clone()),
         ("GUILD_MEMBER_REMOVE", other_left),
         ("GUILD_MEMBER_UPDATE", member_json(PERSON, &[])),
         ("GUILD_MEMBER_REMOVE", left),
@@ -276,7 +279,13 @@ async fn silence_and_ended_jobs_stop_the_bot() {
 
 #[test]
 fn features_cannot_ask_for_forbidden_intents() {
-    let all = discord::intents(&[Arc::new(Mentions::default())]);
+    let one = || -> Arc<dyn Feature> { Arc::new(Mentions::default()) };
+    // Two that ask for the same get it too.
+    assert_eq!(
+        discord::intents(&[one(), one()]),
+        discord::intents(&[one()])
+    );
+    let all = discord::intents(&[one()]);
     assert_eq!(all, Intents::GUILDS | Intents::GUILD_MESSAGES);
 }
 
@@ -330,6 +339,7 @@ async fn health_follows_the_server() {
 
 #[tokio::test]
 async fn resumes_after_a_dropped_connection() {
+    let (logs, _guard) = Logs::collect(Level::INFO);
     let server = FakeGateway::start().await;
     let bot = Bot::start(&server.url, vec![]);
     let (mut connection, _) = within(server.accept_ready()).await;
@@ -345,6 +355,7 @@ async fn resumes_after_a_dropped_connection() {
     assert_eq!(resume["d"]["seq"], 2);
     connection.dispatch(3, "RESUMED", json!({})).await;
     until_healthy(&health, true).await;
+    until(|| logs.text().contains("connection to Discord resumed")).await;
 }
 
 #[tokio::test]
@@ -693,6 +704,7 @@ async fn another_server_does_not_change_the_health() {
 /// A backup can keep the database busy for long. Discord waits 3 seconds for an answer to a press.
 #[tokio::test]
 async fn a_busy_database_does_not_hold_up_events() {
+    let (logs, _guard) = Logs::collect(Level::INFO);
     let server = FakeGateway::start().await;
     let (features, seen, _) = recorders();
     let bot = Bot::with_times(&server.url, features, Duration::from_secs(300), SOON);
@@ -720,10 +732,40 @@ async fn a_busy_database_does_not_hold_up_events() {
         let handled = tokio::time::timeout(Duration::from_secs(3), handled).await;
         assert!(handled.is_ok(), "the press was handled too late");
     }
+    // However long it lasts, it stays a problem.
+    tokio::time::sleep(SOON * 10).await;
+    let text = logs.text();
+    let last = text.lines().rfind(|line| line.contains("the database "));
+    let last = last.unwrap_or_default();
+    assert!(
+        last.ends_with("does not work: it does not answer"),
+        "{text}"
+    );
+    assert!(!health::is_healthy(&bot.health_file()));
 
     release.send(()).unwrap();
     job.await.unwrap().unwrap();
     until_healthy(&bot.health_file(), true).await;
+}
+
+/// A busy computer can stop the whole bot for a moment. That says nothing about the database.
+#[tokio::test]
+async fn a_moment_without_the_processor_is_not_the_databases_fault() {
+    const INTERVAL: Duration = Duration::from_millis(500);
+    let (logs, _guard) = Logs::collect(Level::INFO);
+    let server = FakeGateway::start().await;
+    let (features, seen, _) = recorders();
+    let bot = Bot::with_times(&server.url, features, Duration::from_secs(300), INTERVAL);
+    let (mut connection, _) = within(server.accept_ready()).await;
+    connection.dispatch(2, "GUILD_CREATE", guild()).await;
+    until_healthy(&bot.health_file(), true).await;
+    // The bot shares this test's only thread, and the database has its own.
+    std::thread::sleep(INTERVAL * 5);
+    let join = member_json(PERSON, &[]);
+    connection.dispatch(3, "GUILD_MEMBER_ADD", join).await;
+    until(|| seen.lock().unwrap().len() == 2).await;
+    let text = logs.text();
+    assert!(!text.contains("the database does not work"), "{text}");
 }
 
 #[tokio::test]
@@ -744,6 +786,8 @@ async fn a_bot_that_cannot_save_is_unhealthy_until_it_can() {
     let row = "INSERT INTO members VALUES (400, 'private-words', 0)";
     let failed = store.call(move |db| db.execute(row, [])).await;
     failed.unwrap_err();
+    // On a very busy computer the database can also be too slow to answer. Wait for the reason.
+    until(|| logs.text().contains("does not work: it is read-only")).await;
     until_healthy(&bot.health_file(), false).await;
     assert!(!bot.task.is_finished());
 
@@ -751,8 +795,14 @@ async fn a_bot_that_cannot_save_is_unhealthy_until_it_can() {
     read_only(false).await;
     until_healthy(&bot.health_file(), true).await;
     let text = logs.text();
-    let count = |line: &str| text.matches(line).count();
-    assert_eq!(count("the database does not work: it is read-only"), 1);
-    assert_eq!(count("the database works again"), 1);
+    let said = text
+        .lines()
+        .filter_map(|line| line.split_once("the database "));
+    let said: Vec<&str> = said.map(|(_, what)| what).collect();
+    // Each change is logged once.
+    assert_eq!(said.last(), Some(&"works again"), "{text}");
+    let mut changes = said.clone();
+    changes.dedup();
+    assert_eq!(said, changes, "{text}");
     assert!(!text.contains(PRIVATE), "{text}");
 }

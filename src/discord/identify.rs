@@ -11,6 +11,8 @@ const HOUR: i64 = 60 * 60;
 const SHORTEST: i64 = 5;
 /// Shorter than the watchdog's limit, or it would restart a bot that is only waiting here.
 const LONGEST: i64 = 4 * 60;
+#[cfg(test)]
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(LONGEST.unsigned_abs());
 
 #[derive(Clone)]
 pub(super) struct IdentifyQueue {
@@ -134,6 +136,23 @@ mod tests {
         waited(&fakes, 20).await;
         fakes.clock.advance(HOUR);
         assert_eq!(seconds(waited(&fakes, 0).await), 0);
+        let count = fakes.context.store.call(|db| {
+            let count = "SELECT count(*) FROM identifies";
+            db.query_row(count, [], |row| row.get::<_, u32>(0))
+        });
+        assert_eq!(count.await.unwrap(), 1, "only the newest is kept");
+        // The old ones no longer lengthen the wait either.
+        waited(&fakes, 20).await;
+        fakes.clock.advance(HOUR);
+        assert_eq!(seconds(waited(&fakes, 1).await), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sign_ins_count_for_an_hour() {
+        let fakes = Fakes::new();
+        waited(&fakes, 20).await;
+        fakes.clock.advance(50 * 60);
+        assert_eq!(seconds(waited(&fakes, 1).await), 239);
     }
 
     #[test]

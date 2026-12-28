@@ -297,6 +297,19 @@ async fn stickers_prove_nothing() {
     assert!(alone.to_string().ends_with("conclusive: false"));
 }
 
+#[tokio::test]
+async fn the_history_is_unknown_without_a_message_seen_both_ways() {
+    let empty = with(message("", &[]), 1, &[]);
+    let nothing = report(std::slice::from_ref(&empty), &[]).await.to_string();
+    assert!(
+        nothing.contains("\nhistory_content_received: unknown"),
+        "{nothing}"
+    );
+    let same = std::slice::from_ref(&empty);
+    let text = report(same, same).await.to_string();
+    assert!(text.contains("\nhistory_content_received: no"), "{text}");
+}
+
 /// An ordinary message whose text was hidden, live and in the history. Alone, it proves a "no".
 fn hidden() -> (Value, Value) {
     let live = with(message("", &[]), 9, &[]);
@@ -336,6 +349,31 @@ async fn unusual_ways_for_text_to_arrive_are_noticed() {
         ("message_reference", reference),
         ("referenced_message", message(PRIVATE, &[])),
     ];
+    let embeds = json!([{"type": "rich", "fields": [], "description": PRIVATE}]);
+    let attachments = json!([{
+        "id": "7", "filename": PRIVATE, "size": 1,
+        "url": "https://example.com", "proxy_url": "https://example.com",
+    }]);
+    let components = json!([{"type": 10, "content": PRIVATE}]);
+    // Each kind of content alone, in the message itself and in a forwarded one.
+    let kinds = [
+        ("embeds", embeds),
+        ("attachments", attachments),
+        ("components", components),
+    ];
+    for (kind, value) in kinds {
+        let content = with(message("", &[]), 2, &[(kind, value)]);
+        let snapshots = json!([{"message": content.clone()}]);
+        let forward = with(message("", &[]), 2, &[("message_snapshots", snapshots)]);
+        for unusual in [content, forward] {
+            let report = report(&[live.clone(), unusual], std::slice::from_ref(&past)).await;
+            let text = report.to_string();
+            assert!(
+                text.contains("\nlive_content_received: yes"),
+                "{kind}: {text}"
+            );
+        }
+    }
     for unusual in [
         with(message("", &[]), 2, &reply_to_forward),
         with(message("", &[]), 2, &thread_starter),
