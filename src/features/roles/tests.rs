@@ -390,8 +390,16 @@ async fn an_unusable_answer_from_the_dashboard_is_an_error() {
         (200, json!({"roles": [good, {"kind": "builder"}]}), false),
         // Nobody knows whether these are builders or mentors.
         (200, json!({"roles": [good, "text"]}), false),
-        (200, json!({"roles": [good, {"discordId": "2", "kind": 1}]}), false),
-        (200, json!({"roles": [good, {"discordId": 2, "kind": "mentor"}]}), false),
+        (
+            200,
+            json!({"roles": [good, {"discordId": "2", "kind": 1}]}),
+            false,
+        ),
+        (
+            200,
+            json!({"roles": [good, {"discordId": 2, "kind": "mentor"}]}),
+            false,
+        ),
         // It would look as if everyone had left.
         (200, json!({"roles": [entry(2, "owner")]}), false),
         (200, json!({"roles": [good, entry(0, "builder")]}), false),

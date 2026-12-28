@@ -8,7 +8,6 @@ use crate::{
 };
 use rustls::{SupportedCipherSuite, crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384};
 use secrecy::ExposeSecret as _;
-use serde_json::Value;
 use std::collections::BTreeSet;
 use twilight_model::id::{Id, marker::UserMarker};
 
