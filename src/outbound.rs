@@ -58,6 +58,25 @@ pub fn client() -> Result<reqwest::Client, Failure> {
         .map_err(|_| Failure("the HTTPS client could not be set up"))
 }
 
+/// Stops reading as soon as the answer exceeds the memory limit.
+pub(crate) async fn read_answer(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(part) = response.chunk().await.ok()? {
+        if part.len() > limit - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&part);
+    }
+    Some(body)
+}
+
+pub(crate) async fn read_json(
+    response: reqwest::Response,
+    limit: usize,
+) -> Option<serde_json::Value> {
+    serde_json::from_slice(&read_answer(response, limit).await?).ok()
+}
+
 /// A Discord message. It can never ping anyone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outgoing {
@@ -740,6 +759,30 @@ mod tests {
         let request = client().unwrap().get("http://127.0.0.1:9/").send();
         let error = request.await.unwrap_err();
         assert!(error.is_builder(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_length_is_limited_and_must_be_complete() {
+        const END: &str = "0\r\n\r\n";
+        let cases = [
+            ("4\r\n5678\r\n", END, Some(b"12345678".to_vec())),
+            ("5\r\n56789\r\n", END, None),
+            ("4\r\n5678\r\n", "", None),
+        ];
+        for (second, end, expected) in cases {
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\n1234\r\n{second}{end}"
+            );
+            let (url, _) = crate::testing::http::raw(answer).await;
+            let client = crate::testing::http::client();
+            let response = client.get(url).send().await.unwrap();
+            assert_eq!(response.content_length(), None);
+            assert_eq!(
+                read_answer(response, 8).await,
+                expected,
+                "{second:?} {end:?}"
+            );
+        }
     }
 
     #[tokio::test]

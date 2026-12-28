@@ -5,7 +5,7 @@ use super::codes::Person;
 use crate::{
     Boxed,
     error::SendError,
-    outbound::{AccountList, Existing, Linked, MemberAccount, MemberLookup},
+    outbound::{AccountList, Existing, Linked, MemberAccount, MemberLookup, read_json},
 };
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -55,7 +55,9 @@ impl Website {
             .await
             .map_err(|_| SendError::Temporary("the membership lookup could not be reached"))?;
         match response.status() {
-            StatusCode::OK => response.json().await.map_err(|_| UNREADABLE),
+            StatusCode::OK => read_json(response, super::ANSWER_LIMIT)
+                .await
+                .ok_or(UNREADABLE),
             status => Err(refusal(status)),
         }
     }
@@ -318,6 +320,17 @@ mod tests {
         .await;
         assert_eq!(website.find(&"a@uw.edu".into()).await, Ok(None));
         assert_eq!(website.display_name("m-1").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_is_unreadable_even_when_valid() {
+        let answer = |extra: &str| json!({"memberId": null, "extra": extra});
+        let padding = 64 * 1024 - answer("").to_string().len();
+        let body = answer(&"x".repeat(padding));
+        let (website, server) = website(vec![("/member-id", 200, body)]).await;
+        assert_eq!(website.find(&"a@uw.edu".into()).await, Ok(None));
+        server.answer(("/member-id", 200, answer(&"x".repeat(padding + 1))));
+        assert_eq!(website.find(&"a@uw.edu".into()).await, Err(UNREADABLE));
     }
 
     #[tokio::test]
