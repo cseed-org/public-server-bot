@@ -274,8 +274,8 @@ pub async fn launchpad_has_people(store: &Store) -> Result<(), Failure> {
 }
 
 /// Asks officers whether a list that looks wrong is right. Returns the question's number, or
-/// `None` if an officer has just said yes to exactly this. A new number is at least the time, so
-/// that an old button does not fit a question of a later database.
+/// `None` if an officer has just said yes to exactly this. A new number is random, so that an old
+/// button does not fit a question of another database.
 pub async fn question_list(
     store: &Store,
     list: List,
@@ -311,11 +311,11 @@ pub async fn question_list(
                     Some(_) => {}
                 }
             }
-            let question = now.max(question + 1);
-            transaction.execute(
-                "UPDATE roles_lists SET question = ?4, asked_total = ?2, asked_missing = ?3,
-                 confirmed_at = NULL WHERE name = ?1",
-                params![list.name(), shape.total, shape.missing, question],
+            let question = transaction.query_row(
+                "UPDATE roles_lists SET question = random() & 0x7FFFFFFFFFFFFFFF, asked_total = ?2,
+                 asked_missing = ?3, confirmed_at = NULL WHERE name = ?1 RETURNING question",
+                params![list.name(), shape.total, shape.missing],
+                |row| row.get(0),
             )?;
             transaction.commit()?;
             Ok(Some(question))

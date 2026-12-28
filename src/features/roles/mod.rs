@@ -216,9 +216,12 @@ struct Roles {
     waiting: Mutex<Waiting>,
     left_trouble: Mutex<left::Trouble>,
     /// Held while deleted people are taken out of messages, so that officers hear only once about
-    /// what they have to delete by hand. Also held while a decision is written into its message, so
-    /// that this never puts a name back.
+    /// what they have to delete by hand.
     deletions: tokio::sync::Mutex<()>,
+    /// Held while one message is changed, by a decision or to take a deleted person out, so that a
+    /// decision never puts a name back. Taken after `deletions`, and for one message at a time:
+    /// officers wait for it.
+    edits: tokio::sync::Mutex<()>,
     /// Questions to officers whether to delete someone's data that were answered with a press. The
     /// IDs are of messages, not people.
     pressed: Mutex<BTreeSet<Id<MessageMarker>>>,
@@ -328,6 +331,7 @@ impl Roles {
             waiting: Mutex::default(),
             left_trouble: Mutex::default(),
             deletions: tokio::sync::Mutex::default(),
+            edits: tokio::sync::Mutex::default(),
             pressed: Mutex::default(),
         }
     }
@@ -465,6 +469,11 @@ impl Roles {
     async fn redact(&self, context: &Context) -> Result<Vec<Posted>, Failure> {
         let mut by_hand = Vec::new();
         for posted in state::redactions(&context.store).await? {
+            let _turn = self.edits.lock().await;
+            // A decision may have done it meanwhile, and says more.
+            if !state::redactions(&context.store).await?.contains(&posted) {
+                continue;
+            }
             let text = messages::taken_out(posted.request);
             let edited = if posted.channel == self.settings.channel {
                 let outbound = &context.outbound;

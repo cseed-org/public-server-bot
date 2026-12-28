@@ -348,14 +348,12 @@ impl Roles {
             }
         };
         // A deletion takes the person out of this message, so no edit that names them may come after
-        // it.
-        let _turn = self.deletions.lock().await;
-        let (message, result) = match (saved, state::exists(store, id).await) {
-            (Ok(true), Ok(true)) => (message, Ok(())),
-            // Another officer took it over and settled it.
-            (Ok(false), Ok(true)) => return Ok(()),
+        // it. If the bot cannot check that, the message stays as it is: it may still be needed.
+        let _turn = self.edits.lock().await;
+        let exists = state::exists(store, id).await?;
+        let (message, result) = match saved {
             // The person's data was deleted meanwhile, so do not name them again.
-            (_, Ok(false)) => {
+            _ if !exists => {
                 let message = messages::redacted(id, touched);
                 context.interactions.edit(press, &message).await?;
                 if let Some(shown) = &press.message {
@@ -363,11 +361,13 @@ impl Roles {
                 }
                 return Ok(());
             }
-            (Err(error), _) => {
+            Ok(true) => (message, Ok(())),
+            // Another officer took it over and settled it.
+            Ok(false) => return Ok(()),
+            Err(error) => {
                 let message = messages::not_saved(&request, officer, problem.as_deref(), touched);
                 (message, Err(error))
             }
-            (Ok(_), Err(error)) => (messages::not_checked(id), Err(error)),
         };
         context.interactions.edit(press, &message).await?;
         result

@@ -870,7 +870,7 @@ async fn a_request_is_decided_only_once_its_message_is_recorded() {
         .unwrap();
     // Officers see the message, but the bot does not know which one it is.
     rig.press(&officer("no:1")).await.unwrap();
-    assert!(rig.last_response().1.contains("try again in a few minutes"));
+    assert!(rig.last_response().1.contains("posts it again by itself"));
     assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
     quirks.set(Fault::None);
     rig.minutes(1).await;
@@ -880,16 +880,16 @@ async fn a_request_is_decided_only_once_its_message_is_recorded() {
 
 #[tokio::test]
 async fn an_old_button_does_not_confirm_a_list_in_a_new_database() {
-    let asked = async |later| {
+    // Both ask at the same time, about different people.
+    let asked = async |left| {
         let rig = Rig::new(builders(1..=10)).await;
-        rig.fakes.clock.advance(later);
         rig.give(1..=10, BUILDER).await;
-        rig.list(builders(1..=4));
+        rig.list(builders(1..=left));
         rig.next_day().await;
         rig
     };
-    let old = asked(0).await.questions("launchpad").remove(0);
-    let rig = asked(60).await;
+    let old = asked(4).await.questions("launchpad").remove(0);
+    let rig = asked(3).await;
     let old = officer(old.strip_prefix("roles:").unwrap());
     rig.press(&old).await.unwrap();
     assert!(rig.last_response().1.contains("has changed since"));
@@ -897,7 +897,7 @@ async fn an_old_button_does_not_confirm_a_list_in_a_new_database() {
     assert_eq!(rig.requests().await, [""; 0]);
     rig.accept("launchpad", 1).await.unwrap();
     rig.tick().await;
-    assert_eq!(rig.requests().await.len(), 6);
+    assert_eq!(rig.requests().await.len(), 7);
 }
 
 #[tokio::test]
@@ -1811,6 +1811,8 @@ enum Fault {
     AnswerRefused,
     /// Writing "Denied" into a question takes a moment.
     SlowDenial,
+    /// Changing a message to officers takes a moment.
+    SlowOfficerEdit,
     /// The database cannot save any more once a message is posted. Messages cannot be edited.
     FullAtPost,
 }
@@ -1952,6 +1954,12 @@ impl OfficerNotices for Quirks {
     ) -> Boxed<'a, Result<(), SendError>> {
         if self.has(Fault::EditRefused) || self.has(Fault::FullAtPost) {
             return Box::pin(async { Err(SendError::Refused("synthetic")) });
+        }
+        if self.has(Fault::SlowOfficerEdit) {
+            return Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                OfficerNotices::edit(&*self.world, notice, message).await
+            });
         }
         OfficerNotices::edit(&*self.world, notice, message)
     }
@@ -2670,7 +2678,7 @@ async fn a_late_edit_does_not_name_a_deleted_person_again() {
 
     // It comes between the decision and its edit.
     let rig = waiting_help().await;
-    let turn = rig.roles.deletions.lock().await;
+    let turn = rig.roles.edits.lock().await;
     let (pressed, ()) = tokio::join!(rig.press(&deny), async {
         denied(&rig).await;
         let store = &rig.fakes.context.store;
@@ -2718,22 +2726,120 @@ async fn a_late_clean_up_does_not_say_that_everything_was_deleted() {
     assert!(!text.contains("deleted"), "{text}");
 }
 
+/// The bot cannot read whether the person was deleted, so it may neither name them nor take the
+/// buttons off a request that may still be open.
 #[tokio::test]
-async fn officers_are_not_told_to_delete_someone_if_the_bot_cannot_check() {
-    let mut rig = waiting_help().await;
-    let fault = Fault::Breaks {
-        deleted: false,
-        at_lookup: false,
-        sql: CANNOT_CHECK,
-    };
-    quirks(&mut rig, fault);
-    rig.press(&officer("no:1")).await.unwrap_err();
-    assert_eq!(rig.last_edit(), messages::not_checked(1));
-    let text = messages::not_checked(1).text;
-    assert!(text.contains("could not check what happened to request 1"));
-    for advice in ["delete", "forget"] {
-        assert!(!text.contains(advice), "{text}");
+async fn a_message_stays_as_it_is_if_the_bot_cannot_check_the_request() {
+    const OFFLINE: &str = "ALTER TABLE roles_requests RENAME TO offline";
+    for (deleted, sql) in [(false, CANNOT_CHECK), (false, OFFLINE), (true, OFFLINE)] {
+        let mut rig = waiting_help().await;
+        let fault = Fault::Breaks {
+            deleted,
+            at_lookup: false,
+            sql,
+        };
+        quirks(&mut rig, fault);
+        rig.press(&officer("no:1")).await.unwrap_err();
+        assert_eq!(edits(&rig), [], "{deleted} {sql}");
     }
+
+    // An approval that failed is open again.
+    let rig = waiting_help().await;
+    rig.fakes.context.outbound.practice_from_now_on();
+    let turn = rig.roles.edits.lock().await;
+    let press = officer("yes:1");
+    let (pressed, ()) = tokio::join!(rig.press(&press), async {
+        while rig.sql(count_rehearsals).await == 0
+            || rig.requests().await != [format!("help {PERSON} open")]
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rig.sql(|db| db.execute_batch(OFFLINE)).await;
+        drop(turn);
+    });
+    pressed.unwrap_err();
+    assert_eq!(edits(&rig), []);
+    rig.sql(|db| db.execute_batch("ALTER TABLE offline RENAME TO roles_requests"))
+        .await;
+    rig.press(&officer("no:1")).await.unwrap();
+    assert_eq!(rig.requests().await, [format!("help {PERSON} no")]);
+}
+
+fn count_rehearsals(db: &mut rusqlite::Connection) -> rusqlite::Result<i64> {
+    let count = "SELECT count(*) FROM role_log WHERE status = 'practice'";
+    db.query_row(count, [], |row| row.get(0))
+}
+
+/// Everything written into the messages of presses, after the answer to the request for help.
+fn edits(rig: &Rig) -> Vec<Outgoing> {
+    let effects = rig.fakes.world.effects().into_iter();
+    effects
+        .filter_map(|effect| match effect {
+            Effect::Edit(message) => Some(message),
+            _ => None,
+        })
+        .skip(1)
+        .collect()
+}
+
+/// Notes messages that still name deleted people. The bot goes through them in this order.
+async fn note_redactions(rig: &Rig, messages: std::ops::RangeInclusive<i64>) {
+    rig.sql(move |db| {
+        messages.clone().try_for_each(|message| {
+            let note = "INSERT INTO roles_redactions VALUES (?1, ?2, 90)";
+            db.execute(note, [message, CHANNEL.cast_signed()])
+                .map(|_| ())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_decision_does_not_wait_for_all_messages_about_deleted_people() {
+    let mut rig = waiting_help().await;
+    quirks(&mut rig, Fault::SlowOfficerEdit);
+    note_redactions(&rig, 1..=10).await;
+    let deny = officer("no:1");
+    let context = &rig.fakes.context;
+    let (cleaned, pressed) = tokio::join!(rig.roles.finish_deletions(context), async {
+        while officer_edits(&rig).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pressed = rig.press(&deny).await;
+        assert!(rig.last_edit().text.contains("**Denied**"));
+        assert!(officer_edits(&rig).len() < 10);
+        pressed
+    });
+    cleaned.unwrap();
+    pressed.unwrap();
+    assert_eq!(officer_edits(&rig).len(), 10);
+}
+
+#[tokio::test]
+async fn a_clean_up_does_not_replace_what_a_decision_wrote() {
+    let mut rig = waiting_help().await;
+    quirks(&mut rig, Fault::DeletedAtChange);
+    note_redactions(&rig, 1..=1).await;
+    let turn = rig.roles.edits.lock().await;
+    let approve = officer("yes:1");
+    let context = &rig.fakes.context;
+    let (pressed, cleaned) = tokio::join!(rig.press(&approve), async {
+        while rig.changes().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The decision waits for its turn first, then the clean-up, which has read its list.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (cleaned, ()) = tokio::join!(rig.roles.finish_deletions(context), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(turn);
+        });
+        cleaned
+    });
+    pressed.unwrap();
+    cleaned.unwrap();
+    assert_eq!(edits(&rig), [messages::redacted(1, true)]);
+    assert_eq!(officer_edits(&rig), [messages::taken_out(90)]);
+    assert_eq!(rig.sql(count_redactions).await, 0);
 }
 
 fn officer_edits(rig: &Rig) -> Vec<Outgoing> {

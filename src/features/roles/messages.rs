@@ -399,9 +399,9 @@ pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
 /// Answers a press on a message that the bot did not record as the one about this open request.
 pub fn unknown_message(request: i64) -> Outgoing {
     text(format!(
-        "Nothing was decided, because the bot has no record of this message. Look for a newer \
-         message about request {request}, and check who it is about. If there is none, try again \
-         in a few minutes."
+        "Nothing was decided, because the bot has no record of this message. Check who it is \
+         about, and look for a newer message about request {request}: if it is missing, the bot \
+         posts it again by itself."
     ))
 }
 
@@ -422,14 +422,6 @@ pub fn redacted(request: i64, touched: bool) -> Outgoing {
             .push_str(" Their role may have changed at the same moment, so check it in Discord.");
     }
     text(message)
-}
-
-/// The same, when the bot cannot read whether the person's data was deleted at all.
-pub fn not_checked(request: i64) -> Outgoing {
-    text(format!(
-        "The bot could not check what happened to request {request}. Look at it again once the \
-         database works."
-    ))
 }
 
 /// An answer that only the person who pressed can see.
