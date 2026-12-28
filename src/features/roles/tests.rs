@@ -17,8 +17,8 @@ use crate::{
     config::ConfigError,
     officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
-        AccountList, Existing, InteractionReplies, Mail, MailSender, MemberLookup, NotSetUp,
-        OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders,
+        AccountList, Existing, InteractionReplies, Linked, Mail, MailSender, MemberLookup,
+        NotSetUp, OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders,
         ServerMembers,
     },
     store::Store,
@@ -1885,6 +1885,13 @@ impl MemberLookup for Quirks {
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         self.world.display_name(id)
     }
+
+    fn linked<'a>(
+        &'a self,
+        accounts: &'a [Id<UserMarker>],
+    ) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        self.world.linked(accounts)
+    }
 }
 
 /// Puts the quirks between the bot and the fakes.
@@ -2688,6 +2695,13 @@ impl MemberLookup for HalfDown {
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Err(SendError::Refused("synthetic")) })
+    }
+
+    fn linked<'a>(
+        &'a self,
+        accounts: &'a [Id<UserMarker>],
+    ) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        self.0.linked(accounts)
     }
 }
 

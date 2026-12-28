@@ -54,6 +54,7 @@ The bot answers only in channels that the officer dashboard's owners or whoever 
 ## Who else gets some of it
 
 - **The cseed website** already has the membership list.
+  - When you join the server, the bot sends your Discord ID to the website, to learn whether it belongs to a membership. If it does, you get the Member role. The website does not store the question.
   - When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing.
   - For **Use my cseed name**, it sends your membership ID, gets back your name, and sets that as your nickname.
   - It regularly sends linked memberships' IDs, to learn which still exist.
@@ -86,7 +87,7 @@ This stays, also when the bot deletes your data because you left. Officers can d
 - **If you are an officer, your name on what you decided.** Messages in the officer channel about other people's requests can still say that you decided them.
 - **The bot's answers to your @mentions, and their threads.** Discord hides a thread after an hour without a message, but it stays public, maybe even if you delete your message.
 - **Emails at Resend**, for up to 30 days.
-- **Backups.** There are none yet. Once there are, deleted data can stay in one until that backup is deleted. This page will then say for how long.
+- **Your account on your membership.** The bot's database has no backups. If it is ever lost, the bot asks the website once which membership belongs to each person with the Member role, and stores that again. This includes you if officers deleted the bot's data about you, but your Discord ID is still on your membership.
 - **Your roles and your cseed membership**, with your Discord ID and username. If you are still in Launchpad but do not have the role, the bot gives it to you again and stores that.
 
 Questions? Write to questions@cseed.co.

@@ -21,8 +21,22 @@ One program with one Discord connection and no open ports, for one server.
 One SQLite file, owned by one thread.
 
 - Committed changes survive a power cut, and deleted data is overwritten.
-- The cost: without backups, [a lost file](deploy/troubleshooting.md#start-with-a-new-database) loses who verified.
 - **Reopen when** (proposed) more than one program must write the data.
+
+## No backups
+
+Nobody copies the database. A bot with an empty one reads who verified back [from the website](verification.md#accounts-on-the-member-card).
+
+- Roles are in Discord, settings in the dashboard, and members' accounts on the website. A backup would add a place, a key and a job to look after, and copies of deleted data.
+- The cost: [a lost file](deploy/troubleshooting.md#start-with-a-new-database) loses the rest, such as who wants no messages. Without `VERIFICATION_LINK_TOKEN_FILE`, it loses who verified too.
+- **Reopen when** (proposed) the bot stores something that matters and is nowhere else.
+
+## The Member role is for life
+
+Whoever got it once gets it back when they return, without a code.
+
+- (proposed) Leaving and returning is common, and a code proves nothing new.
+- **Reopen when** (proposed) memberships end.
 
 ## No AI answers
 

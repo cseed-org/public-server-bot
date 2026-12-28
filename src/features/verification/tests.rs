@@ -1,13 +1,14 @@
 //! The feature against fakes: every button and form, the limits, restarts and failing services.
 
 mod links;
+mod questions;
 
 use super::*;
 use crate::{
     error::SendError,
     features::custom_id,
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, OfficerChannel},
-    outbound::{Existing, Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
+    outbound::{Existing, Linked, Mail, MailSender, MemberLookup, Outbound, RoleAction, Senders},
     store::Store,
     testing::{
         CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
@@ -212,6 +213,10 @@ impl MemberLookup for Broken {
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
         Box::pin(async { Err(self.0) })
     }
 }
@@ -606,6 +611,10 @@ impl MemberLookup for Watching {
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -1023,6 +1032,10 @@ impl MemberLookup for Crowded {
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -2076,7 +2089,7 @@ async fn a_forgotten_person_is_not_contacted_again() {
         .store
         .call(move |db| {
             let tables: String = db.query_row(tables, [], |row| row.get(0))?;
-            assert_eq!(tables.split(',').count(), 7, "{tables}");
+            assert_eq!(tables.split(',').count(), 8, "{tables}");
             for table in tables.split(',') {
                 db.execute(&format!("DELETE FROM {table} WHERE discord_id = 401"), [])?;
             }
@@ -3442,6 +3455,10 @@ impl MemberLookup for Crashes {
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 

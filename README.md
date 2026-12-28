@@ -10,6 +10,7 @@ The bot of cseed's public Discord server. It checks by email that someone is a c
 
 - [Invite](docs/verification.md#invitations) each new person once by direct message, with **Verify**, **Remind me** (one reminder after 3 days) and **No thanks**.
 - [Verify](docs/verification.md#verify) a school address with a 6-digit code by email, and give the Member role.
+- [Give the role back](docs/verification.md#come-back) to a member who left and returns.
 - **Use my cseed name**: set the server nickname to the name on the membership.
 - **Get help** and **Can't use that address**: ask the officers for the Member role.
 - [Answer an @mention](docs/mentions.md) in a thread, or offer up to three similar questions as buttons.

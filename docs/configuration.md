@@ -71,6 +71,7 @@ Tell the owners and officers first, and **check that the officer role is not one
 
 - **An invitation to everyone who joined since the bot's first start** and has no Member role, one every 20 seconds.
 - **Reminders** that are due.
+- **The Member role** for members who [came back](verification.md#come-back) meanwhile.
 - **Launchpad roles** for everyone on the list, within about 10 minutes.
 - **Requests for help** made meanwhile, to the officers.
 - **The Discord ID and username of everyone who has verified**, to the website, if `VERIFICATION_LINK_TOKEN_FILE` is set.

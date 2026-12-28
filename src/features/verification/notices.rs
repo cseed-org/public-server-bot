@@ -22,6 +22,9 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 const DELETED_MEANWHILE: &str = "deleted_meanwhile:";
 /// In the same table: an alert that was held back. Its name, its time and its text follow.
 const HELD_ALERT: &str = "held_alert:";
+/// In the same table: a start with an empty database. Its time, and how many people with the Member
+/// role are linked again and how many are not, follow.
+const READ_BACK: &str = "read_back:";
 /// After this long, the notice gives the time.
 const A_FEW_MINUTES: i64 = 5 * 60;
 
@@ -129,6 +132,16 @@ pub(super) fn keep_alert(
     tx.commit()
 }
 
+/// Tells officers how many people the bot is linked with again after a start with an empty database.
+pub(super) fn read_back(
+    db: &Connection,
+    found: i64,
+    others: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    people::mark(db, &format!("{READ_BACK}{now}:{found}:{others}"), 0, now).map(drop)
+}
+
 /// The same as [`claim`] for the notices in `verification_marks`. The next try is noted before this
 /// one, so that nothing is posted again and again while the database cannot save.
 fn claim_mark(db: &mut Connection, now: i64) -> rusqlite::Result<Option<String>> {
@@ -136,9 +149,10 @@ fn claim_mark(db: &mut Connection, now: i64) -> rusqlite::Result<Option<String>>
     let mark = tx
         .query_row(
             "SELECT name FROM verification_marks
-             WHERE (name GLOB ?1 || '*' OR name GLOB ?2 || '*') AND at <= ?3
+             WHERE (name GLOB ?1 || '*' OR name GLOB ?2 || '*' OR name GLOB ?3 || '*')
+                 AND at <= ?4
              ORDER BY at, name LIMIT 1",
-            params![DELETED_MEANWHILE, HELD_ALERT, now],
+            params![DELETED_MEANWHILE, HELD_ALERT, READ_BACK, now],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
@@ -274,8 +288,37 @@ fn marked(mark: &str, now: i64) -> (String, u64) {
         let id = hasher.finish().cast_signed() | 1;
         return (text, nonce(NonceFor::DeletedMeanwhile, at, id));
     }
+    if let Some(counts) = mark.strip_prefix(READ_BACK) {
+        let mut numbers = counts.split(':').map(|number| number.parse().unwrap_or(0));
+        let [at, found, others] = std::array::from_fn(|_| numbers.next().unwrap_or(0));
+        return (
+            read_back_text(found, others),
+            nonce(NonceFor::ReadBack, at, 0),
+        );
+    }
     let at = mark.trim_start_matches(DELETED_MEANWHILE).parse();
     deleted_meanwhile(at.unwrap_or(now), now)
+}
+
+fn read_back_text(found: i64, others: i64) -> String {
+    let found = match found {
+        1 => "membership of 1 person".to_owned(),
+        _ => format!("memberships of {found} people"),
+    };
+    let mut text = format!(
+        "The bot started with an empty database. It found the {found} with the Member role again."
+    );
+    if others > 0 {
+        let others = match others {
+            1 => "1 other".to_owned(),
+            _ => format!("{others} others"),
+        };
+        text.push_str(&format!(
+            " For {others} the website knows no membership, for example because officers gave them \
+             the role."
+        ));
+    }
+    text
 }
 
 fn deleted_meanwhile(at: i64, now: i64) -> (String, u64) {

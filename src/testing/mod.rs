@@ -18,7 +18,7 @@ use crate::{
     features::Context,
     outbound::{
         AccountList, ChannelHistory, ChannelMessages, DirectMessages, Earlier, Existing,
-        HISTORY_LIMIT, InteractionReplies, Mail, MailSender, MemberAccount, MemberLookup,
+        HISTORY_LIMIT, InteractionReplies, Linked, Mail, MailSender, MemberAccount, MemberLookup,
         Nicknames, OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders,
         ServerMembers, check_private,
     },
@@ -127,6 +127,10 @@ pub struct FakeWorld {
     failure: Mutex<Option<SendError>>,
     /// Email to membership ID.
     pub memberships: Mutex<BTreeMap<String, String>>,
+    /// The accounts that the website has stored, with their membership IDs.
+    pub links: Mutex<BTreeMap<Id<UserMarker>, String>>,
+    /// The accounts in each question about memberships.
+    pub questions: Mutex<Vec<Vec<Id<UserMarker>>>>,
     /// The people in the server.
     pub members: Mutex<BTreeMap<Id<UserMarker>, Member>>,
     /// What people wrote before any message, newest first.
@@ -393,6 +397,22 @@ impl MemberLookup for FakeWorld {
         let memberships = self.memberships.lock().unwrap();
         let known = memberships.values().any(|known| known == id);
         self.answer(known.then(|| format!("Name of {id}")))
+    }
+
+    fn linked<'a>(
+        &'a self,
+        accounts: &'a [Id<UserMarker>],
+    ) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        self.questions.lock().unwrap().push(accounts.to_vec());
+        let links = self.links.lock().unwrap();
+        let known = accounts.iter().filter_map(|account| {
+            let membership = links.get(account)?.clone();
+            Some(Linked {
+                account: *account,
+                membership,
+            })
+        });
+        self.answer(known.collect())
     }
 }
 

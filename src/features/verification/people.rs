@@ -1,7 +1,10 @@
 //! Who may be contacted, and when. Every message is recorded before it is sent, so a crash can
 //! lose one but never repeat one.
 
-use super::codes::{Person, sql};
+use super::{
+    codes::{Person, sql},
+    questions,
+};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use twilight_model::{guild::Member, id::Id};
 
@@ -37,6 +40,12 @@ impl Seen {
 
 /// Records the first start. Later starts keep the first time.
 pub(super) fn start(db: &Connection, now: i64) -> rusqlite::Result<()> {
+    // Before the first start is recorded, so that a crash in between does not lose it.
+    db.execute(
+        "INSERT OR IGNORE INTO verification_marks (name, at) SELECT ?1, ?2
+         WHERE NOT EXISTS (SELECT 1 FROM verification_marks WHERE name = ?3)",
+        params![questions::LINKS_TO_READ, now, FIRST_START],
+    )?;
     db.execute(
         "INSERT OR IGNORE INTO verification_marks (name, at) VALUES (?1, ?2)",
         params![FIRST_START, now],
@@ -76,9 +85,15 @@ pub(super) fn forget_uncontacted(db: &Connection, who: Person) -> rusqlite::Resu
     Ok(())
 }
 
-/// Notes people who are new, and people who finished join screening. It does nothing for anyone
-/// it already knows, so it is safe to repeat.
-pub(super) fn note(db: &mut Connection, people: &[Seen], now: i64) -> rusqlite::Result<()> {
+/// Notes people who are new, people who came back, and people who finished join screening. It does
+/// nothing for anyone else it already knows, so it is safe to repeat. `joined` says that Discord
+/// just reported that they joined.
+pub(super) fn note(
+    db: &mut Connection,
+    people: &[Seen],
+    joined: bool,
+    now: i64,
+) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     let first_start: Option<i64> = tx
         .query_row(
@@ -99,7 +114,8 @@ pub(super) fn note(db: &mut Connection, people: &[Seen], now: i64) -> rusqlite::
             (false, true) => "waiting",
             (false, false) => "invite_due",
         };
-        if meet(&tx, person.id)? {
+        let met = meet(&tx, person.id)?;
+        if met {
             tx.execute(
                 "INSERT OR IGNORE INTO verification_people (discord_id, stage, due_at)
                  VALUES (?1, ?2, ?3)",
@@ -111,6 +127,9 @@ pub(super) fn note(db: &mut Connection, people: &[Seen], now: i64) -> rusqlite::
                  WHERE discord_id = ?1 AND stage = 'waiting'",
                 params![id, stage, now],
             )?;
+        }
+        if !person.skip {
+            questions::came(&tx, person, joined || (met && new), now)?;
         }
     }
     tx.commit()
@@ -128,15 +147,22 @@ pub(super) struct Due {
     pub kind: Kind,
 }
 
-/// Takes the message that has been due longest and records that it is being sent.
-pub(super) fn claim_message(db: &mut Connection, now: i64) -> rusqlite::Result<Option<Due>> {
+/// Takes the message that has been due longest and records that it is being sent. Whoever the
+/// website was asked about after `held_since` has to wait.
+pub(super) fn claim_message(
+    db: &mut Connection,
+    held_since: i64,
+    now: i64,
+) -> rusqlite::Result<Option<Due>> {
     let tx = db.transaction()?;
     let next: Option<(i64, String)> = tx
         .query_row(
             "SELECT discord_id, stage FROM verification_people
              WHERE stage IN ('invite_due', 'reminder_due') AND due_at <= ?1
+                 AND discord_id NOT IN
+                     (SELECT discord_id FROM verification_questions WHERE since > ?2)
              ORDER BY due_at, discord_id LIMIT 1",
-            [now],
+            [now, held_since],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -258,6 +284,16 @@ pub(super) fn claim_role(db: &mut Connection, now: i64) -> rusqlite::Result<Opti
     Ok(Id::new_checked(id.cast_unsigned()))
 }
 
+/// Tries again now to give an owed role that had to wait, for example for join screening.
+pub(super) fn role_soon(db: &Connection, who: Person, now: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE verification_roles_due SET due_at = ?2
+         WHERE discord_id = ?1 AND tries > 0 AND due_at > ?2",
+        [sql(who), now],
+    )?;
+    Ok(())
+}
+
 pub(super) fn role_owed(db: &Connection, who: Person) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM verification_roles_due WHERE discord_id = ?1)",
@@ -296,6 +332,10 @@ pub(super) fn mark(db: &Connection, name: &str, period: i64, now: i64) -> rusqli
 pub(super) fn unmark(db: &Connection, name: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM verification_marks WHERE name = ?1", [name])?;
     Ok(())
+}
+
+pub(super) fn is_marked(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    marked_since(db, name, i64::MIN)
 }
 
 pub(super) fn marked_since(db: &Connection, name: &str, since: i64) -> rusqlite::Result<bool> {

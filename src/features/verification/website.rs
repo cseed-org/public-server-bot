@@ -1,10 +1,11 @@
 //! The website's member lookups, and its list of members' accounts. `backend/README.md` in
 //! cseed-landing-page describes them.
 
+use super::codes::Person;
 use crate::{
     Boxed,
     error::SendError,
-    outbound::{AccountList, Existing, MemberAccount, MemberLookup},
+    outbound::{AccountList, Existing, Linked, MemberAccount, MemberLookup},
 };
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const UNREADABLE: SendError = SendError::Temporary("the membership lookup's answer was unreadable");
+const TOO_MANY: &str = "the membership lookup got too many requests";
 
 pub(super) struct Website {
     client: reqwest::Client,
@@ -124,9 +126,7 @@ fn refusal(status: StatusCode) -> SendError {
         }
         StatusCode::NOT_FOUND => SendError::Refused("the membership lookup is not turned on"),
         // Not worth waiting for: its limit lasts a minute, and someone is waiting for an answer.
-        StatusCode::TOO_MANY_REQUESTS => {
-            SendError::Refused("the membership lookup got too many requests")
-        }
+        StatusCode::TOO_MANY_REQUESTS => SendError::Refused(TOO_MANY),
         status if status.is_server_error() => {
             SendError::Temporary("the membership lookup is unavailable")
         }
@@ -141,6 +141,14 @@ fn text_or_null(answer: &Value, name: &str) -> Result<Option<String>, SendError>
         Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
         _ => Err(UNREADABLE),
     }
+}
+
+fn link(link: &Value) -> Option<Linked> {
+    let membership = link.get("memberId")?.as_str()?;
+    (!membership.is_empty()).then_some(Linked {
+        account: link.get("discordId")?.as_str()?.parse().ok()?,
+        membership: membership.to_owned(),
+    })
 }
 
 impl MemberLookup for Website {
@@ -176,6 +184,26 @@ impl MemberLookup for Website {
         Box::pin(async move {
             let answer = self.ask("member-name", &json!({"memberId": id})).await?;
             text_or_null(&answer, "name")
+        })
+    }
+
+    /// Tries once. The background job tries again later.
+    fn linked<'a>(&'a self, accounts: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async move {
+            // The ID as text, because JavaScript rounds numbers that long.
+            let ids: Vec<_> = accounts.iter().map(ToString::to_string).collect();
+            let answer = self
+                .ask_once("account-members", &json!({"discordIds": ids}))
+                .await
+                .map_err(|error| match error {
+                    SendError::Refused(TOO_MANY) => SendError::Temporary(TOO_MANY),
+                    error => error,
+                })?;
+            let links = answer.get("links").and_then(Value::as_array);
+            let links: Option<Vec<_>> = links.ok_or(UNREADABLE)?.iter().map(link).collect();
+            links
+                .filter(|links| links.iter().all(|link| accounts.contains(&link.account)))
+                .ok_or(UNREADABLE)
         })
     }
 }
@@ -329,6 +357,58 @@ mod tests {
         ] {
             let (website, _server) = website(vec![("/members-present", 200, answer)]).await;
             assert_eq!(website.existing(&["m-1".into()]).await, Err(UNREADABLE));
+        }
+    }
+
+    #[tokio::test]
+    async fn it_asks_for_the_memberships_of_accounts_as_text() {
+        let (known, unknown) = (
+            Person::new(1_234_567_890_123_456_789),
+            Person::new(1_234_567_890_123_456_790),
+        );
+        let link = json!({"discordId": known.to_string(), "memberId": "m-1"});
+        let answer = json!({"links": [link]});
+        let (website, server) = website(vec![("/account-members", 200, answer)]).await;
+        let links = website.linked(&[known, unknown]).await.unwrap();
+        assert!(matches!(&links[..], [link] if link.account == known && link.membership == "m-1"));
+        let [request] = server.requests().try_into().unwrap();
+        assert_eq!(request.line, "POST /internal/discord-bot/account-members");
+        let ids = r#"{"discordIds":["1234567890123456789","1234567890123456790"]}"#;
+        assert_eq!(request.body, ids);
+    }
+
+    #[tokio::test]
+    async fn an_unclear_answer_about_accounts_is_never_an_empty_one() {
+        for answer in [
+            json!({}),
+            json!([]),
+            json!({"links": null}),
+            json!({"links": [{"discordId": "400"}]}),
+            json!({"links": [{"discordId": 400, "memberId": "m-1"}]}),
+            json!({"links": [{"discordId": "x", "memberId": "m-1"}]}),
+            json!({"links": [{"discordId": "400", "memberId": ""}]}),
+            // Nobody asked about this one.
+            json!({"links": [{"discordId": "401", "memberId": "m-1"}]}),
+        ] {
+            let (website, _server) = website(vec![("/account-members", 200, answer)]).await;
+            let error = website.linked(&[Person::new(400)]).await.err();
+            assert_eq!(error, Some(UNREADABLE));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_about_accounts_waits_only_for_what_may_pass() {
+        for (status, passes) in [
+            (404, false),
+            (401, false),
+            (400, false),
+            (429, true),
+            (503, true),
+        ] {
+            let (website, server) = website(vec![("/account-members", status, json!({}))]).await;
+            let error = website.linked(&[Person::new(400)]).await.err().unwrap();
+            assert_eq!(!error.is_lasting(), passes, "{status}: {error}");
+            assert_eq!(server.requests().len(), 1, "{status}");
         }
     }
 
