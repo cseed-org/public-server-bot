@@ -1,7 +1,9 @@
 //! People who left the server: what is stored about them is deleted after 30 days.
 
 use super::*;
-use crate::features::roles::left::{COMPARE_EVERY, FORGET_EVERY, KEEP, forget_left, list_seen};
+use crate::features::roles::left::{
+    COMPARE_EVERY, FORGET_EVERY, KEEP, UNSURE_AFTER, forget_left, list_seen,
+};
 
 const OTHER: u64 = 401;
 const TEMPORARY: SendError = SendError::Temporary("synthetic");
@@ -616,6 +618,36 @@ async fn a_leave_while_the_clock_is_behind_deletes_nobody_early() {
     }
 }
 
+/// Both faults are too small to start the 30 days again, but together they must not shorten them.
+#[tokio::test]
+async fn small_faults_of_the_clock_delete_nobody_early() {
+    let rig = linked_person().await;
+    // An hour behind when they leave.
+    rig.later(-HOUR).await;
+    rig.leaves(PERSON).await;
+    let counting = rig.counting().await;
+    // It is put right, and jumps ahead later.
+    rig.later(COMPARE_EVERY + HOUR).await;
+    rig.later(UNSURE_AFTER).await;
+    assert_eq!(rig.counting().await, counting, "nothing started again");
+    // In truth, only the first six hours have passed.
+    rig.pass(30 * DAY - COMPARE_EVERY - FORGET_EVERY).await;
+    assert!(rig.is_stored().await);
+    rig.later(FORGET_EVERY).await;
+    assert!(!rig.is_stored().await);
+}
+
+/// The whole list of members, every minute, would be a lot to ask of Discord.
+#[tokio::test]
+async fn the_list_of_members_is_not_read_every_minute() {
+    let rig = linked_person().await;
+    rig.leave(PERSON);
+    rig.later(COMPARE_EVERY - 60).await;
+    assert_eq!(rig.counting().await, []);
+    rig.later(60).await;
+    assert_eq!(rig.counting().await.len(), 1);
+}
+
 // What can go wrong around a deletion.
 
 #[tokio::test]
@@ -878,7 +910,11 @@ async fn the_question_ends_when_the_list_is_right_again() {
     rig.later(COMPARE_EVERY).await;
     rig.tick().await;
     members.pages(Pages::Right);
-    rig.later(REVIEW_RETRY).await;
+    // The question can wait for days, and the whole list is not read every minute meanwhile.
+    rig.later(HOUR - 60).await;
+    rig.tick().await;
+    assert_eq!(rig.notices_with("Solved"), 0);
+    rig.later(60).await;
     rig.tick().await;
     assert_eq!(rig.notices_with("Solved"), 1);
 }
@@ -952,6 +988,20 @@ async fn a_server_that_shrinks_slowly_raises_no_question() {
     rig.later(COMPARE_EVERY).await;
     rig.tick().await;
     assert_eq!(rig.counting().await.len(), 1);
+    assert_eq!(rig.notices_with("Problem: The list of people"), 0);
+}
+
+/// Or their data would stay until an officer answers.
+#[tokio::test]
+async fn a_few_missing_people_raise_no_question() {
+    let rig = Rig::new(builders([])).await;
+    rig.link_all(1..=20).await;
+    rig.later(0).await;
+    rig.leave(1);
+    rig.leave(2);
+    rig.later(COMPARE_EVERY).await;
+    rig.tick().await;
+    assert_eq!(rig.counting().await.len(), 2);
     assert_eq!(rig.notices_with("Problem: The list of people"), 0);
 }
 

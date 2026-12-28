@@ -589,6 +589,7 @@ mod tests {
         let made = 1_462_015_105;
         let who = Id::new(175_928_847_299_117_063);
         assert_eq!(day_limit(who, made), 20);
+        assert_eq!(day_limit(who, made + 29 * 24 * 60 * 60), 20);
         assert_eq!(day_limit(who, made + OLD_ACCOUNT - 60), 20);
         assert_eq!(day_limit(who, made + OLD_ACCOUNT + 60), 40);
     }

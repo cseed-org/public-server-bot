@@ -631,6 +631,19 @@ async fn turning_practice_mode_on_does_not_wait_for_the_rest() {
     }
 }
 
+/// Or the bot would restart again and again for as long as it is on.
+#[tokio::test]
+async fn practice_mode_that_is_on_already_needs_no_restart() {
+    let rig = Rig::new(OFF).await;
+    rig.save(1, json!({"practiceMode": true}));
+    assert!(rig.follower().await.check().await);
+    let mut restarted = rig.follower().await;
+    for _ in 0..3 {
+        assert!(!restarted.check().await);
+    }
+    assert!(practice(&restarted));
+}
+
 #[tokio::test]
 async fn practice_mode_goes_off_again_only_with_an_accepted_revision() {
     let rig = Rig::new(OFF).await;
@@ -910,6 +923,27 @@ async fn an_answer_or_a_list_that_is_too_large_is_not_used() {
         assert!(!follower.check().await);
         assert_eq!(refused_field(&follower), field);
     }
+}
+
+/// Whatever else the dashboard allows in the same answer.
+#[tokio::test]
+async fn the_largest_settings_can_turn_practice_mode_on() {
+    let rig = Rig::new(OFF).await;
+    let mut follower = rig.follower().await;
+    let first = 10_000_000_000_000_000_000_u64;
+    let ids = first..first + LIST_MAX;
+    let ids: Vec<_> = ids.map(|id| id.to_string()).collect();
+    let mut settings = json!({"practiceMode": true});
+    for field in &FIELDS {
+        match field.kind {
+            Kind::Id => settings[field.name] = json!(ids[0]),
+            Kind::Ids => settings[field.name] = json!(ids),
+            Kind::Flag => {}
+        }
+    }
+    rig.save(1, settings);
+    assert!(follower.check().await);
+    assert!(practice(&follower));
 }
 
 /// The Discord library asks again and again after this answer, and never says so.

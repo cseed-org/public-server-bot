@@ -418,6 +418,14 @@ mod tests {
         assert_eq!(found, [2]);
     }
 
+    /// Too many ordinary words are one letter apart, and the answer is public.
+    #[test]
+    fn a_short_word_is_not_taken_for_another() {
+        let correct = |word: &str| closest().correct(&word.to_owned());
+        assert_eq!(correct("smart"), None, "not start");
+        assert!(correct("sponsr").is_some());
+    }
+
     #[test]
     fn endings_and_slips_do_not_matter() {
         let shorten = |word| shorten(word, &set("saturdays"));
@@ -441,6 +449,7 @@ mod tests {
             ("sponsor", "sponosr", true),
             ("sponsor", "spomser", false),
             ("sponsor", "spons", false),
+            ("planet", "pallet", false),
         ] {
             assert_eq!(one_slip(one, other), same, "{one} {other}");
         }

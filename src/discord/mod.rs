@@ -413,6 +413,39 @@ fn record_health(gateway: &Gateway, healthy: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Boxed,
+        officer_channel::{Audience, ChannelPrivacy, NotPrivate},
+    };
+    use serde_json::json;
+    use twilight_model::{
+        channel::Channel,
+        gateway::payload::incoming::{ChannelDelete, ChannelUpdate},
+    };
+
+    struct Private;
+
+    impl ChannelPrivacy for Private {
+        fn check<'a>(&'a self, _: &'a Audience) -> Boxed<'a, Result<(), NotPrivate>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Each check holds officer notices back. If every event caused one, they would hardly go out.
+    #[test]
+    fn of_all_channels_only_the_officer_channel_causes_a_check() {
+        let officers = OfficerChannel::new(Id::new(300), Audience::default(), Arc::new(Private));
+        let concerns = |event| concerns(&event, &officers, Id::new(200));
+        for (id, expected) in [("300", true), ("301", false)] {
+            let channel = json!({"id": id, "type": 0});
+            let channel: Channel = serde_json::from_value(channel).unwrap();
+            let updated = ChannelUpdate(channel.clone());
+            assert_eq!(concerns(Event::ChannelUpdate(updated.into())), expected);
+            let deleted = ChannelDelete(channel);
+            assert_eq!(concerns(Event::ChannelDelete(deleted.into())), expected);
+        }
+        assert!(!concerns(Event::Resumed));
+    }
 
     /// Docker kills a bot that takes longer to stop than this.
     #[test]

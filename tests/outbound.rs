@@ -1,3 +1,4 @@
+use futures_util::FutureExt as _;
 use public_server_bot::{
     discord::rest::Rest,
     error::SendError,
@@ -811,6 +812,14 @@ async fn a_thread_names_its_channel() {
     assert!(rest.thread_parent(Id::new(900)).await.is_err());
 }
 
+/// Or the background job would work without a pause, and ask Discord without end.
+#[tokio::test]
+async fn without_an_officer_channel_none_ever_opens() {
+    let fakes = Fakes::new();
+    let opened = fakes.context.outbound.officer_channel_opened();
+    assert!(opened.now_or_never().is_none());
+}
+
 #[tokio::test]
 async fn the_check_of_a_channel_names_the_missing_permission() {
     const VIEW: Permissions = Permissions::VIEW_CHANNEL;
@@ -897,6 +906,13 @@ async fn the_check_of_a_channel_names_the_missing_permission() {
             assert_eq!(check(all, none, channel(settings)).await.is_empty(), works);
         }
     }
+    // Settings that say the same do not cancel each other out.
+    let both = |allow: Permissions, deny: Permissions| {
+        channel(vec![setting(801, allow, deny), setting(802, allow, deny)])
+    };
+    assert!(!check(all, none, both(none, all)).await.is_empty());
+    assert_eq!(check(none, none, both(all, none)).await, "");
+    assert_eq!(check(all, none, both(all, none)).await, "");
     let admin = Permissions::ADMINISTRATOR;
     let denied = channel(vec![setting(BOT, none, all)]);
     assert_eq!(check(none, admin, denied).await, "");
