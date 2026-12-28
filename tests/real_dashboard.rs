@@ -282,13 +282,26 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     assert_eq!(current["settings"], used);
     posted(&app, NEW_CHANNEL, "New settings were not used").await;
 
-    // Back to setup, where practice mode is on.
+    // Practice mode on: no more role changes, and the rest stays.
+    let role_changes = "PUT /api/v10/guilds/200/members/";
+    let before = app.discord.matching(role_changes).len();
+    let mut stopped = used.clone();
+    stopped["practiceMode"] = json!(true);
+    let on = owner.save(&stopped).await;
+    app.restarts_itself().await;
+    let current = owner.sees(&on, &Value::Null).await;
+    assert_eq!(current["settings"], stopped);
+    let practiced = || app.logs().matches("would send a role change").count();
+    until(|| practiced() == 4).await;
+    assert_eq!(app.discord.matching(role_changes).len(), before);
+
+    // Back to setup, where practice mode is on too.
     let back = owner.save(&json!({})).await;
     app.restarts_itself().await;
     let current = owner.sees(&back, &Value::Null).await;
     assert_eq!(current["settings"], from_files);
     let practiced = || app.logs().matches("would send a role change").count();
-    until(|| practiced() == 4).await;
+    until(|| practiced() == 6).await;
     for line in [given(A_BUILDER, BUILDER), given(A_MENTOR, MENTOR)] {
         assert!(app.discord.matching(&line).is_empty(), "{line}");
     }

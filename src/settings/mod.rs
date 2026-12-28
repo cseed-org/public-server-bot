@@ -565,7 +565,9 @@ impl Follower {
     }
 
     /// False if it could not be saved. Then the bot must not restart: without the dashboard, it
-    /// would not know that practice mode is on.
+    /// would not know that practice mode is on. If something else stops the bot before it is saved,
+    /// and the dashboard does not answer at the next start, the bot is live again. That takes three
+    /// faults at once, and there is nowhere else to note it.
     async fn save_practice(&mut self) -> bool {
         let save = self
             .store
@@ -712,6 +714,8 @@ impl Follower {
             None => Value::Null,
         };
         Some(json!({
+            // Also if the saved settings no longer fit the files, so that the bot runs without
+            // them. The dashboard goes by the values below.
             "appliedRevision": (self.revision > 0).then_some(self.revision),
             "refused": refused,
             "settings": as_fields(&chosen.over(&self.files), config.practice_mode),
@@ -721,16 +725,26 @@ impl Follower {
 
     /// Asks again and again. Resolves once new settings are saved, for a restart.
     pub async fn follow(mut self, context: Context) {
-        let every = self.services.settings_every;
         self.outbound = Some(context.outbound.clone());
         loop {
             let waiting = self.tell(&context).await;
             self.report().await;
-            tokio::time::sleep(pause(every, waiting || self.unsaved)).await;
+            tokio::time::sleep(self.pause(waiting)).await;
             if self.check().await {
                 tracing::info!("stopping, to start again with the new settings");
                 return;
             }
+        }
+    }
+
+    /// How long to wait before asking again. Shorter if officers are `waiting` to be told something,
+    /// or practice mode has to be saved.
+    fn pause(&self, waiting: bool) -> Duration {
+        let every = self.services.settings_every;
+        if waiting || self.unsaved {
+            every.min(RETRY)
+        } else {
+            every
         }
     }
 
@@ -746,12 +760,6 @@ impl Follower {
             tracing::info!("the dashboard's settings can be used again");
         }
     }
-}
-
-/// How long to wait before asking again. `soon` if officers have to be told something, or practice
-/// mode has to be saved.
-fn pause(every: Duration, soon: bool) -> Duration {
-    if soon { every.min(RETRY) } else { every }
 }
 
 /// Stands for a revision and its content, without holding any of it.

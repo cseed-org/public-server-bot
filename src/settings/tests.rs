@@ -487,6 +487,15 @@ async fn saved_settings_that_no_longer_fit_leave_practice_mode_on() {
     let mut follower = rig.follower().await;
     assert!(practice(&follower));
     assert!(!fits(&follower), "the bot has to be unhealthy");
+    // The dashboard sees what the bot runs with instead.
+    follower.report().await;
+    let report = reports(&rig).remove(0);
+    assert_eq!(report["appliedRevision"], 2);
+    let (in_use, setup) = (&report["settings"], &report["setupSettings"]);
+    assert_eq!(in_use["memberRoleId"], MEMBER.to_string());
+    assert_eq!(in_use["builderRoleId"], new_member);
+    assert_eq!(in_use["practiceMode"], true);
+    assert_eq!(setup["practiceMode"], false);
     assert!(!follower.check().await);
     assert_eq!(refused_field(&follower), "officerRoleId");
     // The same revision counts again once it fits.
@@ -714,12 +723,22 @@ async fn rig_with_real_roles() -> Rig {
 async fn a_role_that_was_given_out_never_makes_an_officer() {
     let rig = rig_with_real_roles().await;
     let mut follower = rig.follower().await;
-    let [member, _, one, two, three, logged, _] = SPARE.map(|id| id.to_string());
-    let role: i64 = logged.parse().unwrap();
-    let given = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
-                 VALUES (1, 2, ?1, 'add', 'synthetic', 'done')";
-    let log = rig.store.call(move |db| db.execute(given, [role]));
-    log.await.unwrap();
+    let [member, _, one, two, three, logged, started] = SPARE.map(|id| id.to_string());
+    let failed = NEW_MEMBER.to_string();
+    for (role, status) in [
+        (&logged, "done"),
+        // The bot stopped before Discord answered, or got no answer: the person may have the role.
+        (&started, "started"),
+        (&failed, "failed"),
+    ] {
+        let role: i64 = role.parse().unwrap();
+        let given = "INSERT INTO role_log (at, discord_id, role_id, action, reason, status)
+                     VALUES (1, 2, ?1, 'add', 'synthetic', ?2)";
+        let log = rig
+            .store
+            .call(move |db| db.execute(given, params![role, status]));
+        log.await.unwrap();
+    }
     // Accepted, so that this role is given out from now on. Then it is not any more.
     rig.save(1, json!({"memberRoleId": one}));
     assert!(follower.check().await);
@@ -730,6 +749,8 @@ async fn a_role_that_was_given_out_never_makes_an_officer() {
         (&member, "the files give it out"),
         (&one, "accepted settings gave it out"),
         (&logged, "the role log shows it"),
+        (&started, "the role log shows a start"),
+        (&failed, "the role log shows a failure"),
     ]) {
         rig.save(
             revision * 10,
@@ -1037,10 +1058,11 @@ fn only_a_clear_no_from_discord_refuses() {
     }
 }
 
-#[test]
-fn a_held_back_notice_is_tried_again_sooner() {
-    assert_eq!(pause(EVERY, false), EVERY);
-    assert_eq!(pause(EVERY, true), RETRY);
+#[tokio::test]
+async fn a_held_back_notice_is_tried_again_sooner() {
+    let follower = Rig::new(OFF).await.follower().await;
+    assert_eq!(follower.pause(false), EVERY);
+    assert_eq!(follower.pause(true), RETRY);
     assert!(RETRY < EVERY);
 }
 
@@ -1182,6 +1204,7 @@ async fn practice_mode_that_cannot_be_saved_at_the_start_counts_all_the_same() {
     rig.save(1, json!({"practiceMode": true}));
     assert!(!follower.check().await);
     assert!(practice(&follower));
+    assert_eq!(follower.pause(false), RETRY, "it tries to save it sooner");
 }
 
 #[tokio::test]
@@ -1197,6 +1220,19 @@ async fn nothing_goes_out_while_a_revision_with_practice_mode_is_checked() {
     crate::testing::until(|| fakes.context.outbound.is_practicing()).await;
     assert!(!following.is_finished());
     following.abort();
+}
+
+/// So it is no protection to turn practice mode on in the files. `CONTRIBUTING.md` warns of that.
+#[tokio::test]
+async fn a_saved_false_wins_over_the_files_without_the_dashboard() {
+    let rig = Rig::new(&[("PRACTICE_MODE", "true")]).await;
+    let mut follower = rig.follower().await;
+    rig.save(1, json!({"practiceMode": false}));
+    assert!(follower.check().await);
+    rig.answer(503, json!({}));
+    let mut follower = rig.follower().await;
+    assert!(!follower.check().await);
+    assert!(!practice(&follower));
 }
 
 /// Practice mode from a refused revision counts too when the dashboard is no longer set up.
