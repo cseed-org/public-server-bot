@@ -21,6 +21,7 @@ use crate::{
     config::Reader,
     error::{Failure, SendError},
     outbound::{MESSAGE_GONE, Outgoing},
+    store::StoreError,
 };
 use knowledge::{Entry, Knowledge, Lookup};
 use limits::{Claim, Help};
@@ -244,6 +245,13 @@ fn message(text: &Entry, offers: &[&Entry]) -> Outgoing {
     }
 }
 
+/// Dispatch logs errors. Report a failed write the same way whether or not we sent help.
+fn handled(claim: Result<Claim, StoreError>, event: &'static str) -> Result<(), Failure> {
+    claim?;
+    tracing::info!("{event}");
+    Ok(())
+}
+
 impl Mentions {
     #[must_use]
     pub fn new(
@@ -277,7 +285,9 @@ impl Mentions {
             }
         };
         let now = context.clock.now();
-        let claim = limits::claim(&context.store, mention, now).await?;
+        let saved = limits::claim(&context.store, mention, now).await;
+        // If counting failed, only the in-memory help limit can allow an answer.
+        let claim = saved.as_ref().copied().unwrap_or(Claim::Ignore);
         // Only here, because a long text takes a while.
         let at_risk = claim != Claim::Repeated && may_need_help(&mention.text);
         // The limits never keep someone from being pointed to help.
@@ -286,10 +296,7 @@ impl Mentions {
             Claim::Answer => self.choose(mention, at_risk, context).await,
             Claim::Refuse | Claim::Ignore if help() => self.choose(mention, at_risk, context).await,
             Claim::Refuse => message(&self.knowledge.too_many, &[]),
-            Claim::Ignore | Claim::Repeated => {
-                tracing::info!("{HANDLED}");
-                return Ok(());
-            }
+            Claim::Ignore | Claim::Repeated => return handled(saved, HANDLED),
         };
         if mention.channel == parent {
             self.reply_in_new_thread(mention, &reply, context).await?;
@@ -297,8 +304,7 @@ impl Mentions {
             self.reply_in_same_thread(mention, parent, &reply, context)
                 .await?;
         }
-        tracing::info!("{HANDLED}");
-        Ok(())
+        handled(saved, HANDLED)
     }
 
     /// Starts a thread from the mention and answers there. If that is refused, answers in the
@@ -436,17 +442,15 @@ impl Mentions {
         // Gone, or no longer approved: ask an officer.
         let entry = self.knowledge.by_id(id);
         let now = context.clock.now();
-        let claim = limits::claim_press(&context.store, press.id, person, now).await?;
+        let saved = limits::claim_press(&context.store, press.id, person, now).await;
+        let claim = saved.as_ref().copied().unwrap_or(Claim::Ignore);
         let help =
             || entry.is_some_and(Entry::is_safety) && self.help.claim(person, press.id.cast(), now);
         let text = match claim {
             Claim::Answer => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse | Claim::Ignore if help() => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse => &self.knowledge.too_many,
-            Claim::Ignore | Claim::Repeated => {
-                tracing::info!("{HANDLED_PRESS}");
-                return Ok(());
-            }
+            Claim::Ignore | Claim::Repeated => return handled(saved, HANDLED_PRESS),
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -457,8 +461,7 @@ impl Mentions {
             }),
         };
         context.interactions.respond(press, &response).await?;
-        tracing::info!("{HANDLED_PRESS}");
-        Ok(())
+        handled(saved, HANDLED_PRESS)
     }
 }
 
