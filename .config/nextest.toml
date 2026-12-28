@@ -1,5 +1,5 @@
 # Only for the "Test strength" run, see docs/testing.md.
 [profile.mutants]
 # A test that takes this long never ends, because the code was broken on purpose. The slowest one
-# needs about 25 seconds.
+# needs about 32 seconds while two runs share the computer.
 slow-timeout = { period = "60s", terminate-after = 2, grace-period = "5s" }
