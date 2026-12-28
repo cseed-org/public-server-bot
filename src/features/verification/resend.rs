@@ -3,7 +3,7 @@
 use crate::{
     Boxed,
     error::SendError,
-    outbound::{Mail, MailSender},
+    outbound::{Mail, MailSender, read_answer},
 };
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -77,7 +77,10 @@ impl Resend {
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .map_or(self.pause, Duration::from_secs);
         // Only searched for Resend's own error names, because it can repeat the address.
-        let answer = response.text().await.unwrap_or_default();
+        let body = read_answer(response, super::ANSWER_LIMIT)
+            .await
+            .unwrap_or_default();
+        let answer = String::from_utf8_lossy(&body);
         Err(match status {
             StatusCode::TOO_MANY_REQUESTS if answer.contains("quota_exceeded") => {
                 (SendError::Refused("Resend's email quota is used up"), None)
@@ -133,7 +136,7 @@ impl MailSender for Resend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::http::{FakeHttp, client};
+    use crate::testing::http::{FakeHttp, client, raw};
     use serde_json::Value;
 
     fn mail() -> Mail {
@@ -178,6 +181,35 @@ mod tests {
                 "text": "Text",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_uses_the_status_for_retries() {
+        let (short, expected) = send(429, json!({})).await;
+        let message = format!("{}quota_exceeded", "x".repeat(64 * 1024));
+        let (long, actual) = send(429, json!({"message": message})).await;
+        assert_eq!(long, short);
+        assert_eq!(actual.requests().len(), expected.requests().len());
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_keeps_the_wait_that_resend_asks_for() {
+        let wait = LONGEST_WAIT.as_secs() + 1;
+        let body = "x".repeat(super::super::ANSWER_LIMIT + 1);
+        let (url, requests) = raw(format!(
+            "HTTP/1.1 429 Synthetic\r\nconnection: close\r\nretry-after: {wait}\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let mut resend = Resend::new(client(), url, "key".into(), "a@b.c".into(), None);
+        resend.pause = Duration::ZERO;
+        let error = resend.send(&mail()).await.unwrap_err();
+        assert!(matches!(error, SendError::Temporary(_)), "{error:?}");
+        // The wait is too long to try again. Other programs may look at the port, so count emails.
+        let mut requests = requests.lock().unwrap().clone();
+        requests.retain(|request| request.line == "POST /emails");
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test]

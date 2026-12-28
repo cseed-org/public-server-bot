@@ -38,6 +38,29 @@ pub fn client() -> reqwest::Client {
     crate::outbound::client_builder().build().unwrap()
 }
 
+/// Sends `text` as the whole answer to every request, and then closes the connection. For answers
+/// that [`FakeHttp`] cannot give. Returns its URL and the requests so far.
+pub async fn raw(text: String) -> (String, Arc<Mutex<Vec<Request>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (seen, text) = (seen.clone(), text.clone());
+            tokio::spawn(async move {
+                if let Some(request) = read(&mut stream).await {
+                    seen.lock().unwrap().push(request);
+                    // The client may stop reading early.
+                    let _ = stream.write_all(text.as_bytes()).await;
+                }
+            });
+        }
+    });
+    (url, requests)
+}
+
 impl FakeHttp {
     /// Answers with the first route whose text the request line contains, or else with a 404.
     pub async fn start(routes: Vec<Route>) -> Self {
