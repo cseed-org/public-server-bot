@@ -195,6 +195,23 @@ fn given(person: u64, role: u64) -> String {
     format!("PUT /api/v10/guilds/{GUILD}/members/{person}/roles/{role}")
 }
 
+/// They left the server and came back after the bot gave them roles.
+fn came_back(person: u64) -> Value {
+    let mut member = member_json(person, &[]);
+    // The fake clock starts a day earlier.
+    member["joined_at"] = json!("2027-01-16T08:00:00.000000+00:00");
+    member
+}
+
+/// Waits until the role log says that practice mode held back this change so many times.
+async fn held_back(app: &TestApp, person: u64, role: u64, times: usize) {
+    let held_back = format!(
+        "SELECT 1 FROM (SELECT count(*) AS times FROM role_log WHERE discord_id = {person}
+         AND role_id = {role} AND status = 'practice') WHERE times = {times}"
+    );
+    app.saved(&held_back).await;
+}
+
 /// Waits for a message with this text in this channel.
 async fn posted(app: &TestApp, channel: u64, text: &str) {
     let line = format!("POST /api/v10/channels/{channel}/messages");
@@ -225,8 +242,8 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     let current = owner.sees(&Value::Null, &Value::Null).await;
     assert_eq!(current["settings"], from_files);
     assert_eq!(current["setupSettings"], from_files);
-    let practiced = || app.logs().matches("would send a role change").count();
-    until(|| practiced() == 2).await;
+    held_back(&app, A_BUILDER, BUILDER, 1).await;
+    held_back(&app, A_MENTOR, MENTOR, 1).await;
 
     let mut new = json!({
         "memberRoleId": NEW_MEMBER.to_string(),
@@ -282,7 +299,15 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     assert_eq!(current["settings"], used);
     posted(&app, NEW_CHANNEL, "New settings were not used").await;
 
-    // Practice mode on: no more role changes, and the rest stays.
+    // Practice mode on: no more role changes, and the rest stays. Both people got their roles, and
+    // this Discord shows them without: the bot takes that as an officer's decision, and does not
+    // even try to give them back. Only the mentor left and came back meanwhile.
+    let people = "GET /api/v10/guilds/200/members?";
+    let mentor = "GET /api/v10/guilds/200/members/200000000000000001";
+    let builder = member_json(A_BUILDER, &[]);
+    let everyone = json!([builder, came_back(A_MENTOR)]);
+    app.discord.answer((people, 200, everyone));
+    app.discord.answer((mentor, 200, came_back(A_MENTOR)));
     let role_changes = "PUT /api/v10/guilds/200/members/";
     let before = app.discord.matching(role_changes).len();
     let mut stopped = used.clone();
@@ -291,8 +316,20 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     app.restarts_itself().await;
     let current = owner.sees(&on, &Value::Null).await;
     assert_eq!(current["settings"], stopped);
-    let practiced = || app.logs().matches("would send a role change").count();
-    until(|| practiced() == 4).await;
+    // The dashboard names the builder first, so the bot has passed them by then.
+    held_back(&app, A_MENTOR, NEW_MENTOR, 1).await;
+    held_back(&app, A_BUILDER, NEW_BUILDER, 0).await;
+    // Now the builder came back too.
+    let builder = "GET /api/v10/guilds/200/members/100000000000000001";
+    let everyone = json!([came_back(A_BUILDER), came_back(A_MENTOR)]);
+    app.discord.answer((people, 200, everyone));
+    app.discord.answer((builder, 200, came_back(A_BUILDER)));
+    app.restart().await;
+    held_back(&app, A_BUILDER, NEW_BUILDER, 1).await;
+    held_back(&app, A_MENTOR, NEW_MENTOR, 2).await;
+    // Each try is over, and none reached Discord.
+    app.saved("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM role_log WHERE status = 'started')")
+        .await;
     assert_eq!(app.discord.matching(role_changes).len(), before);
 
     // Back to setup, where practice mode is on too.
@@ -300,8 +337,9 @@ async fn the_bot_does_what_an_owner_saves_in_the_real_dashboard() {
     app.restarts_itself().await;
     let current = owner.sees(&back, &Value::Null).await;
     assert_eq!(current["settings"], from_files);
-    let practiced = || app.logs().matches("would send a role change").count();
-    until(|| practiced() == 6).await;
+    held_back(&app, A_BUILDER, BUILDER, 2).await;
+    held_back(&app, A_MENTOR, MENTOR, 2).await;
+    assert_eq!(app.discord.matching(role_changes).len(), before);
     for line in [given(A_BUILDER, BUILDER), given(A_MENTOR, MENTOR)] {
         assert!(app.discord.matching(&line).is_empty(), "{line}");
     }
