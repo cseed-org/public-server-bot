@@ -8,7 +8,8 @@ use crate::{
     health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
     outbound::{
-        AccountList, Existing, Linked, Mail, MailSender, MemberAccount, MemberLookup, Sent,
+        AccountList, Existing, Linked, Mail, MailSender, MemberAccount, MemberLookup, NOT_SENT,
+        Sent,
     },
     store::Store,
 };
@@ -280,7 +281,7 @@ impl History {
 #[derive(Debug, Default)]
 pub struct Alerts {
     known: Option<BTreeMap<Service, History>>,
-    /// Put back because notices are held back, and already logged.
+    /// Put back because the notice was certainly not sent, and already logged.
     waiting: BTreeSet<Service>,
     /// Work again, but practice mode kept officers from being told.
     solved: BTreeSet<Service>,
@@ -334,7 +335,11 @@ impl Alerts {
                     }
                     // In practice mode, officers were not told anything.
                     (Ok(_), _) => {}
-                    (Err(HELD_BACK), _) => {
+                    (Err(error @ (HELD_BACK | NOT_SENT)), _) => {
+                        // The officer channel logs the other one itself.
+                        if error == NOT_SENT {
+                            tracing::error!("officers could not be told about a failure: {error}");
+                        }
                         signals.put_back(service, trouble.clone());
                         if trouble.is_none() {
                             continue;
