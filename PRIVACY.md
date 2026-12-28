@@ -14,9 +14,10 @@ The bot's database holds no names, no email addresses and no messages. Every row
 | Each request for a code: the time, a scrambled form of the address, and whether it counts towards the address's own limits | To limit codes | 30 days |
 | Your current code, scrambled, and the ID of its membership | To check the code you enter | It works for 10 minutes, counted from just before the email goes out. It is deleted as soon as you use it, or normally within about 6 hours after that |
 | Each wrong code: the time and a scrambled form of the address, not what you typed | To stop guessing | The address part for 30 days. The rest until deletion, or until you have verified, the address part is gone and the wrong code is a day old |
-| Once you verify: the ID of your membership, and when | To know that you are a member, and that one membership has one account | Until deletion |
+| Once you verify, or once the website says that your account belongs to a membership: the ID of that membership, and when. If you come back, the time you joined again | To know that you are a member, and that one membership has one account | Until deletion |
 | Each role the bot gives or takes away: the role, the time and the reason | So that officers can check the bot | Until deletion |
 | A role the bot still owes you: when it tries next | So that you get it even if Discord was down | Until you have it, or leave the server |
+| That the bot still has to ask the website about you, since when, and why: you joined, or you had the Member role when the bot lost its database. In the second case, also whether the website knew you | So that you get your role, or the bot learns your membership again, even if the website was down | Until the website has answered, or you leave the server. After a lost database, until it has answered about everyone |
 | Requests to officers about you: the role, which help button you pressed, and which officer decided | So that officers can answer | Until deletion |
 | That you entered the right code for a membership linked to another account | So that officers can help you | 30 days, or until you leave the server |
 | A notice about that to officers, if it cannot be sent at once: also the other account's Discord ID | So that officers still get it | Until it is sent, for 30 days, or until you leave the server |
@@ -27,7 +28,7 @@ The bot's database holds no names, no email addresses and no messages. Every row
 
 "Scrambled" means made with a secret key that is not in the database. Without the key, nobody can turn it back into your address.
 
-**When the bot sees you leave the server**, it deletes your unused code, a reminder you asked for, and a role it still owed you. If it was off when you left, some of that can stay until the 30 days are over. Then it deletes everything else in the table about you, except what [remains](#what-remains). If you come back earlier, it keeps the rest.
+**When the bot sees you leave the server**, it deletes your unused code, a reminder you asked for, a role it still owed you, and a question about you that the website has not answered. If it was off when you left, some of that can stay until the 30 days are over. Then it deletes everything else in the table about you, except what [remains](#what-remains). If you come back earlier, it keeps the rest.
 
 It can take even longer:
 
@@ -54,7 +55,7 @@ The bot answers only in channels that the officer dashboard's owners or whoever 
 ## Who else gets some of it
 
 - **The cseed website** already has the membership list.
-  - When you join the server, the bot sends your Discord ID to the website, to learn whether it belongs to a membership. If it does, you get the Member role. The website does not store the question.
+  - When you join the server, the bot sends your Discord ID to the website, to learn whether it belongs to a membership. If it does, you get the Member role, and the bot stores that membership again, also if officers had deleted it. The website does not store the question.
   - When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing.
   - For **Use my cseed name**, it sends your membership ID, gets back your name, and sets that as your nickname.
   - It regularly sends linked memberships' IDs, to learn which still exist.
