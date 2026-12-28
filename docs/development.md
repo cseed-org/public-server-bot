@@ -81,7 +81,7 @@ assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
 
 ### Test a journey
 
-`TestApp` runs the real bot. Copy `tests/journey.rs`, which follows a small feature through a button press, a DM, a restart and a failing service.
+`TestApp` runs the real bot. Copy `tests/journey.rs`, which follows a small feature through a button press, a DM, a restart and a failing service. For the settings that a real feature needs, see `tests/e2e_verification.rs`.
 
 - `Setup` holds the settings, the secrets, and the fake address of each service.
 - `app.discord` and each service are `FakeHttp` servers. `answer` changes a reply halfway, and `matching` lists requests.
@@ -91,7 +91,7 @@ assert_eq!(fakes.world.effects(), [/* what was sent, in order */]);
 
 ## Checked only by hand
 
-These need a Discord test server:
+These need a Discord test server. There is none yet, and the repository records no result for any of them:
 
 - What live events contain, with the [privacy check](#privacy-check).
 - Threads, where Discord's documentation leaves these open:

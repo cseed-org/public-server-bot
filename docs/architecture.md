@@ -37,7 +37,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 **Sending**
 
 - `Outbound` enforces [practice mode](configuration.md#practice-mode), and `Context` has no other way to send. Every new kind of outside change goes through its `send` method.
-- `Sent::Practice` does not count as sent: what waited stays stored and goes out later. If practice mode is turned on while the bot runs, a request already on its way still goes out.
+- In practice mode, senders return `Sent::Practice`, and `open_thread` and `officer_question` return no ID. That does not count as sent: what waited stays stored and goes out later. If practice mode is turned on while the bot runs, a request already on its way still goes out.
 - All mentions are turned off in every message.
 - A new message that answers an interaction in a server channel must be private, or `respond` refuses it.
 - `open_thread` and `post_once` can be tried again without posting twice.
@@ -59,7 +59,8 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 
 - The files are always complete: the bot starts and works with them alone. [Dashboard settings](configuration.md#change-settings-in-the-dashboard) win field by field, and go through the same checks.
 - If the dashboard is down, unclear, or back at revision 0, nothing changes.
-- After the start and each accepted or refused revision, the bot reports which settings it uses, as IDs only. Once a minute it reports its version, practice mode and which connections work, with no text, names or IDs.
+- After the start and each accepted or refused revision, the bot reports the settings in use and in the files, with the revision and the name of a refused field. It names roles, channels and people only by ID.
+- About once a minute it reports its version, when it started, practice mode and which connections work: no free text, and no names or IDs of people. While its keys are refused, it tries every 10 minutes.
 
 **Staying up**
 

@@ -26,10 +26,10 @@ docker compose logs --tail 100
 | `invalid settings:` and names | Fix each one in `bot.env` or `secrets/`. See [Configuration](../configuration.md). A secret's file must be readable by user 65532 |
 | `Discord refused the connection` | Check `discord_token`, and **Server Members Intent** in the Developer Portal. Then `docker compose restart` |
 | `the bot is not in the server` | Check `DISCORD_GUILD_ID`, and invite the bot |
-| `the database belongs to another server` | Go back to that server's ID, or start with a new database |
+| `the database belongs to another server` | Go back to that server's ID, or [start with a new database](#start-with-a-new-database) |
 | `officer notices are held back` | Fix who can see [the officer channel](../roles.md#the-officer-channel). `/roles-summary` names them |
 | `the saved settings from the dashboard cannot be used any more` | The bot is in practice mode. Fix `bot.env`, or save the settings in the dashboard again |
-| `no dashboard is set up` | The bot is in practice mode. Set up the roles feature again, or start with a new database |
+| `no dashboard is set up` | The bot is in practice mode. Set up the roles feature again, or [start with a new database](#start-with-a-new-database) |
 | `the database does not work: its file is damaged` | [Repair it](#a-damaged-database) |
 | `the database does not work: the disk is full`, or cannot be read or written | Make room, or check the SD card. The bot recovers by itself |
 
@@ -88,11 +88,12 @@ You need a root shell (`sudo -i`), and `sqlite3` for the repair (`sudo apt insta
 
 ### Start with a new database
 
-Do this if the repair fails:
+Do this if the repair fails. If you come here for another reason, first [move the old files away](#move-the-damaged-files-away).
 
 1. Stop the bot if it runs, and check that practice mode is still on in the dashboard. In the root shell, delete the new `bot.sqlite3*` files in the volume if there are any.
-2. Start the bot with `docker compose up --detach`. Check the roles in the settings, and once everything looks right, turn practice mode off in both places.
-3. Delete `/root/damaged`.
+2. **Before you start the bot, delete its old messages with buttons in the officer channel.** With another database, those buttons are not safe to press. Settle by hand the requests that are still open, then delete the messages.
+3. Start the bot with `docker compose up --detach`. Check the roles in the settings, and once everything looks right, turn practice mode off in both places.
+4. Delete `/root/damaged`.
 
 Roles in Discord stay as they are, and the bot reads its settings from the dashboard again. This is lost:
 
@@ -100,9 +101,9 @@ Roles in Discord stay as they are, and the bot reads its settings from the dashb
 - **Which roles the bot gave.** It does not suggest taking those away again.
 - **Who was invited, and who wants no messages.** Nobody who is in the server at the new start is invited. Someone who left before and comes back gets an invitation, **even if they had declined**.
 - **Reminders** that people asked for, codes that were just sent, and roles that the bot still owed someone.
-- **Open requests to officers.** The buttons on the old messages no longer work, so deal with those requests by hand.
+- **Open requests to officers.**
 - **Which roles were once used for officers or given out.** The bot can no longer refuse to mix them up.
 
 ### Use an older copy
 
-The same goes for a database that you copied earlier and put back. An older copy can turn practice mode off, whatever `bot.env` says, so do step 1 of [Move the damaged files away](#move-the-damaged-files-away) before you start the bot. The bot no longer recognises roles that it used after the copy. Repeat every deletion since then with `/roles-forget`.
+The same goes for a database that you copied earlier and put back. An older copy can turn practice mode off, whatever `bot.env` says, so do step 1 of [Move the damaged files away](#move-the-damaged-files-away) before you start the bot. Also delete the bot's old messages with buttons in the officer channel first, as [above](#start-with-a-new-database). The bot no longer recognises roles that it used after the copy. Repeat every deletion since then with `/roles-forget`.

@@ -37,7 +37,7 @@ Notices name people, so they go out only while the bot knows that the channel is
 
 ## Delete a person's data
 
-1. If they are still on the Launchpad list, remove them there first. Otherwise the bot gives the role back within minutes and stores that.
+1. If they are still on the Launchpad list, remove them there first. Otherwise, if they do not have the role, the bot gives it to them within minutes and stores that.
 2. Run `/roles-forget`, with the person or, if they left, their Discord ID. Press **Delete**. This cannot be undone.
 3. If they should no longer have the Member role or a Launchpad role, take it away in Discord. The bot does not ask about it again, and another account can then use their membership.
 4. Delete by hand what the bot's answer lists.

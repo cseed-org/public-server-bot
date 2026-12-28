@@ -85,7 +85,7 @@ Tell the owners and officers first. Then these go out:
 - **An invitation to everyone who joined since the bot's first start** and has no Member role, one person every 20 seconds. The bot looks at each of them again first. People who were in the server before the first start get none.
 - **Reminders** that people asked for and that are due.
 - **Launchpad roles** for everyone on the list without theirs, within about 10 minutes.
-- **Requests for help** that people made meanwhile, to the officers, at most 5 a minute.
+- **Requests for help** that people made meanwhile, to the officers, up to 5 at a time.
 - **The Discord ID and username of everyone who has verified**, to the website, if `VERIFICATION_LINK_TOKEN_FILE` is set.
 - **Answers to @mentions**, if channels are set.
 
@@ -101,4 +101,4 @@ This needs the roles feature, and a dashboard token with the scope `bot:settings
 - A field that is left empty takes the value from `bot.env`. So with `PRACTICE_MODE=false` there, going back to the setup's values also ends practice mode.
 - After a change of the officer channel, the bot no longer watches the old one and does not post its open requests again. Deal with them first.
 - A role that the bot gave out can never become the officer role or see the officer channel, and a role that made officers can never be given out. Such a role stays blocked: create a new one. The bot cannot recognise a role that many people have for another reason, so **check who has a role before you make it the officer role**.
-- If you take the roles feature out of `bot.env` afterwards, or the saved settings no longer fit the files, the bot stays in practice mode and unhealthy.
+- If the saved settings no longer fit the files, the bot stays in practice mode and unhealthy. The same goes if you take the roles feature out of `bot.env` while the dashboard's settings change something. **If they change nothing, `bot.env` alone counts**, and the bot is live if that says so.
