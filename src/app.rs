@@ -6,7 +6,6 @@ use crate::{
     features::{Context, Feature, Registry},
     health,
     officer_channel::OfficerChannel,
-    old_bot,
     outbound::{self, NotSetUp, Outbound, Senders},
     settings::{self, Files, Follower},
     store::Store,
@@ -15,7 +14,6 @@ use futures_util::future::Either;
 use std::{
     io::{self, Write as _},
     panic,
-    path::Path,
     process::ExitCode,
     sync::Arc,
     time::Duration,
@@ -57,20 +55,17 @@ pub(crate) fn hide_panic_text() {
 #[allow(clippy::print_stderr)] // Logging starts only once the settings are known.
 pub async fn main(arguments: &[String], files: Files) -> ExitCode {
     hide_panic_text();
-    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    match arguments[..] {
+    match arguments {
         [] => {}
-        ["healthcheck"] => {
+        [command] if command == "healthcheck" => {
             return if health::is_healthy(&config::health_file(&*files)) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             };
         }
-        ["import-old-bot", old] => return import(old, false, &files),
-        ["import-old-bot", old, "--save"] => return import(old, true, &files),
         _ => {
-            eprintln!("usage: bot [healthcheck | import-old-bot <file> [--save]]");
+            eprintln!("usage: bot [healthcheck]");
             return ExitCode::from(2);
         }
     }
@@ -84,20 +79,6 @@ pub async fn main(arguments: &[String], files: Files) -> ExitCode {
     // Fails only when logging already runs, as in tests.
     let _ = tracing::subscriber::set_global_default(logging(config.log_level, std::io::stderr));
     run(config, registry, files, vec![], shutdown()).await
-}
-
-#[allow(clippy::print_stderr, clippy::print_stdout)] // An operator runs this by hand.
-fn import(old: &str, save: bool, files: &Files) -> ExitCode {
-    match old_bot::import(Path::new(old), &config::database_file(&**files), save) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("Nothing was imported: {error}.");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 /// Runs the bot until `shutdown` resolves or it has to stop. It also stops when the dashboard has

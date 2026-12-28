@@ -3040,7 +3040,7 @@ struct SmallDisk(tempfile::TempDir);
 impl SmallDisk {
     fn new() -> Self {
         let place = std::env::var_os("SMALL_DISK");
-        let place = place.expect("SMALL_DISK must name a small file system: see docs/testing.md");
+        let place = place.expect("SMALL_DISK must name a small file system: see docs/development.md");
         Self(tempfile::tempdir_in(place).unwrap())
     }
 
@@ -3090,7 +3090,7 @@ impl RoleChanges for SmallDisk {
 }
 
 #[tokio::test]
-#[ignore = "needs SMALL_DISK, see docs/testing.md"]
+#[ignore = "needs SMALL_DISK, see docs/development.md"]
 async fn a_full_disk_is_never_taken_for_success() {
     let disk = Arc::new(SmallDisk::new());
     let mut rig = Rig::new(builders([])).await;
