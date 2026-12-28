@@ -26,6 +26,8 @@ const SHARE: usize = 16;
 const REFUSALS: usize = 16;
 /// Discord takes no first response after this.
 const RESPONSE_LIMIT: Duration = Duration::from_secs(3);
+/// Refusals are logged at most this often, so that they cannot push older lines out of the log.
+const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Ends a handler that hangs, so it cannot hold its place forever.
 const HANDLER_LIMIT: Duration = Duration::from_secs(120);
 /// When the bot stops, how long running handlers get to finish, and after them the features. Both
@@ -49,6 +51,8 @@ struct Places {
     /// The people who have handlers running.
     shares: HashMap<Option<Id<UserMarker>>, Arc<Semaphore>>,
     refusals: Arc<Semaphore>,
+    /// When a refusal was last logged.
+    logged: Option<Instant>,
 }
 
 impl Places {
@@ -57,6 +61,7 @@ impl Places {
             all: Arc::new(Semaphore::new(INTERACTIONS)),
             shares: HashMap::new(),
             refusals: Arc::new(Semaphore::new(REFUSALS)),
+            logged: None,
         }
     }
 
@@ -73,18 +78,21 @@ impl Places {
 
     /// Tells the person to try again later. `None` if too many are being told already.
     fn refuse(
-        &self,
+        &mut self,
         press: Arc<Interaction>,
         context: Arc<Context>,
     ) -> Option<impl Future<Output = ()> + use<>> {
+        if self.logged.is_none_or(|at| at.elapsed() >= LOG_EVERY) {
+            self.logged = Some(Instant::now());
+            tracing::warn!("too many interactions are running; new ones are being refused");
+        }
         let turn = self.refusals.clone().try_acquire_owned().ok()?;
         Some(async move {
             let _turn = turn;
             let answer = roles::private_text(roles::FAILED);
             let answered = context.interactions.respond(&press, &answer);
-            if !matches!(time::timeout(RESPONSE_LIMIT, answered).await, Ok(Ok(()))) {
-                tracing::warn!("a refused interaction could not be answered");
-            }
+            // If this fails, Discord itself tells the person that the press failed.
+            let _ = time::timeout(RESPONSE_LIMIT, answered).await;
         })
     }
 }
@@ -176,7 +184,6 @@ async fn work(
         for feature in receivers(&incoming, &features) {
             let place = if let Incoming::Interaction(press) = &incoming {
                 let Some(place) = interactions.take(press.author_id()) else {
-                    tracing::warn!("too many interactions are running; one was refused");
                     if let Some(answer) = interactions.refuse(press.clone(), context.clone()) {
                         running.spawn(answer);
                     }
@@ -231,4 +238,30 @@ fn receivers<'a>(
         tracing::warn!("an interaction belongs to no feature");
     }
     receiver.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Fakes, Logs, payloads::button};
+    use tracing::Level;
+
+    #[tokio::test(start_paused = true)]
+    async fn refusals_are_logged_once_a_minute() {
+        let (logs, _guard) = Logs::collect(Level::WARN);
+        let context = Arc::new(Fakes::new().context);
+        let press = Arc::new(button("one:press", true));
+        let mut places = Places::new();
+        let mut refuse = |times| {
+            for _ in 0..times {
+                drop(places.refuse(press.clone(), context.clone()));
+            }
+            logs.text().matches("are being refused").count()
+        };
+        assert_eq!(refuse(20), 1);
+        time::advance(LOG_EVERY - Duration::from_secs(1)).await;
+        assert_eq!(refuse(20), 1);
+        time::advance(Duration::from_secs(1)).await;
+        assert_eq!(refuse(20), 2);
+    }
 }
