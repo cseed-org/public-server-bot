@@ -38,7 +38,7 @@ The buttons show questions that share rare words with it, and can miss.
 
 ## People at risk
 
-If a message has a word or phrase that can mean self-harm, danger or harassment (`src/features/mentions/safety.rs`), the bot offers only "I don't feel safe". Someone over a limit still gets this, up to 5 times an hour. The list has a few phrases in Spanish, Chinese, Vietnamese and Korean: someone who speaks the language should check those not marked as from official pages.
+If a message has a word or phrase that can mean self-harm, danger or harassment (`src/features/mentions/safety.rs`), the bot offers only "I don't feel safe". This also works over a limit or when the database fails, up to 5 times an hour for messages and 5 for the button. The list has a few phrases in Spanish, Chinese, Vietnamese and Korean: someone who speaks the language should check those not marked as from official pages.
 
 **The list cannot notice everyone. Officers should still read the channel.** What it noticed of test messages:
 
