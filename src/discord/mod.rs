@@ -2,6 +2,7 @@
 
 mod dispatch;
 mod identify;
+mod permissions;
 #[cfg(test)]
 pub(crate) use identify::LONGEST_WAIT as LONGEST_SIGN_IN_WAIT;
 pub mod rest;

@@ -45,7 +45,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 
 **Roles**
 
-- The bot gives a role only if it is below its own and all its permissions are on the list of harmless ones in `src/discord/rest.rs`.
+- The bot gives a role only if it is below its own and all its permissions are on the list of harmless ones in `src/discord/permissions.rs`.
 - Check the member again just before a change. `role_log` records it before and after.
 
 **Settings**
