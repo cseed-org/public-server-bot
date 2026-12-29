@@ -8,6 +8,8 @@ The bot's database holds no names, no email addresses and no messages. Every row
 
 **Until deletion** means until 30 days after you leave the server, or until officers delete it. After 30 days, the bot normally takes up to a day more to delete, or longer if it or that part of it was off.
 
+The bot normally deletes verification data up to about 6 hours after its 30 days are over.
+
 | What | Why | For how long |
 | --- | --- | --- |
 | How far your invitation to verify got. This covers everyone in the server, and everyone whom the older bot had met, even if they have left | To invite new people once | Until deletion. A bare list of the IDs that the bot has met stays even then |
@@ -49,7 +51,7 @@ The bot answers only in channels that the officer dashboard's owners or whoever 
 
 - **What you write:** The bot itself compares it with a fixed list of questions, and with words that can mean danger. It uses no AI, sends the text to nobody, and does not store or log it.
 - **The answer is public.** It is in a public thread on your message, in the thread where you asked, or, if the bot cannot start a thread, in the channel. Everyone who can see the channel can read both, also if they are about your safety. Only you see what a button under the answer shows.
-- **If you may be in danger**, the bot shows you where to get help. It does not store or log that, or tell officers. If you ask too often, it still does this up to 5 times an hour. To count that, it remembers your Discord ID for at most two hours, only while it runs and never in the database. The bot does not notice every such message.
+- **If you may be in danger**, the bot shows you where to get help. It does not store or log that, or tell officers. If you ask too often, or the bot's database fails, it still does this up to 5 times an hour, and answers the help button as often. To count that, it remembers your Discord ID for at most two hours, only while it runs and never in the database. The bot does not notice every such message.
 - **Earlier messages:** The bot does not read them unless whoever runs it turns on the setting `MENTIONS_READ_EARLIER`, which is off by default. Then, if your question does not say which program you mean, the bot asks Discord for up to 10 earlier messages there, including other people's. It uses at most two, from the last 10 minutes, only to find a program's name. It does not store or log them.
 
 ## Who else gets some of it

@@ -19,6 +19,8 @@ const BOT_ROLE: u64 = 805;
 const NEW_BUILDER: u64 = 10_000_000_000_000_001;
 const NEW_MENTOR: u64 = 10_000_000_000_000_003;
 const POWERFUL: u64 = 10_000_000_000_000_002;
+const NEW_OFFICER: u64 = 10_000_000_000_000_004;
+const NEW_CHANNEL: u64 = 10_000_000_000_000_005;
 const VIEW: u64 = 1 << 10;
 const SEND: u64 = 1 << 11;
 
@@ -39,6 +41,7 @@ fn discord() -> Vec<Route> {
         OFFICER_ROLE,
         NEW_BUILDER,
         NEW_MENTOR,
+        NEW_OFFICER,
     ];
     roles.extend(harmless.map(|id| role(id, 0)));
     let overwrites = [
@@ -181,6 +184,34 @@ async fn a_refused_save_is_told_once_and_a_good_one_follows() {
     app.restarts_itself().await;
     assert!(app.logs().contains("practice_mode=true"));
     app.stop().await;
+    app.assert_private(&[]);
+}
+
+/// Whoever watches the old channel would otherwise not learn that notices moved away.
+#[tokio::test]
+async fn a_move_of_the_officer_channel_is_told_in_the_old_one() {
+    let dashboard = dashboard().await;
+    let mut setup = setup(&dashboard);
+    let new = [
+        overwrite(GUILD, 0, VIEW),
+        overwrite(NEW_OFFICER, VIEW, 0),
+        overwrite(BOT_ROLE, VIEW, 0),
+    ];
+    let line = "GET /api/v10/channels/10000000000000005";
+    setup.discord.push((line, 200, channel(NEW_CHANNEL, &new)));
+    let mut app = TestApp::start(setup).await;
+    let (officer, moved) = (NEW_OFFICER.to_string(), NEW_CHANNEL.to_string());
+    let new = json!({"officerRoleId": officer, "officerChannelId": moved});
+    save(&dashboard, 1, new);
+    app.restarts_itself().await;
+    asked_again(&dashboard).await;
+    app.stop().await;
+    let mut posted = app.discord.matching("POST /api/v10/channels/");
+    posted.retain(|sent| sent.body.contains("**Settings changed**"));
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].line, channel_line());
+    let expected = format!("<@&{OFFICER_ROLE}> → <@&{officer}>");
+    assert!(posted[0].body.contains(&expected), "{posted:?}");
     app.assert_private(&[]);
 }
 

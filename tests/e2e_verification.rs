@@ -4,6 +4,7 @@ use public_server_bot::testing::{
     BOT, PERSON,
     app::{Setup, TellsWhenStopping, TestApp, channel_line, dm_line},
     http::{FakeHttp, Request},
+    local,
     payloads::{button_json, command_json, form_json, member_json, role, user},
     until, within,
 };
@@ -434,7 +435,7 @@ async fn a_request_that_is_under_way_ends_before_the_bot_stops() {
     setup.features = vec![Arc::new(TellsWhenStopping(stopping.clone()))];
     // The website answers only once the bot is stopping.
     tokio::spawn(async move {
-        let (mut stream, _) = website.accept().await.unwrap();
+        let mut stream = local::accept(&website).await;
         stream.read_u8().await.unwrap();
         asked.send(()).unwrap();
         stopping.notified().await;

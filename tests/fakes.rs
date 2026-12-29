@@ -9,11 +9,17 @@ use public_server_bot::{
     },
     testing::{
         Effect, Fakes,
+        gateway::FakeGateway,
         http::{self, FakeHttp},
         payloads::{button, command, form, member},
+        within,
     },
 };
 use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+};
 use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::Id,
@@ -124,4 +130,60 @@ async fn the_http_server_records_requests() {
             .headers
             .contains("user-agent: public-server-bot/")
     );
+}
+
+async fn connect(address: &str, text: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(text.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Looks at the port as other programs do. Two connections stay open: one that sent nothing, and
+/// one that sent only the start of its request.
+async fn look_at(address: &str) -> [TcpStream; 2] {
+    let port = address.rsplit_once(':').unwrap().1;
+    let look = format!("HEAD / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+    drop(connect(address, "").await);
+    drop(connect(address, &look).await);
+    [
+        connect(address, "").await,
+        connect(address, "HEAD / HTTP/1.1\r\nHost: loc").await,
+    ]
+}
+
+#[tokio::test]
+async fn the_http_server_ignores_other_programs() {
+    let server = FakeHttp::start(vec![]).await;
+    let [_idle, mut partial] = look_at(&server.host).await;
+    let wrong = format!("HEAD / HTTP/1.1\r\nHost: {}\r\n\r\n", server.host);
+    let mut wrong = connect(&server.host, &wrong).await;
+    within(wrong.read_to_end(&mut Vec::new())).await.unwrap();
+    partial.write_all(b"alhost:1\r\n\r\n").await.unwrap();
+    let mut answer = Vec::new();
+    within(partial.read_to_end(&mut answer)).await.unwrap();
+    assert!(answer.is_empty());
+    let requests = server.requests();
+    let lines: Vec<_> = requests.iter().map(|request| &request.line).collect();
+    assert_eq!(lines, ["HEAD /"]);
+}
+
+#[tokio::test]
+#[should_panic(expected = "MissingConnectionUpgradeHeader")]
+async fn the_gateway_ignores_other_programs_but_no_wrong_request() {
+    let server = FakeGateway::start().await;
+    let address = server.url.strip_prefix("ws://").unwrap();
+    let _open = look_at(address).await;
+    let wrong = format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    let _wrong = connect(address, &wrong).await;
+    server.accept().await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a wrong request: HEAD /")]
+async fn the_gateway_refuses_the_same_request_from_the_bot() {
+    let server = FakeGateway::start().await;
+    let address = server.url.strip_prefix("ws://").unwrap();
+    let wrong = format!("HEAD / HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    let _wrong = connect(address, &wrong).await;
+    server.accept().await;
 }

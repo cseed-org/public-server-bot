@@ -9,12 +9,13 @@ use super::{
     messages,
     officers::Action,
     review::{sharp_drop, too_many},
-    state::{self, Decision, Kind, LogEntry},
+    state::{self, Decision, Kind, LogEntry, Press},
     *,
 };
 use crate::{
     clock::Clock as _,
     config::ConfigError,
+    features::parse_custom_id,
     officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
         AccountList, Existing, InteractionReplies, Linked, Mail, MailSender, MemberLookup,
@@ -125,10 +126,42 @@ impl Rig {
             .remove(&Id::new(id));
     }
 
+    /// A decision is pressed on the message about its request, unless the test chose another one.
     async fn press(&self, interaction: &Interaction) -> Result<(), Failure> {
-        self.roles
-            .interaction(interaction, &self.fakes.context)
-            .await
+        let mut press = interaction.clone();
+        let action = parse_custom_id(&press).and_then(|(_, action)| Action::parse(action));
+        if let Some(Action::Decide(request, _)) = action
+            && let Some(message) = &mut press.message
+            && message.id == Id::new(500)
+            && let Some(shown) = self.shown(request).await
+        {
+            message.id = shown;
+        }
+        self.roles.interaction(&press, &self.fakes.context).await
+    }
+
+    /// The message that the bot recorded for a request.
+    async fn shown(&self, request: i64) -> Option<Id<MessageMarker>> {
+        let query = "SELECT max(message_id) FROM roles_requests WHERE id = ?1";
+        let shown: Option<i64> = self
+            .sql(move |db| db.query_row(query, [request], |row| row.get(0)))
+            .await;
+        shown.map(|id| Id::new(id.cast_unsigned()))
+    }
+
+    /// The buttons of the questions about a list, each once, oldest first.
+    fn questions(&self, list: &str) -> Vec<String> {
+        let mut asked: Vec<_> = self.notices().iter().flat_map(buttons).collect();
+        asked.retain(|button| button.starts_with(&format!("roles:accept:{list}:")));
+        asked.dedup();
+        asked
+    }
+
+    /// An officer confirms a list, with the button of its first, second or later question.
+    async fn accept(&self, list: &str, question: usize) -> Result<(), Failure> {
+        let button = &self.questions(list)[question - 1];
+        let action = button.strip_prefix("roles:").unwrap();
+        self.press(&officer(action)).await
     }
 
     /// Links a person to a membership, as verification does.
@@ -495,7 +528,7 @@ async fn an_error_or_an_empty_list_reviews_nobody() {
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("The Launchpad list"), "{}", alert.text);
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
 
     let rig = rig.restart(500, json!({})).await;
     rig.next_day().await;
@@ -529,11 +562,12 @@ async fn a_much_shorter_list_needs_an_officers_word() {
     rig.next_day().await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
 
     assert!(alert.text.contains("up for review: 6"), "{}", alert.text);
 
-    let accept = "accept:launchpad:1";
+    let accept = buttons(&alert).remove(0);
+    let accept = accept.strip_prefix("roles:").unwrap();
     rig.press(&press_by(PERSON, &[], accept)).await.unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -610,7 +644,7 @@ async fn a_broken_membership_list_reviews_nobody() {
     rig.lapse("m-1");
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert_eq!(buttons(&alert), rig.questions("members"));
     // Many linked people are gone from a list of the usual length.
     for id in 1..=8 {
         rig.lapse(&format!("m-{id}"));
@@ -620,11 +654,11 @@ async fn a_broken_membership_list_reviews_nobody() {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 
     assert_eq!(rig.requests().await, [""; 0]);
     assert_eq!(rig.changes(), []);
-    rig.press(&officer("accept:members:2")).await.unwrap();
+    rig.accept("members", 2).await.unwrap();
     rig.tick().await;
     assert_eq!(rig.requests().await.len(), 8);
 }
@@ -776,20 +810,123 @@ async fn a_decision_cut_short_can_be_made_again() {
     let store = rig.fakes.context.store.clone();
     let claim = async |officer| {
         let now = rig.fakes.clock.now();
-        state::claim(&store, 1, Id::new(officer), now)
+        let shown = rig.shown(1).await;
+        state::claim(&store, 1, shown, Id::new(officer), now)
             .await
             .unwrap()
     };
-    assert!(claim(OFFICER).await.is_some());
+    assert!(matches!(claim(OFFICER).await, Press::Claimed(_)));
     // The bot stops here and starts again.
-    assert_eq!(claim(SECOND_OFFICER).await, None);
+    assert_eq!(claim(SECOND_OFFICER).await, Press::Settled);
     rig.fakes.clock.advance(5 * 60);
-    assert!(claim(SECOND_OFFICER).await.is_some());
+    assert!(matches!(claim(SECOND_OFFICER).await, Press::Claimed(_)));
     // A request that is settled cannot be claimed, however old it is.
     let now = rig.fakes.clock.now();
     state::finish(&store, 1, Decision::No, now).await.unwrap();
     rig.fakes.clock.advance(DAY);
-    assert_eq!(claim(OFFICER).await, None);
+    assert_eq!(claim(OFFICER).await, Press::Settled);
+}
+
+#[tokio::test]
+async fn approving_in_practice_mode_changes_nothing_and_keeps_the_request() {
+    let rig = waiting_help().await;
+    rig.fakes.context.outbound.practice_from_now_on();
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert!(rig.last_edit().text.contains("practice mode is on"));
+    assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+    assert_eq!(rig.changes(), []);
+}
+
+/// The database was replaced, so request 1 is about someone else than the old message with that
+/// number.
+#[tokio::test]
+async fn an_old_button_does_not_decide_a_new_request() {
+    for practice_mode in [false, true] {
+        let rig = Rig::with(Fakes::with_practice_mode(practice_mode), 200, builders([])).await;
+        rig.join(PERSON, &[]);
+        rig.press(&press_by(PERSON, &[], "help:asked"))
+            .await
+            .unwrap();
+        assert_eq!(rig.shown(1).await.is_none(), practice_mode);
+        for action in ["yes:1", "no:1"] {
+            let mut press = officer(action);
+            press.message.as_mut().unwrap().id = Id::new(12345);
+            rig.press(&press).await.unwrap();
+            let (_, text, private) = rig.last_response();
+            assert!(private && text.contains("Nothing was decided"), "{text}");
+            assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+        }
+        assert_eq!(rig.changes(), []);
+    }
+}
+
+#[tokio::test]
+async fn a_request_is_decided_only_once_its_message_is_recorded() {
+    let mut rig = Rig::new(builders([])).await;
+    rig.join(PERSON, &[]);
+    let quirks = quirks(&mut rig, Fault::AnswerLost);
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
+    // Officers see the message, but the bot does not know which one it is.
+    let (_, posted) = *quirks.nonces.lock().unwrap().values().next().unwrap();
+    let mut press = officer("no:1");
+    press.message.as_mut().unwrap().id = posted;
+    rig.press(&press).await.unwrap();
+    assert!(rig.last_response().1.contains("try again later"));
+    assert_eq!(rig.requests().await, [format!("help {PERSON} open")]);
+    // The next try learns that, and posts no second message.
+    quirks.set(Fault::None);
+    rig.minutes(1).await;
+    rig.press(&press).await.unwrap();
+    assert_eq!(rig.requests().await, [format!("help {PERSON} no")]);
+    assert_eq!(rig.notices_with("Help request 1"), 1);
+}
+
+#[tokio::test]
+async fn an_old_button_does_not_confirm_a_list_in_a_new_database() {
+    // Both ask at the same time, about different people.
+    let asked = async |left| {
+        let rig = Rig::new(builders(1..=10)).await;
+        rig.give(1..=10, BUILDER).await;
+        rig.list(builders(1..=left));
+        rig.next_day().await;
+        rig
+    };
+    let old = asked(4).await.questions("launchpad").remove(0);
+    let rig = asked(3).await;
+    let old = officer(old.strip_prefix("roles:").unwrap());
+    rig.press(&old).await.unwrap();
+    assert!(rig.last_response().1.contains("has changed since"));
+    rig.tick().await;
+    assert_eq!(rig.requests().await, [""; 0]);
+    rig.accept("launchpad", 1).await.unwrap();
+    rig.tick().await;
+    assert_eq!(rig.requests().await.len(), 7);
+}
+
+#[tokio::test]
+async fn a_role_that_is_no_longer_in_the_settings_is_not_changed() {
+    let mut rig = waiting_help().await;
+    rig.roles.settings.member = Id::new(810);
+    rig.press(&officer("yes:1")).await.unwrap();
+    assert_eq!(rig.changes(), []);
+    assert_eq!(rig.requests().await, [format!("help {PERSON} closed")]);
+    let text = rig.last_edit().text;
+    assert!(text.contains("Ask them to request help again"), "{text}");
+    // They can, and then get the new one.
+    rig.press(&press_by(PERSON, &[], "help:asked"))
+        .await
+        .unwrap();
+    rig.press(&officer("yes:2")).await.unwrap();
+    assert_eq!(rig.changes(), [(PERSON, 810, RoleAction::Add)]);
+
+    let mut rig = reviewed_builder().await;
+    rig.roles.settings.builder = Id::new(810);
+    rig.press(&officer("yes:1")).await.unwrap();
+    let text = rig.last_edit().text;
+    assert!(text.contains("no longer include this role"), "{text}");
+    assert_eq!(rig.changes().len(), 2, "nothing was removed");
 }
 
 // Asking for help.
@@ -875,9 +1012,9 @@ async fn a_request_waits_until_officers_can_be_told() {
     assert!(text.contains(&expected), "{text}");
     assert!(text.contains("Help requests: 1"), "{text}");
 
-    // Approving during practice changes nothing and keeps the request.
+    // Officers were not shown the request, so no button decides it.
     rig.press(&officer("yes:1")).await.unwrap();
-    assert!(rig.last_edit().text.contains("practice mode is on"));
+    assert!(rig.last_response().1.contains("no record of this message"));
 
     // Practice mode ends, with the same database.
     let live = Fakes::new();
@@ -923,6 +1060,8 @@ async fn an_officer_can_delete_a_person_from_every_table() {
         .await
         .unwrap();
     let answer = rig.last_edit().text;
+    let names_officer = "requests they decided can still name them";
+    assert!(!answer.contains(names_officer), "{answer}");
     for expected in [
         "Deleted 5 stored records",
         "limits, such as failed codes, start again",
@@ -961,6 +1100,8 @@ async fn an_officer_can_delete_a_person_from_every_table() {
     rig.press(&officer(&format!("forget:{OFFICER}")))
         .await
         .unwrap();
+    let answer = rig.last_edit().text;
+    assert!(answer.contains(names_officer), "{answer}");
     let officers: i64 = rig
         .sql(|db| {
             db.query_row("SELECT count(officer_id) FROM roles_requests", [], |row| {
@@ -1149,10 +1290,9 @@ async fn deletion_during_a_decision_or_a_posting_leaves_no_name_behind() {
     let rig = waiting_help().await;
     let store = &rig.fakes.context.store;
     let now = rig.fakes.clock.now();
-    state::claim(store, 1, Id::new(OFFICER), now)
-        .await
-        .unwrap()
-        .unwrap();
+    let shown = rig.shown(1).await;
+    let claimed = state::claim(store, 1, shown, Id::new(OFFICER), now).await;
+    assert!(matches!(claimed, Ok(Press::Claimed(_))));
     state::forget(store, Id::new(PERSON)).await.unwrap();
     assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
     assert_eq!(state::release(store, 1).await, Ok(false));
@@ -1610,6 +1750,7 @@ fn messages_fit_discords_limits() {
     let forgotten = state::Forgotten {
         rows: usize::MAX,
         unsure: vec![i64::MAX; 30],
+        decided: true,
         marker: true,
     };
     let forgotten = messages::forgotten(person, &forgotten, person.cast());
@@ -1692,15 +1833,16 @@ enum Fault {
     },
     /// Discord takes the press, but refuses the answer to it.
     AnswerRefused,
+    /// Writing "Denied" into a question takes a moment.
+    SlowDenial,
+    /// Changing a message to officers takes a moment.
+    SlowOfficerEdit,
     /// The database cannot save any more once a message is posted. Messages cannot be edited.
     FullAtPost,
 }
 
 const CANNOT_SAVE: &str = "PRAGMA query_only = 1";
-/// Every deletion of a person writes this.
-const CANNOT_DELETE: &str = "CREATE TRIGGER fails BEFORE INSERT ON roles_state
-    WHEN NEW.name = 'last-deleted-request' BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
-const REPAIR: &str = "PRAGMA query_only = 0; DROP TRIGGER IF EXISTS fails";
+const REPAIR: &str = "PRAGMA query_only = 0";
 /// Saving a decision finds no request, as if it was settled, and reading requests fails after that.
 const CANNOT_CHECK: &str = "ALTER TABLE roles_requests RENAME TO requests;
     CREATE TABLE broken (value INTEGER);
@@ -1840,6 +1982,12 @@ impl OfficerNotices for Quirks {
         if self.has(Fault::EditRefused) || self.has(Fault::FullAtPost) {
             return Box::pin(async { Err(SendError::Refused("synthetic")) });
         }
+        if self.has(Fault::SlowOfficerEdit) {
+            return Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                OfficerNotices::edit(&*self.world, notice, message).await
+            });
+        }
         OfficerNotices::edit(&*self.world, notice, message)
     }
 }
@@ -1881,6 +2029,12 @@ impl InteractionReplies for Quirks {
     ) -> Boxed<'a, Result<(), SendError>> {
         if self.has(Fault::AnswerRefused) {
             return Box::pin(async { Err(SendError::Refused("synthetic")) });
+        }
+        if self.has(Fault::SlowDenial) && message.text.contains("**Denied**") {
+            return Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                InteractionReplies::edit(&*self.world, to, message).await
+            });
         }
         InteractionReplies::edit(&*self.world, to, message)
     }
@@ -2040,7 +2194,7 @@ async fn one_kind_that_disappears_reviews_nobody() {
         rig.list(list(0));
         rig.next_day().await;
         assert_eq!(rig.requests().await, [""; 0]);
-        rig.press(&officer("accept:launchpad:1")).await.unwrap();
+        rig.accept("launchpad", 1).await.unwrap();
         rig.tick().await;
         assert_eq!(rig.requests().await.len() as u64, people);
     }
@@ -2132,7 +2286,7 @@ async fn one_answer_covers_everything_wrong_with_a_list() {
         rig.lapse(&format!("m-{id}"));
     }
     rig.next_day().await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 8);
     // The officer said yes to that list only.
@@ -2142,7 +2296,7 @@ async fn one_answer_covers_everything_wrong_with_a_list() {
     rig.next_day().await;
     assert_eq!(rig.requests().await.len(), 8);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 }
 
 #[tokio::test]
@@ -2156,7 +2310,7 @@ async fn an_old_confirmation_does_nothing() {
     // The button of the first alert is still there, and the list is broken again.
     rig.list(builders(1..=5));
     for _ in 0..2 {
-        rig.press(&officer("accept:launchpad:1")).await.unwrap();
+        rig.accept("launchpad", 1).await.unwrap();
         let (_, text, private) = rig.last_response();
         assert!(private && text.contains("has changed since"), "{text}");
         rig.minutes(1).await;
@@ -2164,14 +2318,14 @@ async fn an_old_confirmation_does_nothing() {
     }
     // The press made the bot ask about the list as it is now.
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
     // If the list got worse before the press, that is another question.
     rig.list(builders(1..=2));
-    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.accept("launchpad", 2).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:3"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[2..]);
 }
 
 #[tokio::test]
@@ -2182,10 +2336,10 @@ async fn an_answer_right_after_a_restart_counts() {
     rig.next_day().await;
     // The list gets worse, and the officer presses before the bot has looked at anything.
     let rig = rig.restart(200, builders(1..=3)).await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.tick().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
 }
 
 #[tokio::test]
@@ -2505,7 +2659,12 @@ async fn a_role_taken_by_an_officer_is_no_longer_the_bots() {
 
 #[tokio::test]
 async fn a_deletion_during_an_approval_leaves_nothing_behind() {
-    for (fault, changes) in [(Fault::DeletedAtResponse, 0), (Fault::DeletedAtFetch, 1)] {
+    // Only at the last point has Discord been asked to change the role.
+    for (fault, changes) in [
+        (Fault::DeletedAtResponse, 0),
+        (Fault::DeletedAtFetch, 0),
+        (Fault::DeletedAtChange, 1),
+    ] {
         let mut rig = waiting_help().await;
         quirks(&mut rig, fault);
         rig.press(&officer("yes:1")).await.unwrap();
@@ -2518,48 +2677,90 @@ async fn a_deletion_during_an_approval_leaves_nothing_behind() {
     }
 }
 
+/// The person comes back between the deletion and the end of the decision.
 #[tokio::test]
-async fn officers_are_told_if_a_deletion_during_a_decision_is_not_complete() {
-    for (decision, at_lookup, sql, stored_again) in [
-        ("yes:1", false, CANNOT_DELETE, false),
-        ("no:1", false, CANNOT_DELETE, false),
-        // The role changes after the deletion, and that is stored.
-        ("yes:1", true, CANNOT_DELETE, true),
-        // Not even the decision can be saved.
-        ("yes:1", true, CANNOT_SAVE, false),
-        ("no:1", false, CANNOT_SAVE, false),
-    ] {
+async fn a_late_decision_keeps_what_was_stored_after_a_deletion() {
+    for (decision, at_lookup) in [("no:1", false), ("yes:1", false), ("yes:1", true)] {
         let mut rig = waiting_help().await;
         let fault = Fault::Breaks {
             deleted: true,
             at_lookup,
-            sql,
+            sql: "INSERT INTO roles_requests (id, kind, discord_id, role_id, reason, created_at)
+                  VALUES (2, 'help', 400, 801, 'asked', 0);
+                  INSERT INTO members VALUES (400, 'm-new', 0)",
         };
         quirks(&mut rig, fault);
-        rig.sql(|db| db.execute("UPDATE roles_requests SET message_id = 500", []))
-            .await;
-        rig.press(&officer(decision)).await.unwrap_err();
-        let told = rig.last_edit();
-        let what = format!("{decision} {fault:?}: {}", told.text);
-        assert!(told.text.contains("for them again"), "{what}");
-        assert!(!told.text.contains(&PERSON.to_string()), "{what}");
-        let check = told.text.contains("check it in Discord");
-        assert_eq!(check, stored_again, "{what}");
-        assert!(told.components.is_empty(), "{what}");
-        assert_eq!(rig.rows_about(PERSON).await > 0, stored_again, "{what}");
-
-        // Nothing replaces that text later.
-        rig.sql(|db| db.execute_batch(REPAIR)).await;
-        rig.minutes(5).await;
-        assert_eq!(officer_edits(&rig), [], "{what}");
-        assert_eq!(rig.sql(count_redactions).await, 0, "{what}");
-
-        rig.press(&officer("forget:400")).await.unwrap();
-        assert_eq!(rig.rows_about(PERSON).await, 0, "{what}");
+        rig.press(&officer(decision)).await.unwrap();
+        let what = format!("{decision} {at_lookup}");
+        let new = [format!("help {PERSON} open")];
+        assert_eq!(rig.requests().await, new, "{what}");
+        assert_eq!(rig.rows_about(PERSON).await, 2, "{what}");
+        assert_eq!(rig.changes(), [], "{what}");
+        let text = rig.last_edit().text;
+        assert!(!text.contains(&PERSON.to_string()), "{what}: {text}");
     }
 }
 
-/// After a restart, the bot no longer knows that something may still be stored.
+/// Waits until the only request was denied.
+async fn denied(rig: &Rig) {
+    while rig.requests().await != [format!("help {PERSON} no")] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_edit_does_not_name_a_deleted_person_again() {
+    // The deletion comes while the edit is on its way.
+    let mut rig = waiting_help().await;
+    quirks(&mut rig, Fault::SlowDenial);
+    let (deny, forget) = (officer("no:1"), officer(&format!("forget:{PERSON}")));
+    let (pressed, forgotten) = tokio::join!(rig.press(&deny), async {
+        denied(&rig).await;
+        rig.press(&forget).await
+    });
+    pressed.unwrap();
+    forgotten.unwrap();
+    let effects = rig.fakes.world.effects();
+    let named = effects.iter().position(
+        |effect| matches!(effect, Effect::Edit(message) if message.text.contains("**Denied**")),
+    );
+    let taken_out = effects.iter().position(
+        |effect| matches!(effect, Effect::OfficerEdit(_, message) if *message == messages::taken_out(1)),
+    );
+    assert!(named.unwrap() < taken_out.unwrap(), "{effects:?}");
+
+    // It comes between the decision and its edit.
+    let rig = waiting_help().await;
+    let turn = rig.roles.edits.lock().await;
+    let (pressed, ()) = tokio::join!(rig.press(&deny), async {
+        denied(&rig).await;
+        let store = &rig.fakes.context.store;
+        state::forget(store, Id::new(PERSON)).await.unwrap();
+        drop(turn);
+    });
+    pressed.unwrap();
+    assert_eq!(rig.last_edit(), messages::redacted(1, false));
+    assert_eq!(rig.sql(count_redactions).await, 0);
+}
+
+#[tokio::test]
+async fn an_unsaved_decision_about_a_deleted_person_does_not_name_them() {
+    for (decision, at_lookup) in [("yes:1", true), ("no:1", false)] {
+        let mut rig = waiting_help().await;
+        let fault = Fault::Breaks {
+            deleted: true,
+            at_lookup,
+            sql: CANNOT_SAVE,
+        };
+        quirks(&mut rig, fault);
+        rig.press(&officer(decision)).await.unwrap_err();
+        assert_eq!(rig.last_edit(), messages::redacted(1, false), "{decision}");
+        assert_eq!(rig.changes(), [], "{decision}");
+        assert_eq!(rig.rows_about(PERSON).await, 0, "{decision}");
+    }
+}
+
+/// After a restart, the bot no longer knows whether the deletion was complete.
 #[tokio::test]
 async fn a_late_clean_up_does_not_say_that_everything_was_deleted() {
     let mut rig = waiting_help().await;
@@ -2578,22 +2779,120 @@ async fn a_late_clean_up_does_not_say_that_everything_was_deleted() {
     assert!(!text.contains("deleted"), "{text}");
 }
 
+/// The bot cannot read whether the person was deleted, so it may neither name them nor take the
+/// buttons off a request that may still be open.
 #[tokio::test]
-async fn officers_are_not_told_to_delete_someone_if_the_bot_cannot_check() {
-    let mut rig = waiting_help().await;
-    let fault = Fault::Breaks {
-        deleted: false,
-        at_lookup: false,
-        sql: CANNOT_CHECK,
-    };
-    quirks(&mut rig, fault);
-    rig.press(&officer("no:1")).await.unwrap_err();
-    assert_eq!(rig.last_edit(), messages::not_checked(1));
-    let text = messages::not_checked(1).text;
-    assert!(text.contains("could not check what happened to request 1"));
-    for advice in ["delete", "forget"] {
-        assert!(!text.contains(advice), "{text}");
+async fn a_message_stays_as_it_is_if_the_bot_cannot_check_the_request() {
+    const OFFLINE: &str = "ALTER TABLE roles_requests RENAME TO offline";
+    for (deleted, sql) in [(false, CANNOT_CHECK), (false, OFFLINE), (true, OFFLINE)] {
+        let mut rig = waiting_help().await;
+        let fault = Fault::Breaks {
+            deleted,
+            at_lookup: false,
+            sql,
+        };
+        quirks(&mut rig, fault);
+        rig.press(&officer("no:1")).await.unwrap_err();
+        assert_eq!(edits(&rig), [], "{deleted} {sql}");
     }
+
+    // An approval that failed is open again.
+    let rig = waiting_help().await;
+    rig.fakes.context.outbound.practice_from_now_on();
+    let turn = rig.roles.edits.lock().await;
+    let press = officer("yes:1");
+    let (pressed, ()) = tokio::join!(rig.press(&press), async {
+        while rig.sql(count_rehearsals).await == 0
+            || rig.requests().await != [format!("help {PERSON} open")]
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rig.sql(|db| db.execute_batch(OFFLINE)).await;
+        drop(turn);
+    });
+    pressed.unwrap_err();
+    assert_eq!(edits(&rig), []);
+    rig.sql(|db| db.execute_batch("ALTER TABLE offline RENAME TO roles_requests"))
+        .await;
+    rig.press(&officer("no:1")).await.unwrap();
+    assert_eq!(rig.requests().await, [format!("help {PERSON} no")]);
+}
+
+fn count_rehearsals(db: &mut rusqlite::Connection) -> rusqlite::Result<i64> {
+    let count = "SELECT count(*) FROM role_log WHERE status = 'practice'";
+    db.query_row(count, [], |row| row.get(0))
+}
+
+/// Everything written into the messages of presses, after the answer to the request for help.
+fn edits(rig: &Rig) -> Vec<Outgoing> {
+    let effects = rig.fakes.world.effects().into_iter();
+    effects
+        .filter_map(|effect| match effect {
+            Effect::Edit(message) => Some(message),
+            _ => None,
+        })
+        .skip(1)
+        .collect()
+}
+
+/// Notes messages that still name deleted people. The bot goes through them in this order.
+async fn note_redactions(rig: &Rig, messages: std::ops::RangeInclusive<i64>) {
+    rig.sql(move |db| {
+        messages.clone().try_for_each(|message| {
+            let note = "INSERT INTO roles_redactions VALUES (?1, ?2, 90)";
+            db.execute(note, [message, CHANNEL.cast_signed()])
+                .map(|_| ())
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_decision_does_not_wait_for_all_messages_about_deleted_people() {
+    let mut rig = waiting_help().await;
+    quirks(&mut rig, Fault::SlowOfficerEdit);
+    note_redactions(&rig, 1..=10).await;
+    let deny = officer("no:1");
+    let context = &rig.fakes.context;
+    let (cleaned, pressed) = tokio::join!(rig.roles.finish_deletions(context), async {
+        while officer_edits(&rig).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pressed = rig.press(&deny).await;
+        assert!(rig.last_edit().text.contains("**Denied**"));
+        assert!(officer_edits(&rig).len() < 10);
+        pressed
+    });
+    cleaned.unwrap();
+    pressed.unwrap();
+    assert_eq!(officer_edits(&rig).len(), 10);
+}
+
+#[tokio::test]
+async fn a_clean_up_does_not_replace_what_a_decision_wrote() {
+    let mut rig = waiting_help().await;
+    quirks(&mut rig, Fault::DeletedAtChange);
+    note_redactions(&rig, 1..=1).await;
+    let turn = rig.roles.edits.lock().await;
+    let approve = officer("yes:1");
+    let context = &rig.fakes.context;
+    let (pressed, cleaned) = tokio::join!(rig.press(&approve), async {
+        while rig.changes().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The decision waits for its turn first, then the clean-up, which has read its list.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (cleaned, ()) = tokio::join!(rig.roles.finish_deletions(context), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(turn);
+        });
+        cleaned
+    });
+    pressed.unwrap();
+    cleaned.unwrap();
+    assert_eq!(edits(&rig), [messages::redacted(1, true)]);
+    assert_eq!(officer_edits(&rig), [messages::taken_out(90)]);
+    assert_eq!(rig.sql(count_redactions).await, 0);
 }
 
 fn officer_edits(rig: &Rig) -> Vec<Outgoing> {
@@ -2617,7 +2916,9 @@ async fn a_decision_that_someone_else_settled_deletes_nothing() {
     rig.link(PERSON, "m-1", true).await;
     let store = &rig.fakes.context.store;
     let now = rig.fakes.clock.now();
-    state::claim(store, 1, Id::new(OFFICER), now).await.unwrap();
+    let shown = rig.shown(1).await;
+    let claimed = state::claim(store, 1, shown, Id::new(OFFICER), now).await;
+    assert!(matches!(claimed, Ok(Press::Claimed(_))));
     state::finish(store, 1, Decision::No, now).await.unwrap();
     assert_eq!(state::finish(store, 1, Decision::Yes, now).await, Ok(false));
     assert_eq!(state::exists(store, 1).await, Ok(true));
@@ -2657,8 +2958,8 @@ async fn a_finished_cohort_can_be_settled() {
     assert_eq!(rig.requests().await, [""; 0], "not without an officer");
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("It is empty"), "{}", alert.text);
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:1"]);
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 3);
     // The list is still empty, but an officer said that this is right.
@@ -2823,7 +3124,7 @@ async fn eight_missing() -> Rig {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert_eq!(buttons(&alert), rig.questions("members"));
     assert!(
         alert
             .text
@@ -2835,14 +3136,14 @@ async fn eight_missing() -> Rig {
 #[tokio::test]
 async fn a_confirmation_covers_only_the_people_it_was_about() {
     let rig = eight_missing().await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     // As many are missing, but others.
     rig.membership("m-8");
     rig.lapse("m-9");
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 }
 
 #[tokio::test]
@@ -2855,7 +3156,7 @@ async fn a_button_stays_good_while_the_same_people_are_missing() {
     }
     let rig = rig.restart(200, builders([])).await;
     rig.minutes(60).await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 8);
 
@@ -2864,7 +3165,7 @@ async fn a_button_stays_good_while_the_same_people_are_missing() {
     rig.membership("m-8");
     rig.lapse("m-9");
     rig.minutes(60).await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     assert!(rig.last_response().1.contains("has changed since"));
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -2876,15 +3177,14 @@ async fn a_confirmation_lasts_an_hour() {
     // The website is down for some minutes after the press.
     for (minutes, reviews) in [(30, 8), (59, 0), (90, 0)] {
         let rig = eight_missing().await;
-        rig.press(&officer("accept:members:1")).await.unwrap();
+        rig.accept("members", 1).await.unwrap();
         rig.fakes.world.fail_with(down);
         rig.minutes(minutes).await;
         rig.fakes.world.fail_with(None);
         rig.minutes(60).await;
         assert_eq!(rig.requests().await.len(), reviews, "after {minutes}");
-        let asked: Vec<_> = rig.notices().iter().flat_map(buttons).collect();
-        let again = asked.contains(&"roles:accept:members:2".to_owned());
-        assert_eq!(again, reviews == 0, "{asked:?}");
+        let asked = rig.questions("members");
+        assert_eq!(asked.len() > 1, reviews == 0, "{asked:?}");
     }
 }
 
@@ -2894,7 +3194,7 @@ async fn people_an_officer_confirmed_do_not_count_against_later_ones() {
     rig.give(1..=10, BUILDER).await;
     rig.list(builders(1..=4));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 6);
     // One more leaves while the six are undecided. That needs no second question.
@@ -2917,7 +3217,7 @@ async fn an_open_review_does_not_get_stuck_when_the_list_becomes_empty() {
     rig.next_day().await;
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes().len(), 2, "not before an officer confirms");
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes()[2..], [(1, BUILDER, RoleAction::Remove)]);
@@ -2935,7 +3235,7 @@ async fn a_yes_to_a_shorter_list_is_not_one_to_an_empty_list() {
     rig.give(1..=10, BUILDER).await;
     rig.list(builders(1..=4));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 6);
     rig.list(builders([]));
@@ -2957,7 +3257,7 @@ async fn a_much_shorter_membership_list_is_questioned_whoever_has_the_role() {
     }
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:1"]);
+    assert_eq!(buttons(&alert), rig.questions("members"));
 }
 
 #[tokio::test]
@@ -2967,18 +3267,18 @@ async fn an_empty_list_is_questioned_while_confirmed_reviews_are_open() {
     rig.join(1, &[]);
     rig.list(builders([1]));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, ["review 2 open", "review 3 open"]);
     // A fault, and nobody new is missing.
     rig.list(builders([]));
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:launchpad:2"]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes().len(), 3, "nobody loses a role");
     // If it is right, one yes is enough.
-    rig.press(&officer("accept:launchpad:2")).await.unwrap();
+    rig.accept("launchpad", 2).await.unwrap();
     rig.minutes(1).await;
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes()[3..], [(2, BUILDER, RoleAction::Remove)]);
@@ -2995,7 +3295,7 @@ async fn confirmed_empty_list() -> Rig {
     rig.give(1..=3, BUILDER).await;
     rig.list(builders([]));
     rig.next_day().await;
-    rig.press(&officer("accept:launchpad:1")).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 3);
     rig
@@ -3025,13 +3325,13 @@ async fn an_empty_list_is_not_trusted_after_the_list_was_back() {
 #[tokio::test]
 async fn a_confirmation_does_not_cover_a_shorter_list() {
     let rig = eight_missing().await;
-    rig.press(&officer("accept:members:1")).await.unwrap();
+    rig.accept("members", 1).await.unwrap();
     // The same people are missing, and one who never linked an account.
     rig.lapse("m-100");
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), ["roles:accept:members:2"]);
+    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
 }
 
 /// Says that the officer channel is private, or why not.
@@ -3162,14 +3462,14 @@ async fn a_full_disk_is_never_taken_for_success() {
         total: 1,
         missing: vec![],
     };
-    let list = state::question_list(&store, List::Launchpad, shape, now).await;
-    assert_eq!(list.unwrap(), Some(1));
+    let question = state::question_list(&store, List::Launchpad, shape, now).await;
+    let question = question.unwrap().unwrap();
 
     // Without room for the next change.
     state::clear_log(&store).await;
     disk.fill();
     state::next_unposted(&store, now).await.unwrap_err();
-    for action in ["yes:1", "no:1", "accept:launchpad:1"] {
+    for action in ["yes:1", "no:1", &format!("accept:launchpad:{question}")] {
         rig.press(&officer(action)).await.unwrap_err();
         let (_, text, private) = rig.last_response();
         assert_eq!((text.as_str(), private), (messages::FAILED, true));
@@ -3687,8 +3987,8 @@ async fn a_deletion_during_a_role_change_leaves_nothing_behind() {
             assert_eq!(sent, Ok(Some(Sent::Yes)));
         } else {
             let mut touched = false;
-            let sent = outbound.try_role_change(change, &mut touched).await;
-            assert_eq!((sent, touched), (Ok(Sent::Yes), true));
+            let sent = outbound.try_role_change(change, |_| Ok(true), &mut touched);
+            assert_eq!((sent.await, touched), (Ok(Some(Sent::Yes)), true));
         }
         let entries = "SELECT group_concat(discord_id || ' ' || status) FROM role_log";
         let entries: String = rig

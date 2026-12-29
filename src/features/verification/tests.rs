@@ -1,5 +1,6 @@
 //! The feature against fakes: every button and form, the limits, restarts and failing services.
 
+mod clock_and_texts;
 mod links;
 mod questions;
 

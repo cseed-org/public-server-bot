@@ -112,6 +112,8 @@ pub enum StoreError {
     NotOurs,
     /// The database thread could not start, or a job ended it.
     Stopped,
+    /// The caller stopped waiting. The job may still finish.
+    TooSlow,
 }
 
 impl fmt::Display for StoreError {
@@ -122,6 +124,7 @@ impl fmt::Display for StoreError {
             Self::TooNew => f.write_str("the database was written by a newer version of the bot"),
             Self::NotOurs => f.write_str("the database belongs to another program"),
             Self::Stopped => f.write_str("the database is not running"),
+            Self::TooSlow => f.write_str("the database took too long"),
         }
     }
 }
@@ -640,6 +643,7 @@ mod tests {
         "mentions 1 69c21f067c8657a43bffa22f8cad6e83ef7493e6a18e2e7ed374b5ae4c336d77",
         "mentions 2 024a44e03979d243efa77365b3a86dce1245ef3b5ef13dc760f00c7847d0fa67",
         "settings 1 8ff91cd403e707edda2b0f70abbd9dedeef2f3e360d03cba27f52dfbcb9f0430",
+        "settings 2 d16b70f128bbcead3fd002dfc21cd08a960c1adcfe99e74c252ef5eedc95c2f4",
     ];
 
     /// What is wrong with the migrations, and what to do about it. Empty if all is well.

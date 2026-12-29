@@ -465,8 +465,8 @@ impl Verification {
         }
         // The server's owner, for example, can only do it themselves.
         let text = match context.outbound.set_nickname(who, &name).await {
-            Ok(_) => &texts.nickname_set,
-            Err(_) => &texts.nickname_failed,
+            Ok(Sent::Yes) => &texts.nickname_set,
+            Ok(Sent::Practice) | Err(_) => &texts.nickname_failed,
         };
         Ok(ui::message(text, &[]))
     }

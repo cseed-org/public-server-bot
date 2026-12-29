@@ -75,7 +75,7 @@ The log says that the file is damaged, or `/roles-forget` that it needs a repair
 ### Start with a new database
 
 1. [Move the old files away](#move-the-damaged-files-away). If a repair failed, stop the bot, check that practice mode is still on in the dashboard, and delete the new `bot.sqlite3*`.
-2. **Before you start the bot, delete its old messages with buttons in the officer channel.** With another database, those buttons are not safe to press. Settle open requests by hand first.
+2. **Before you start the bot, delete its old messages with buttons in the officer channel.** With another database, those buttons decide nothing, and no deletion takes people out of those messages. Settle open requests by hand first.
 3. Start the bot with `docker compose up --detach`. Check the roles in the settings, then turn practice mode off in the same way.
 4. Delete `/root/damaged`.
 
