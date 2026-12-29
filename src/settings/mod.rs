@@ -75,9 +75,8 @@ const LIST_MAX: u64 = 20;
 /// Many times what the largest settings need.
 const ANSWER_MAX: usize = 64 * 1024;
 
-/// The checks in Discord and a notice to officers take a few seconds each. But the Discord library
-/// waits as long as Discord says after too many requests, and turning practice mode on must not wait
-/// with it.
+/// The checks in Discord and a notice to officers take a few seconds each. But after too many
+/// requests, each can take much longer, and turning practice mode on must not wait with it.
 const DISCORD_LIMIT: Duration = Duration::from_secs(120);
 
 /// Telling officers what changed holds up the start.

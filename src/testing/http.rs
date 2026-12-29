@@ -1,6 +1,6 @@
 //! A fake HTTP server. Give its `host` to `Rest`, or its `url` to a client from [`client`].
 
-use super::until;
+use super::{local, until};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -159,13 +159,13 @@ async fn answer(
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
-/// `None` if the client closes the connection before the request is complete.
-async fn read(stream: &mut TcpStream) -> Option<Request> {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await.ok()?);
+/// `None` if the client closes the connection before the request is complete, or is another program
+/// that looks at the port.
+pub(crate) async fn read(stream: &mut TcpStream) -> Option<Request> {
+    let head = local::read_head(stream).await?;
+    if local::is_look(&head) {
+        return None;
     }
-    let head = String::from_utf8(head).unwrap();
     let (line, headers) = head.split_once("\r\n").unwrap();
     let headers = headers.to_lowercase();
     let length = headers

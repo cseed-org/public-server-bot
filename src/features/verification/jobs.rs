@@ -9,7 +9,7 @@ use super::{
 use crate::{
     error::{Failure, SendError},
     features::Context,
-    outbound::Sent,
+    outbound::{NOT_SENT, Sent},
 };
 use std::time::Duration;
 
@@ -63,7 +63,8 @@ impl Verification {
                 return;
             }
         }
-        if now >= rounds.next_check {
+        // Further away than that, the clock was put back.
+        if now >= rounds.next_check || rounds.next_check - now > CHECK_EVERY {
             let checked = self.check_members(context).await;
             rounds.next_check = now
                 + if checked.is_ok() {
@@ -153,7 +154,7 @@ impl Verification {
         let limited = sent == Err(SendError::Limited);
         let ended = match sent {
             Ok(ended) => ended,
-            Err(SendError::Limited) => Ended::Postponed,
+            Err(SendError::Limited | NOT_SENT) => Ended::Postponed,
             // With `Closed`, the person does not accept messages. With `Temporary`, Discord may
             // have posted the message although its answer was lost, and nobody may get two. The
             // channel button still works for them.

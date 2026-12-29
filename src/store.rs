@@ -108,10 +108,12 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     /// Written by a newer version of the bot.
     TooNew,
-    /// Has tables of another program, like the Python bot's database.
+    /// Another program's database.
     NotOurs,
     /// The database thread could not start, or a job ended it.
     Stopped,
+    /// The caller stopped waiting. The job may still finish.
+    TooSlow,
 }
 
 impl fmt::Display for StoreError {
@@ -122,6 +124,7 @@ impl fmt::Display for StoreError {
             Self::TooNew => f.write_str("the database was written by a newer version of the bot"),
             Self::NotOurs => f.write_str("the database belongs to another program"),
             Self::Stopped => f.write_str("the database is not running"),
+            Self::TooSlow => f.write_str("the database took too long"),
         }
     }
 }
@@ -728,9 +731,9 @@ mod tests {
         connection.execute(next, []).unwrap();
         assert!(refused(connection).contains("newer"));
 
-        let python = memory();
-        python.execute_batch("CREATE TABLE opt_outs (id)").unwrap();
-        assert!(refused(python).contains("another program"));
+        let other = memory();
+        other.execute_batch("CREATE TABLE opt_outs (id)").unwrap();
+        assert!(refused(other).contains("another program"));
         let other = memory();
         other.pragma_update(None, "application_id", 5).unwrap();
         assert!(refused(other).contains("another program"));

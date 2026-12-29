@@ -28,6 +28,14 @@ macro_rules! texts {
                     Err("names a file with a text that the bot does not know")
                 }
             }
+
+            /// All that go to Discord.
+            fn messages(&self) -> impl Iterator<Item = &str> {
+                [$((stringify!($name), self.$name.as_str())),+]
+                    .into_iter()
+                    .filter(|(name, _)| *name != "email")
+                    .map(|(_, text)| text)
+            }
         }
     };
 }
@@ -116,16 +124,11 @@ impl Texts {
         if !body.contains("{code}") || !body.contains("{username}") {
             return Err("names a file whose email lacks {code} or {username}");
         }
-        // Discord counts UTF-16. The welcome guide follows one of the other two.
-        let length = |text: &str| text.encode_utf16().count();
-        let longest = [
-            length(&self.verified).max(length(&self.role_delayed)) + 2 + length(&self.welcome),
-            length(&self.invite),
-            length(&self.reminder),
-            length(&self.channel),
-            length(&self.code_sent),
-        ];
-        if longest.iter().any(|length| *length > LONGEST) {
+        // As it is sent. Discord counts UTF-16. The welcome guide follows one of the other two.
+        let length = |text: &str| text.replace("{left}", "4").encode_utf16().count();
+        let welcome =
+            length(&self.verified).max(length(&self.role_delayed)) + 2 + length(&self.welcome);
+        if welcome > LONGEST || self.messages().any(|text| length(text) > LONGEST) {
             return Err("names a file with a text that is too long for Discord");
         }
         Ok(self)
