@@ -10,10 +10,17 @@ use crate::{
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Duration,
+};
 
 const UNREADABLE: SendError = SendError::Temporary("the membership lookup's answer was unreadable");
 const TOO_MANY: &str = "the membership lookup got too many requests";
+const BAD_REQUEST: SendError = SendError::Refused("the website does not accept what the bot asked");
+const TOO_LARGE: SendError = SendError::Refused("the website found the request too large");
+/// The most requests for one batch. The website takes 30 questions a minute.
+const MOST_PARTS: usize = 20;
 
 pub(super) struct Website {
     client: reqwest::Client,
@@ -115,8 +122,9 @@ impl AccountList for Accounts {
                 status if status.is_server_error() => {
                     SendError::Temporary("the website is unavailable")
                 }
-                _ => SendError::Refused("the website refused the request"),
+                status => unexpected(status),
             })
+            .inspect_err(|error| failed("list", *error))
         })
     }
 }
@@ -132,8 +140,87 @@ fn refusal(status: StatusCode) -> SendError {
         status if status.is_server_error() => {
             SendError::Temporary("the membership lookup is unavailable")
         }
-        _ => SendError::Refused("the membership lookup refused the request"),
+        status => unexpected(status),
     }
+}
+
+/// An answer that neither route is known to give.
+fn unexpected(status: StatusCode) -> SendError {
+    match status {
+        StatusCode::BAD_REQUEST => BAD_REQUEST,
+        StatusCode::FORBIDDEN => {
+            SendError::Refused("something in front of the website blocked the request")
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => TOO_LARGE,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            SendError::Refused("the website does not accept the request's format")
+        }
+        status if status.is_redirection() => SendError::Refused(
+            "the website answered with a redirect, which the bot does not follow",
+        ),
+        status if status.is_client_error() => {
+            SendError::Refused("the website answered with another client error (4xx)")
+        }
+        status if status.is_success() => SendError::Refused(
+            "the website answered with a success status the bot does not expect (2xx)",
+        ),
+        _ => SendError::Refused("the website answered with an unexpected status"),
+    }
+}
+
+/// `question` is a fixed word, so that the log shows what failed and nothing about anyone.
+fn failed(question: &'static str, error: SendError) {
+    tracing::warn!(question, "a request to the website failed: {error}");
+}
+
+/// What came of asking about one batch.
+pub(super) struct Parts<T, R> {
+    pub answers: Vec<R>,
+    /// The entries behind `answers`.
+    pub answered: Vec<T>,
+    /// The entries that the website refuses by themselves. Only a fault of theirs if `answers`
+    /// is not empty.
+    pub refused: Vec<T>,
+    pub error: Option<SendError>,
+}
+
+/// If the website refuses what is in a request, asks again in halves, so that one entry cannot
+/// stop all the others.
+pub(super) async fn in_parts<T: Clone, R, F>(all: Vec<T>, ask: impl Fn(Vec<T>) -> F) -> Parts<T, R>
+where
+    F: Future<Output = Result<R, SendError>>,
+{
+    let mut done = Parts {
+        answers: Vec::new(),
+        answered: Vec::new(),
+        refused: Vec::new(),
+        error: None,
+    };
+    let mut waiting = VecDeque::from([all]);
+    for _ in 0..MOST_PARTS {
+        let Some(mut part) = waiting.pop_front() else {
+            break;
+        };
+        match ask(part.clone()).await {
+            Ok(answer) => {
+                done.answers.push(answer);
+                done.answered.append(&mut part);
+            }
+            Err(error) => {
+                done.error = Some(error);
+                if error != BAD_REQUEST && error != TOO_LARGE {
+                    break;
+                }
+                if part.len() > 1 {
+                    let second = part.split_off(part.len() / 2);
+                    waiting.extend([part, second]);
+                } else {
+                    done.refused.append(&mut part);
+                }
+            }
+        }
+    }
+    done
 }
 
 /// A text or `null`. A missing or different value is an error, never "no member".
@@ -157,48 +244,63 @@ impl MemberLookup for Website {
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async move {
             let body = json!({"email": email.expose_secret()});
-            text_or_null(&self.ask("member-id", &body).await?, "memberId")
+            let answer = self.ask("member-id", &body).await;
+            answer
+                .and_then(|answer| text_or_null(&answer, "memberId"))
+                .inspect_err(|error| failed("address", *error))
         })
     }
 
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async move {
-            let answer = self.ask("member-name", &json!({"memberId": id})).await?;
-            text_or_null(&answer, "name")
+            let answer = self.ask("member-name", &json!({"memberId": id})).await;
+            answer
+                .and_then(|answer| text_or_null(&answer, "name"))
+                .inspect_err(|error| failed("name", *error))
         })
     }
 
     /// Tries once. The background job tries again later.
     fn linked<'a>(&'a self, accounts: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
         Box::pin(async move {
-            // The ID as text, because JavaScript rounds numbers that long.
-            let ids: Vec<_> = accounts.iter().map(ToString::to_string).collect();
-            let answer = self
-                .ask_once("account-members", &json!({"discordIds": ids}))
-                .await
-                .map_err(|error| match error {
-                    SendError::Refused(TOO_MANY) => SendError::Temporary(TOO_MANY),
-                    error => error,
-                })?;
-            let links = answer.get("links").and_then(Value::as_array);
-            let links: Option<Vec<_>> = links.ok_or(UNREADABLE)?.iter().map(link).collect();
-            let links = links.ok_or(UNREADABLE)?;
-            let known: BTreeSet<_> = links.iter().map(|link| link.account).collect();
-            let memberships: BTreeSet<_> = links.iter().map(|link| &link.membership).collect();
-            let once = known.len() == links.len() && memberships.len() == links.len();
-            if once && known.iter().all(|account| accounts.contains(account)) {
-                Ok(links)
-            } else {
-                Err(UNREADABLE)
-            }
+            let links = self.ask_links(accounts).await;
+            links.inspect_err(|error| failed("accounts", *error))
         })
+    }
+}
+
+impl Website {
+    async fn ask_links(&self, accounts: &[Person]) -> Result<Vec<Linked>, SendError> {
+        // The ID as text, because JavaScript rounds numbers that long.
+        let ids: Vec<_> = accounts.iter().map(ToString::to_string).collect();
+        let answer = self
+            .ask_once("account-members", &json!({"discordIds": ids}))
+            .await
+            .map_err(|error| match error {
+                SendError::Refused(TOO_MANY) => SendError::Temporary(TOO_MANY),
+                error => error,
+            })?;
+        let links = answer.get("links").and_then(Value::as_array);
+        let links: Option<Vec<_>> = links.ok_or(UNREADABLE)?.iter().map(link).collect();
+        let links = links.ok_or(UNREADABLE)?;
+        let known: BTreeSet<_> = links.iter().map(|link| link.account).collect();
+        let memberships: BTreeSet<_> = links.iter().map(|link| &link.membership).collect();
+        let once = known.len() == links.len() && memberships.len() == links.len();
+        if once && known.iter().all(|account| accounts.contains(account)) {
+            Ok(links)
+        } else {
+            Err(UNREADABLE)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::http::{FakeHttp, client};
+    use crate::testing::{
+        Logs,
+        http::{FakeHttp, client},
+    };
 
     const TOKEN: &str = "synthetic-lookup-token";
 
@@ -236,6 +338,64 @@ mod tests {
                     .contains(&format!("authorization: bearer {TOKEN}"))
             );
             assert!(request.headers.contains("content-type: application/json"));
+        }
+    }
+
+    #[tokio::test]
+    async fn each_refusal_says_what_it_means() {
+        for (status, text) in [
+            (400, "the website does not accept what the bot asked"),
+            (403, "something in front of the website blocked the request"),
+            (413, "the website found the request too large"),
+            (415, "the website does not accept the request's format"),
+            (
+                302,
+                "the website answered with a redirect, which the bot does not follow",
+            ),
+            (418, "the website answered with another client error (4xx)"),
+            (
+                204,
+                "the website answered with a success status the bot does not expect (2xx)",
+            ),
+        ] {
+            let expected = SendError::Refused(text);
+            let (website, _server) = website(vec![("/", status, json!({}))]).await;
+            assert_eq!(website.display_name("m-1").await, Err(expected), "{status}");
+            let linked = website.linked(&[Person::new(400)]).await.err();
+            assert_eq!(linked, Some(expected), "{status}");
+            let server = FakeHttp::start(vec![("/links", status, json!({}))]).await;
+            let accounts = Accounts::new(client(), server.url.clone(), TOKEN.into());
+            assert_eq!(accounts.save(&[]).await, Err(expected), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_says_which_question_and_nothing_about_anyone() {
+        let (logs, _guard) = Logs::collect(tracing::Level::DEBUG);
+        let (website, server) =
+            website(vec![("/", 400, json!({"secret": "synthetic-body"}))]).await;
+        let account = MemberAccount {
+            membership: "synthetic-membership".into(),
+            account: Person::new(1_234_567_890_123_456_789),
+            username: "synthetic.name".into(),
+        };
+        let accounts = Accounts::new(client(), server.url.clone(), TOKEN.into());
+        assert!(website.find(&"a@uw.edu".into()).await.is_err());
+        assert!(website.display_name("synthetic-membership").await.is_err());
+        assert!(website.linked(&[account.account]).await.is_err());
+        assert!(accounts.save(&[account]).await.is_err());
+        let logs = logs.text();
+        for question in ["address", "name", "accounts", "list"] {
+            let field = format!("question=\"{question}\"");
+            assert!(logs.contains(&field), "{question}: {logs}");
+        }
+        for private in [
+            "uw.edu",
+            "synthetic-",
+            "synthetic.name",
+            "1234567890123456789",
+        ] {
+            assert!(!logs.contains(private), "{private}: {logs}");
         }
     }
 

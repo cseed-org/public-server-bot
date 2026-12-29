@@ -9,6 +9,7 @@
 use super::{
     Verification,
     codes::{Person, sql},
+    website::in_parts,
 };
 use crate::{
     error::{Failure, SendError},
@@ -126,10 +127,18 @@ async fn send(names: &Names, context: &Context) -> Result<(), SendError> {
             })
         })
         .collect();
-    if !accounts.is_empty() {
-        let _ = context.outbound.save_accounts(&accounts).await?;
+    if accounts.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let save =
+        |part: Vec<MemberAccount>| async move { context.outbound.save_accounts(&part).await };
+    let parts = in_parts(accounts, save).await;
+    if !parts.answers.is_empty() {
+        for _ in &parts.refused {
+            tracing::warn!("the website refuses one account; it was not sent");
+        }
+    }
+    parts.error.map_or(Ok(()), Err)
 }
 
 /// The memberships of those among these people who have verified.

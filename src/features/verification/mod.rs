@@ -40,7 +40,12 @@ mod ui;
 mod website;
 
 use super::{Context, Feature, Incoming, Registry, officer_command, parse_custom_id};
-use crate::{Boxed, config::Reader, error::Failure, outbound::Outgoing};
+use crate::{
+    Boxed,
+    config::Reader,
+    error::{Failure, SendError},
+    outbound::{ANSWER_GONE, Outgoing},
+};
 use deliveries::Deliveries;
 use keys::Keys;
 use links::Links;
@@ -55,6 +60,7 @@ use twilight_model::{
         interaction::{Interaction, InteractionData},
     },
     gateway::Intents,
+    http::interaction::InteractionResponse,
     id::{Id, marker::RoleMarker},
 };
 use ui::action;
@@ -63,6 +69,14 @@ use website::{Accounts, Website};
 pub const NAME: &str = "verification";
 
 const ANSWER_LIMIT: usize = 64 * 1024;
+
+/// Discord counts time from its own start, in the top bits of an ID.
+const DISCORD_START_MS: i64 = 1_420_070_400_000;
+
+/// When Discord made this ID, in milliseconds since 1970.
+const fn made_at_millis(id: u64) -> i64 {
+    (id >> 22).cast_signed() + DISCORD_START_MS
+}
 
 pub const MIGRATIONS: &[&str] = &[
     include_str!("0001_verification.sql"),
@@ -121,6 +135,27 @@ struct Settings {
 
 #[derive(Clone)]
 struct Verification(Arc<Settings>);
+
+/// The first response. If it fails, the log shows whether the bot was slow: Discord waits 3
+/// seconds from when it made the interaction.
+async fn respond_first(
+    from: &Interaction,
+    response: &InteractionResponse,
+    arrived: i64,
+    context: &Context,
+) -> Result<(), SendError> {
+    let made = made_at_millis(from.id.get());
+    let sent = context.clock.now_millis();
+    let answered = context.interactions.respond(from, response).await;
+    answered.inspect_err(|error| {
+        tracing::warn!(
+            age_at_handler_ms = arrived - made,
+            age_at_send_ms = sent - made,
+            age_at_failure_ms = context.clock.now_millis() - made,
+            "the first response to a button or form failed: {error}"
+        );
+    })
+}
 
 pub fn register(reader: &mut Reader<'_>, registry: &mut Registry) {
     if SETTINGS.iter().all(|name| reader.text(name).is_none()) {
@@ -320,10 +355,11 @@ impl Verification {
     }
 
     async fn interaction(&self, from: &Interaction, context: &Context) -> Result<(), Failure> {
+        let arrived = context.clock.now_millis();
         if let Some(InteractionData::ApplicationCommand(command)) = &from.data {
             return if command.name == BUTTON_COMMAND {
-                self.answer(from, context, self.post_button(from, context))
-                    .await
+                let work = self.post_button(from, context);
+                self.answer(from, arrived, context, work).await
             } else {
                 Ok(())
             };
@@ -336,17 +372,21 @@ impl Verification {
         let is_form = matches!(from.data, Some(InteractionData::ModalSubmit(_)));
         let action = parse_custom_id(from).map(|(_, action)| action);
         match (is_form, action.unwrap_or_default()) {
-            (false, action::START) => self.open(from, context, ui::email_form()).await,
-            (false, action::ENTER) => self.open(from, context, ui::code_form()).await,
-            (true, action::EMAIL_FORM) => self.email_sent(from, who, context).await,
-            (true, action::CODE_FORM) => self.code_sent(from, who, context).await,
-            (false, action::REMIND) => self.answer(from, context, self.remind(who, context)).await,
+            (false, action::START) => self.open(from, arrived, context, ui::email_form()).await,
+            (false, action::ENTER) => self.open(from, arrived, context, ui::code_form()).await,
+            (true, action::EMAIL_FORM) => self.email_sent(from, who, arrived, context).await,
+            (true, action::CODE_FORM) => self.code_sent(from, who, arrived, context).await,
+            (false, action::REMIND) => {
+                let work = self.remind(who, context);
+                self.answer(from, arrived, context, work).await
+            }
             (false, action::DECLINE) => {
-                self.answer(from, context, self.decline(who, context)).await
+                let work = self.decline(who, context);
+                self.answer(from, arrived, context, work).await
             }
             (false, action::NICKNAME) => {
-                self.answer(from, context, self.nickname(who, context))
-                    .await
+                let work = self.nickname(who, context);
+                self.answer(from, arrived, context, work).await
             }
             _ => Err(Failure("a button or form of verification is unknown")),
         }
@@ -356,10 +396,11 @@ impl Verification {
     async fn open(
         &self,
         from: &Interaction,
+        arrived: i64,
         context: &Context,
-        form: twilight_model::http::interaction::InteractionResponse,
+        form: InteractionResponse,
     ) -> Result<(), Failure> {
-        Ok(context.interactions.respond(from, &form).await?)
+        Ok(respond_first(from, &form, arrived, context).await?)
     }
 
     /// Tells Discord to wait, does the work, then shows its result. If the work fails, the person
@@ -367,19 +408,36 @@ impl Verification {
     async fn answer(
         &self,
         from: &Interaction,
+        arrived: i64,
         context: &Context,
         work: impl Future<Output = Result<Outgoing, Failure>>,
     ) -> Result<(), Failure> {
-        context
-            .interactions
-            .respond(from, &ui::thinking(from))
-            .await?;
+        respond_first(from, &ui::thinking(from), arrived, context).await?;
         let (message, result) = match work.await {
             Ok(message) => (message, Ok(())),
             Err(failure) => (self.trouble(), Err(failure)),
         };
-        context.interactions.edit(from, &message).await?;
-        result
+        let shown = self.show(from, &message, context).await;
+        // The work's failure says more than the one to show it.
+        result.and(shown.map_err(Failure::from))
+    }
+
+    /// Changes the first response. It is no error if the person dismissed it meanwhile.
+    async fn show(
+        &self,
+        from: &Interaction,
+        message: &Outgoing,
+        context: &Context,
+    ) -> Result<(), SendError> {
+        match context.interactions.edit(from, message).await {
+            Err(ANSWER_GONE) => {
+                tracing::info!("an answer was not shown: {ANSWER_GONE}");
+                Ok(())
+            }
+            shown => shown.inspect_err(|error| {
+                tracing::warn!("showing the result of a button or form failed: {error}");
+            }),
+        }
     }
 
     fn trouble(&self) -> Outgoing {

@@ -222,15 +222,6 @@ pub(super) fn forget_unfinished(db: &Connection) -> rusqlite::Result<()> {
         .map(drop)
 }
 
-/// Forgets a request before its lookup, because the person could not be told about it. Later than
-/// that, use [`lookup_failed`].
-pub(super) fn cancel(db: &mut Connection, request: &str) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
-    tx.execute("DELETE FROM verification_codes WHERE id = ?1", [request])?;
-    tx.execute("DELETE FROM verification_requests WHERE id = ?1", [request])?;
-    tx.commit()
-}
-
 /// Ends a request that the lookup could not answer. It still counts for the day and the person,
 /// but not for the address: a short outage must not use up its owner's month.
 pub(super) fn lookup_failed(db: &mut Connection, request: &str) -> rusqlite::Result<()> {

@@ -149,6 +149,13 @@ pub const NOT_SENT: SendError =
 /// The message to start a thread from was deleted. Nobody has to fix that.
 pub const MESSAGE_GONE: SendError = SendError::Refused("the message was deleted");
 
+/// The first response to a button or form came after the 3 seconds that Discord gives.
+pub const ANSWER_TOO_LATE: SendError =
+    SendError::Refused("Discord stopped waiting for this answer");
+
+/// The answer was dismissed, or is too old to change.
+pub const ANSWER_GONE: SendError = SendError::Refused("the message to change is gone");
+
 pub trait MailSender: Send + Sync {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
 }

@@ -9,7 +9,7 @@ use super::{
     },
     deliveries::Place,
     keys::{self, Binding},
-    notices, people, ui,
+    made_at_millis, notices, people, ui,
 };
 use crate::{
     error::{Failure, SendError},
@@ -21,8 +21,6 @@ use rusqlite::{OptionalExtension as _, params};
 use secrecy::SecretString;
 use twilight_model::{application::interaction::Interaction, guild::Member};
 
-/// Discord counts account age from its own start, in the top bits of an ID.
-const DISCORD_START_MS: i64 = 1_420_070_400_000;
 const DAY: i64 = 24 * 60 * 60;
 const OLD_ACCOUNT: i64 = 30 * DAY;
 
@@ -34,7 +32,7 @@ const LONGEST_NICKNAME: usize = 32;
 
 /// Up to how many of the day's requests this account may still ask.
 fn day_limit(who: Person, now: i64) -> i64 {
-    let created = (who.get() >> 22).cast_signed() + DISCORD_START_MS;
+    let created = made_at_millis(who.get());
     if now - created / 1000 >= OLD_ACCOUNT {
         REQUESTS_PER_DAY
     } else {
@@ -59,11 +57,6 @@ fn nickname(name: &str) -> Option<String> {
     (!short.is_empty()).then(|| short.to_owned())
 }
 
-async fn cancel(request: String, context: &Context) -> Result<(), Failure> {
-    let cancelled = context.store.call(move |db| codes::cancel(db, &request));
-    Ok(cancelled.await?)
-}
-
 /// An accepted request for a code, whose answer the person has.
 pub(super) struct Delivery {
     from: Box<Interaction>,
@@ -84,24 +77,22 @@ impl Verification {
         &self,
         from: &Interaction,
         who: Person,
+        arrived: i64,
         context: &Context,
     ) -> Result<(), Failure> {
         let mut started = None;
         let answered = self
-            .answer(from, context, async {
+            .answer(from, arrived, context, async {
                 let (answer, request) = self.start(from, who, context).await?;
                 started = request;
                 Ok(answer)
             })
             .await;
+        // There is one only after the first response. What they asked for is done, even if the
+        // answer could not be shown.
         let Some((started, place)) = started else {
             return answered;
         };
-        if answered.is_err() {
-            // They were not told that a code is coming, so do not count this request.
-            cancel(started.request, context).await?;
-            return answered;
-        }
         let begun = started.begun;
         place.send(Delivery {
             from: Box::new(from.clone()),
@@ -112,7 +103,7 @@ impl Verification {
             self.alert_shared_address(context).await;
         }
         self.alert_requests(begun.number, context).await;
-        Ok(())
+        answered
     }
 
     /// Looks up the address and makes its code usable. Returns the email to send, if any.
@@ -134,7 +125,8 @@ impl Verification {
                     .call(move |db| codes::lookup_failed(db, &request))
                     .await?;
                 // This would have failed for any address, so saying it gives nothing away.
-                context.interactions.edit(from, &self.trouble()).await?;
+                // The lookup's error is the one to report.
+                let _ = self.show(from, &self.trouble(), context).await;
                 return Err(error.into());
             }
         };
@@ -286,11 +278,12 @@ impl Verification {
         &self,
         from: &Interaction,
         who: Person,
+        arrived: i64,
         context: &Context,
     ) -> Result<(), Failure> {
         let mut used_up = false;
         let work = self.enter_code(from, who, &mut used_up, context);
-        let answered = self.answer(from, context, work).await;
+        let answered = self.answer(from, arrived, context, work).await;
         // Not before the answer, which must not take longer than usual.
         if used_up {
             self.alert_shared_address(context).await;

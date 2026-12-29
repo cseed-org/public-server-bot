@@ -7,10 +7,10 @@ use crate::{
     features::OFFICER_PERMISSIONS,
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, Viewer},
     outbound::{
-        ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, MESSAGE_GONE, NOT_SENT, Nicknames, OfficerNotices, Outgoing,
-        PRACTICE_MODE_ON, REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges, ServerMembers,
-        check_private,
+        ANSWER_GONE, ANSWER_TOO_LATE, ChannelHistory, ChannelMessages, DirectMessages, Earlier,
+        HISTORY_LIMIT, InteractionReplies, MESSAGE_GONE, NOT_SENT, Nicknames, OfficerNotices,
+        Outgoing, PRACTICE_MODE_ON, REQUEST_TIMEOUT, RoleAction, RoleChange, RoleChanges,
+        ServerMembers, check_private,
     },
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -524,6 +524,16 @@ fn send_error(error: &twilight_http::Error) -> SendError {
     }
 }
 
+/// What an error means for an answer to a button or form.
+fn answer_error(error: &twilight_http::Error) -> SendError {
+    match code(error) {
+        Some(10_062) => ANSWER_TOO_LATE,
+        // 50027: the interaction's token no longer works, 15 minutes after the press.
+        Some(10_008 | 10_015 | 50_027) => ANSWER_GONE,
+        _ => send_error(error),
+    }
+}
+
 /// For an answer whose status says all.
 fn unread<T>(_: Response<T>) -> Ready<Result<(), DeserializeBodyError>> {
     ready(Ok(()))
@@ -769,7 +779,8 @@ impl InteractionReplies for Rest {
             }
             let client = self.client.interaction(to.application_id);
             let request = client.create_response(to.id, &to.token, &response);
-            self.ask(request, unread).await
+            let explain = |error: &_| Err(answer_error(error));
+            self.ask_or(request, unread, explain).await
         })
     }
 
@@ -784,7 +795,8 @@ impl InteractionReplies for Rest {
                 .update_response(&to.token)
                 .content(Some(&message.text))
                 .components(Some(&message.components));
-            self.ask(request, unread).await
+            let explain = |error: &_| Err(answer_error(error));
+            self.ask_or(request, unread, explain).await
         })
     }
 }

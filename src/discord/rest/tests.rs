@@ -4,7 +4,7 @@ use super::*;
 use crate::testing::{
     BOT, CHANNEL, GUILD, PERSON, TOKEN,
     http::{self, FakeHttp},
-    payloads::{channel, member_json, role, user},
+    payloads::{button, channel, member_json, role, user},
     within,
 };
 use tokio::{io::AsyncWriteExt as _, net::TcpListener};
@@ -256,4 +256,32 @@ async fn a_bot_outside_the_server_is_not_a_wrong_channel() {
     let rest = Rest::new(&TOKEN.into(), Id::new(GUILD), None, Some(&discord.host));
     let checked = rest.check_access(Id::new(CHANNEL)).await;
     assert_eq!(checked, Err(NOT_IN_SERVER));
+}
+
+#[tokio::test]
+async fn a_late_or_dismissed_answer_says_so() {
+    const LATE: SendError = SendError::Refused("Discord stopped waiting for this answer");
+    const GONE: SendError = SendError::Refused("the message to change is gone");
+    for (status, code, expected) in [
+        (404, 10_062, LATE),
+        (404, 10_008, GONE),
+        (404, 10_015, GONE),
+        // After 15 minutes, the token of the interaction no longer works.
+        (401, 50_027, GONE),
+    ] {
+        let discord = Discord::start(move |_, _| {
+            answer(status, "", &json!({"code": code, "message": "synthetic"}))
+        })
+        .await;
+        let rest = discord.rest();
+        let press = button("verification:start", true);
+        let response = InteractionResponse {
+            kind: InteractionResponseType::Modal,
+            data: None,
+        };
+        let first = within(InteractionReplies::respond(&rest, &press, &response)).await;
+        assert_eq!(first, Err(expected), "{code}");
+        let edit = within(InteractionReplies::edit(&rest, &press, &note())).await;
+        assert_eq!(edit, Err(expected), "{code}");
+    }
 }

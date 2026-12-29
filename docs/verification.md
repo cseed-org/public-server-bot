@@ -25,6 +25,7 @@ One membership belongs to one Discord account. A right code for a membership tha
 - If the bot was off when someone returned, they verify again.
 - The role comes within about a minute, or after Discord's join screening.
 - If the website does not answer, the bot asks again every 2 minutes, and the invitation waits up to 10 minutes. If the website refuses, the invitation goes out at once, and the bot asks again after 6 hours or a restart. It stops after about a day, or when officers give the role. Until then, the role still comes once there is an answer.
+- If the website refuses a question because of one account in it, the bot asks in smaller parts and goes on without that account.
 - An account whose membership is linked to another one gets nothing by itself, and neither does one whose member has two accounts on the website. They have to verify, or ask officers. Only someone whom the bot meets for the first time gets [an invitation](#invitations).
 - A role that officers took from someone who stayed in the server is not given back. If that person leaves and returns, it is.
 
@@ -44,7 +45,7 @@ Officers are told when the day's requests run out, several accounts use up one a
 
 ## Accounts on the member card
 
-With `VERIFICATION_LINK_TOKEN_FILE`, the bot sends the website the Discord ID and username of everyone who verified, for officers to see in the dashboard. It does so after someone verifies, at each start and every 6 hours.
+With `VERIFICATION_LINK_TOKEN_FILE`, the bot sends the website the Discord ID and username of everyone who verified, for officers to see in the dashboard. It does so after someone verifies, at each start and every 6 hours. An account that the website refuses does not stop the others.
 
 **The bot never takes an account off the website**, not after `/roles-forget` and not after someone leaves. It stays until the membership is verified with another account, officers remove the member in the dashboard, or [someone deletes it](roles.md#delete-a-persons-data).
 

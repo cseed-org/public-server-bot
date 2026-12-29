@@ -10,6 +10,7 @@ use super::{
     jobs::Rounds,
     notices,
     people::{self, Seen},
+    website::in_parts,
 };
 use crate::{
     error::{Failure, SendError},
@@ -199,20 +200,33 @@ impl Verification {
         if asked.is_empty() || now < rounds.asking.next {
             return Ok(());
         }
-        let links = context.member_lookup.linked(&asked).await;
-        let wait = match links {
-            Ok(_) => 0,
-            Err(SendError::Refused(_)) => REFUSED_RETRY,
-            Err(_) => RETRY,
+        let lookup = &context.member_lookup;
+        let ask = |part: Vec<Person>| async move { lookup.linked(&part).await };
+        let parts = in_parts(asked, ask).await;
+        let failed = parts.error.filter(|_| parts.answers.is_empty());
+        let wait = match (failed, parts.error) {
+            (Some(SendError::Refused(_)), _) => REFUSED_RETRY,
+            // Also after a split, which used several of this minute's questions.
+            (_, Some(_)) => RETRY,
+            (_, None) => 0,
         };
         rounds.asking = Asking {
             next: now + wait,
             refused: wait == REFUSED_RETRY,
         };
-        let links = links?;
+        if let Some(error) = failed {
+            return Err(error.into());
+        }
+        // One that is refused by itself counts as missing from the answer.
+        let mut done = parts.answered;
+        for who in parts.refused {
+            tracing::warn!("the website refuses one account; the bot goes on without it");
+            done.push(who);
+        }
+        let links = parts.answers.concat();
         let stored = context
             .store
-            .call(move |db| answered(db, &asked, &links, now));
+            .call(move |db| answered(db, &done, &links, now));
         Ok(stored.await?)
     }
 }
