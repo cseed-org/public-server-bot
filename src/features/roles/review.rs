@@ -12,6 +12,7 @@ use crate::{
     features::Context,
     outbound::{RoleAction, RoleChange, Sent},
 };
+use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use twilight_model::{
     guild::Member,
@@ -38,6 +39,8 @@ const UNSURE: Failure =
 pub enum Outcome {
     Changed,
     Practice,
+    /// The change was no longer due, so nothing happened.
+    NotDue,
     /// The person already had the role, or already did not.
     Already,
     Left,
@@ -59,13 +62,15 @@ pub const fn too_many(gone: i64, all: i64) -> bool {
 
 /// Changes one role after looking at the person again. Doing it twice does no harm.
 pub async fn change_role(context: &Context, change: RoleChange) -> Result<Outcome, SendError> {
-    try_change(context, change, &mut false).await
+    try_change(context, change, |_| Ok(true), &mut false).await
 }
 
-/// The same. Also sets `touched` if the role may have changed, now or by an earlier try.
+/// The same, but only if the change is still `due` just before it is made. Also sets `touched` if
+/// the role may have changed, now or by an earlier try.
 pub async fn try_change(
     context: &Context,
     change: RoleChange,
+    due: impl FnOnce(&Connection) -> rusqlite::Result<bool> + Send + 'static,
     touched: &mut bool,
 ) -> Result<Outcome, SendError> {
     let Some(member) = context.members.fetch(change.member).await? else {
@@ -80,9 +85,14 @@ pub async fn try_change(
         return Ok(Outcome::Screening);
     }
     Ok(
-        match context.outbound.try_role_change(change, touched).await? {
-            Sent::Yes => Outcome::Changed,
-            Sent::Practice => Outcome::Practice,
+        match context
+            .outbound
+            .try_role_change(change, due, touched)
+            .await?
+        {
+            Some(Sent::Yes) => Outcome::Changed,
+            Some(Sent::Practice) => Outcome::Practice,
+            None => Outcome::NotDue,
         },
     )
 }

@@ -21,6 +21,7 @@ use crate::{
     config::Reader,
     error::{Failure, SendError},
     outbound::{MESSAGE_GONE, Outgoing},
+    store::StoreError,
 };
 use knowledge::{Entry, Knowledge, Lookup};
 use limits::{Claim, Help};
@@ -215,6 +216,8 @@ pub struct Mentions {
     pub read_earlier: bool,
     pub knowledge: Knowledge,
     help: Arc<Help>,
+    /// Apart, so that mentions do not use up the button that they lead to.
+    help_presses: Arc<Help>,
     threads: Threads,
 }
 
@@ -244,6 +247,19 @@ fn message(text: &Entry, offers: &[&Entry]) -> Outgoing {
     }
 }
 
+/// Dispatch logs the error. A failed claim comes first: only help is sent after one, so a failed
+/// reply would say that someone may be at risk.
+fn handled(
+    claim: Result<Claim, StoreError>,
+    sent: Result<(), SendError>,
+    event: &'static str,
+) -> Result<(), Failure> {
+    claim?;
+    sent?;
+    tracing::info!("{event}");
+    Ok(())
+}
+
 impl Mentions {
     #[must_use]
     pub fn new(
@@ -256,6 +272,7 @@ impl Mentions {
             read_earlier,
             knowledge,
             help: Arc::default(),
+            help_presses: Arc::default(),
             threads: Threads::default(),
         }
     }
@@ -277,7 +294,9 @@ impl Mentions {
             }
         };
         let now = context.clock.now();
-        let claim = limits::claim(&context.store, mention, now).await?;
+        let saved = limits::claim(&context.store, mention, now).await;
+        // If counting failed, only the in-memory help limit can allow an answer.
+        let claim = saved.as_ref().copied().unwrap_or(Claim::Ignore);
         // Only here, because a long text takes a while.
         let at_risk = claim != Claim::Repeated && may_need_help(&mention.text);
         // The limits never keep someone from being pointed to help.
@@ -286,19 +305,15 @@ impl Mentions {
             Claim::Answer => self.choose(mention, at_risk, context).await,
             Claim::Refuse | Claim::Ignore if help() => self.choose(mention, at_risk, context).await,
             Claim::Refuse => message(&self.knowledge.too_many, &[]),
-            Claim::Ignore | Claim::Repeated => {
-                tracing::info!("{HANDLED}");
-                return Ok(());
-            }
+            Claim::Ignore | Claim::Repeated => return handled(saved, Ok(()), HANDLED),
         };
-        if mention.channel == parent {
-            self.reply_in_new_thread(mention, &reply, context).await?;
+        let sent = if mention.channel == parent {
+            self.reply_in_new_thread(mention, &reply, context).await
         } else {
             self.reply_in_same_thread(mention, parent, &reply, context)
-                .await?;
-        }
-        tracing::info!("{HANDLED}");
-        Ok(())
+                .await
+        };
+        handled(saved, sent, HANDLED)
     }
 
     /// Starts a thread from the mention and answers there. If that is refused, answers in the
@@ -436,17 +451,17 @@ impl Mentions {
         // Gone, or no longer approved: ask an officer.
         let entry = self.knowledge.by_id(id);
         let now = context.clock.now();
-        let claim = limits::claim_press(&context.store, press.id, person, now).await?;
-        let help =
-            || entry.is_some_and(Entry::is_safety) && self.help.claim(person, press.id.cast(), now);
+        let saved = limits::claim_press(&context.store, press.id, person, now).await;
+        let claim = saved.as_ref().copied().unwrap_or(Claim::Ignore);
+        let help = || {
+            entry.is_some_and(Entry::is_safety)
+                && self.help_presses.claim(person, press.id.cast(), now)
+        };
         let text = match claim {
             Claim::Answer => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse | Claim::Ignore if help() => entry.unwrap_or(&self.knowledge.no_answer),
             Claim::Refuse => &self.knowledge.too_many,
-            Claim::Ignore | Claim::Repeated => {
-                tracing::info!("{HANDLED_PRESS}");
-                return Ok(());
-            }
+            Claim::Ignore | Claim::Repeated => return handled(saved, Ok(()), HANDLED_PRESS),
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -456,9 +471,8 @@ impl Mentions {
                 ..InteractionResponseData::default()
             }),
         };
-        context.interactions.respond(press, &response).await?;
-        tracing::info!("{HANDLED_PRESS}");
-        Ok(())
+        let sent = context.interactions.respond(press, &response).await;
+        handled(saved, sent, HANDLED_PRESS)
     }
 }
 
@@ -498,13 +512,21 @@ impl Feature for Mentions {
             );
         }
         let (store, clock) = (context.store.clone(), context.clock.clone());
-        let help = self.help.clone();
         let forget = async move {
             loop {
-                help.forget(clock.now());
                 if let Err(error) = limits::forget(&store, clock.now()).await {
                     tracing::error!("old questions could not be deleted: {error}");
                 }
+                tokio::time::sleep(HOURLY).await;
+            }
+        };
+        // Apart, because the database can hang.
+        let (help, help_presses) = (self.help.clone(), self.help_presses.clone());
+        let clock = context.clock.clone();
+        let forget_help = async move {
+            loop {
+                help.forget(clock.now());
+                help_presses.forget(clock.now());
                 tokio::time::sleep(HOURLY).await;
             }
         };
@@ -516,7 +538,7 @@ impl Feature for Mentions {
                 tokio::time::sleep(HOURLY).await;
             }
         };
-        vec![Box::pin(forget), Box::pin(check)]
+        vec![Box::pin(forget), Box::pin(check), Box::pin(forget_help)]
     }
 }
 
@@ -566,30 +588,39 @@ Alpha.
         knowledge::approve(ANSWERS_HERE)
     }
 
+    /// PRIVACY.md promises members at most two hours, whatever the database does.
     #[tokio::test(start_paused = true)]
-    async fn the_hourly_job_forgets_whom_the_bot_pointed_to_help() {
+    async fn whom_the_bot_pointed_to_help_is_forgotten_even_if_the_database_hangs() {
         let fakes = Fakes::new();
         let knowledge = Knowledge::parse(&approved()).unwrap();
         let mentions = Mentions::new(BTreeSet::new(), false, knowledge);
         let now = fakes.context.clock.now();
+        let counts = || [mentions.help.count(), mentions.help_presses.count()];
         assert!(mentions.help.claim(Id::new(1), Id::new(2), now));
-        let job = tokio::spawn(mentions.tasks(&fakes.context).remove(0));
-        // Paused time jumps ahead. The database does not, so wait for the job's part in it.
-        let next_hour = async || {
-            tokio::time::sleep(HOURLY).await;
-            fakes.context.store.call(|_| Ok(())).await.unwrap();
-        };
-        next_hour().await;
-        assert_eq!(mentions.help.count(), 1);
+        assert!(mentions.help_presses.claim(Id::new(1), Id::new(2), now));
+        // Until the end of the test, when `_release` is dropped.
+        let (_release, hang) = std::sync::mpsc::channel::<()>();
+        let store = fakes.context.store.clone();
+        tokio::spawn(async move {
+            let hung = store.call(move |_| {
+                let _ = hang.recv();
+                Ok(())
+            });
+            hung.await
+        });
+        let mut jobs = tokio::task::JoinSet::new();
+        for job in mentions.tasks(&fakes.context) {
+            jobs.spawn(job);
+        }
+        let minutes = |minutes: u64| tokio::time::sleep(Duration::from_secs(minutes * 60));
+        minutes(1).await;
         fakes.clock.advance(60 * 60);
-        // Not every minute: the check of the channels waits as long, and asks Discord.
-        tokio::time::sleep(Duration::from_secs(59 * 60)).await;
-        assert_eq!(mentions.help.count(), 1);
-        next_hour().await;
-        next_hour().await;
-        assert_eq!(mentions.help.count(), 0);
-        assert!(!job.is_finished());
-        job.abort();
+        // Not every minute.
+        minutes(58).await;
+        assert_eq!(counts(), [1, 1]);
+        minutes(2).await;
+        assert_eq!(counts(), [0, 0]);
+        assert!(jobs.try_join_next().is_none());
     }
 
     /// Returns the problems, and the intents of the registered feature.

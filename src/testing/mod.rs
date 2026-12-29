@@ -7,6 +7,7 @@
 pub mod app;
 pub mod gateway;
 pub mod http;
+pub mod local;
 pub mod payloads;
 pub mod privacy;
 
@@ -65,6 +66,21 @@ pub async fn until(condition: impl Fn() -> bool) {
         }
     })
     .await;
+}
+
+/// Waits while paused time stands still. It jumps ahead as soon as the runtime has nothing to do,
+/// and so past every time limit while the database, which has its own thread, still works.
+pub async fn standing_still<T>(future: impl Future<Output = T>) -> T {
+    let keep_busy = async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = future => result,
+        () = keep_busy => unreachable!(),
+    }
 }
 
 /// A clock that moves only when told to.
