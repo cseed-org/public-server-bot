@@ -373,13 +373,13 @@ fn link(tx: &Transaction<'_>, who: Person, membership: &str, now: i64) -> rusqli
             notices::add(tx, who, None, now)?;
             return Ok(Entry::OtherAccount);
         }
-        // Only now, and only for this person. For the address, every wrong code counts for 30 days,
-        // whoever verifies.
-        tx.execute(
-            "UPDATE verification_failures SET cleared = 1 WHERE discord_id = ?1",
-            [sql(who)],
-        )?;
     }
+    // Only now, and only for this person. For the address, every wrong code counts for 30 days,
+    // whoever verifies.
+    tx.execute(
+        "UPDATE verification_failures SET cleared = 1 WHERE discord_id = ?1",
+        [sql(who)],
+    )?;
     tx.execute(
         "DELETE FROM verification_second_accounts WHERE discord_id = ?1",
         [sql(who)],
@@ -438,6 +438,7 @@ pub(super) fn left(db: &mut Connection, who: Person) -> rusqlite::Result<()> {
         "DELETE FROM verification_codes WHERE discord_id = ?1",
         "DELETE FROM verification_roles_due WHERE discord_id = ?1",
         "DELETE FROM verification_second_accounts WHERE discord_id = ?1",
+        "DELETE FROM verification_questions WHERE discord_id = ?1",
         "UPDATE verification_people SET stage = 'invited'
          WHERE discord_id = ?1 AND stage IN ('reminder_due', 'reminder_practiced')",
     ] {

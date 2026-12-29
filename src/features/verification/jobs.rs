@@ -1,9 +1,10 @@
 //! The background job: finds new people, sends invitations and reminders, and gives roles that
-//! are still owed. It also sends members' accounts to the website.
+//! are still owed. It also asks the website about accounts, and sends it members' accounts.
 
 use super::{
     Verification, codes,
     people::{self, Due, Ended, Kind, Seen},
+    questions::{Asking, LINKS_TO_READ},
     ui,
 };
 use crate::{
@@ -29,6 +30,7 @@ const PAUSED: &str = "messages_limited";
 pub(super) struct Rounds {
     started: bool,
     next_check: i64,
+    pub asking: Asking,
 }
 
 fn report(what: &'static str, result: Result<(), Failure>) {
@@ -79,6 +81,10 @@ impl Verification {
                 cleaned.map_err(Into::into),
             );
         }
+        report(
+            "the website will be asked later about accounts",
+            self.ask_website(rounds, context).await,
+        );
         report("a role could not be given", self.owed_roles(context).await);
         report(
             "officers will be told later about a second account",
@@ -90,7 +96,7 @@ impl Verification {
         );
         report(
             "a message could not be sent",
-            self.next_message(context).await,
+            self.next_message(&rounds.asking, context).await,
         );
         report(
             "Discord accounts will be sent to the website later",
@@ -105,7 +111,7 @@ impl Verification {
         loop {
             let page = context.members.page(after).await?;
             let Some(last) = page.last() else {
-                return Ok(());
+                break;
             };
             after = Some(last.user.id);
             let seen: Vec<_> = page
@@ -115,13 +121,19 @@ impl Verification {
             let now = context.clock.now();
             context
                 .store
-                .call(move |db| people::note(db, &seen, now))
+                .call(move |db| people::note(db, &seen, false, now))
                 .await?;
             self.link_again(&page, context).await?;
             if page.len() < PAGE {
-                return Ok(());
+                break;
             }
         }
+        // The bot itself is a member, so an empty list is a mistake.
+        if after.is_some() {
+            let all_noted = |db: &mut _| people::unmark(db, LINKS_TO_READ);
+            context.store.call(all_noted).await?;
+        }
+        Ok(())
     }
 
     async fn owed_roles(&self, context: &Context) -> Result<(), Failure> {
@@ -136,15 +148,16 @@ impl Verification {
         Ok(())
     }
 
-    async fn next_message(&self, context: &Context) -> Result<(), Failure> {
+    async fn next_message(&self, asking: &Asking, context: &Context) -> Result<(), Failure> {
         let now = context.clock.now();
+        let held_since = asking.held_since(now);
         let claimed = context
             .store
             .call(move |db| {
                 if people::marked_since(db, PAUSED, now - PAUSE)? {
                     return Ok(None);
                 }
-                people::claim_message(db, now)
+                people::claim_message(db, held_since, now)
             })
             .await?;
         let Some(due) = claimed else {
