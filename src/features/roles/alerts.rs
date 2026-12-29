@@ -7,7 +7,9 @@ use crate::{
     features::Context,
     health::{PATIENCE, Use},
     officer_channel::HELD_BACK,
-    outbound::{AccountList, Mail, MailSender, MemberAccount, MemberLookup, NOT_SENT, Sent},
+    outbound::{
+        AccountList, Linked, Mail, MailSender, MemberAccount, MemberLookup, NOT_SENT, Sent,
+    },
     store::Store,
 };
 use rusqlite::params;
@@ -16,6 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
 };
+use twilight_model::id::{Id, marker::UserMarker};
 
 const HOUR: i64 = 60 * 60;
 /// While something keeps failing, officers hear about it again this often.
@@ -220,6 +223,14 @@ impl MemberLookup for Watched<dyn MemberLookup> {
             self.signals.note(Service::MemberName, &result);
             result
         })
+    }
+
+    fn linked<'a>(
+        &'a self,
+        accounts: &'a [Id<UserMarker>],
+    ) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        // Not noted: the website may not have this question yet, and the bot asks again later.
+        self.inner.linked(accounts)
     }
 }
 

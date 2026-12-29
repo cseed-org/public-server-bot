@@ -4,6 +4,7 @@ use public_server_bot::testing::{
     BOT, PERSON,
     app::{Setup, TellsWhenStopping, TestApp, channel_line, dm_line},
     http::{FakeHttp, Request},
+    local,
     payloads::{button_json, command_json, form_json, member_json, role, user},
     until, within,
 };
@@ -142,6 +143,32 @@ fn assert_quiet(app: &TestApp) {
 }
 
 #[tokio::test]
+async fn a_member_who_comes_back_gets_the_role_without_a_code() {
+    let services = Services::start(Value::Null).await;
+    let link = json!({"discordId": PERSON.to_string(), "memberId": "m-1"});
+    let known = json!({"links": [link]});
+    services.website.answer(("/account-members", 200, known));
+    let mut app = TestApp::start(services.setup()).await;
+    until(|| app.logs().contains("a round of verification has ended")).await;
+    app.clock.advance(30);
+    app.discord.answer((MEMBER_LINE, 200, member(30)));
+    app.event("GUILD_MEMBER_ADD", member(30)).await;
+    // The next round is at the next start.
+    app.restart().await;
+    app.discord.wait_for(ROLE_LINE, 1).await;
+    app.saved("SELECT 1 FROM members WHERE membership_id = 'm-1'")
+        .await;
+    until(|| {
+        app.logs()
+            .matches("a round of verification has ended")
+            .count()
+            >= 2
+    })
+    .await;
+    assert!(app.discord.matching(&dm_line()).is_empty());
+}
+
+#[tokio::test]
 async fn a_new_member_is_invited_and_verifies_across_restarts() {
     let services = Services::start(json!("m-1")).await;
     let mut app = TestApp::start(services.setup()).await;
@@ -176,7 +203,7 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     let mail = body(&services.resend.requests()[0]);
     assert_eq!(mail["to"], json!([EMAIL]));
     assert_eq!(
-        body(&services.website.requests()[0]),
+        body(&services.website.matching("/member-id")[0]),
         json!({"email": EMAIL})
     );
 
@@ -408,7 +435,7 @@ async fn a_request_that_is_under_way_ends_before_the_bot_stops() {
     setup.features = vec![Arc::new(TellsWhenStopping(stopping.clone()))];
     // The website answers only once the bot is stopping.
     tokio::spawn(async move {
-        let (mut stream, _) = website.accept().await.unwrap();
+        let mut stream = local::accept(&website).await;
         stream.read_u8().await.unwrap();
         asked.send(()).unwrap();
         stopping.notified().await;

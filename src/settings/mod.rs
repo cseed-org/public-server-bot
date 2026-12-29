@@ -15,6 +15,9 @@
 //! through the same checks as they do, and through the checks against Discord. If it passes, it is
 //! saved and the bot restarts with it. Otherwise the bot keeps what it has and tells officers.
 //!
+//! At a start with practice mode off, officers hear what differs from the last time that it was
+//! off, in the channel that was in use then. So they also hear of what changed in practice mode.
+//!
 //! There is one exception: a clear `practiceMode: true` counts at once, whatever else is wrong. It
 //! ends only with a revision that is accepted, also one without the field if the files say `false`.
 
@@ -22,10 +25,11 @@
 mod tests;
 
 use crate::{
+    app,
     config::{Config, ConfigError},
     dashboard::{Dashboard, NoAnswer},
     discord::rest::{BAD_TOKEN, IS_THREAD, NOT_IN_SERVER, Rest},
-    error::SendError,
+    error::{Failure, SendError},
     features::{Context, Registry},
     officer_channel::{ChannelPrivacy, NotPrivate, Viewer},
     outbound::{ChannelMessages as _, Outbound, Outgoing, RoleChanges, Sent},
@@ -42,12 +46,15 @@ use std::{
 };
 use twilight_model::id::{
     Id,
-    marker::{GuildMarker, RoleMarker},
+    marker::{GenericMarker, GuildMarker, RoleMarker},
 };
 
 pub const NAME: &str = "settings";
 
-pub const MIGRATIONS: &[&str] = &[include_str!("0001_settings.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("0001_settings.sql"),
+    include_str!("0002_live.sql"),
+];
 
 /// Reads one setting that was made on this computer.
 pub type Files = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -72,10 +79,13 @@ const ANSWER_MAX: usize = 64 * 1024;
 /// requests, each can take much longer, and turning practice mode on must not wait with it.
 const DISCORD_LIMIT: Duration = Duration::from_secs(120);
 
+/// Telling officers what changed holds up the start.
+const CHANGES_LIMIT: Duration = Duration::from_secs(15);
+
 const TOO_SLOW: SendError = SendError::Temporary("Discord took too long");
 
-/// How many of the roles that can see the officer channel a refusal names. Discord takes 2000
-/// characters.
+/// How many of the roles that can see the officer channel a refusal names, and how many channels a
+/// notice of changes. Discord takes 2000 characters.
 const NAMED: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
@@ -636,6 +646,12 @@ impl Follower {
         let roles = Purposes::of(&chosen.over(&self.files));
         let combined = combine(&self.files, chosen, &self.services);
         let live = combined.is_ok_and(|(config, _)| !config.practice_mode);
+        let viewers = |chosen: &Chosen| {
+            let viewers = chosen.over(&self.files)(VIEWERS).unwrap_or_default();
+            let ids = viewers.split(',').filter_map(|id| id.trim().parse().ok());
+            ids.collect::<BTreeSet<u64>>()
+        };
+        let viewers_changed = viewers(chosen) != viewers(&self.chosen.clone().unwrap_or_default());
         let save = self.store.call(move |db| {
             let transaction = db.transaction()?;
             if live {
@@ -643,12 +659,80 @@ impl Follower {
             }
             transaction.execute(
                 "UPDATE settings_dashboard
-                 SET revision = ?1, settings = ?2, practice = 0, told = ''",
-                params![revision, settings],
+                 SET revision = ?1, settings = ?2, practice = 0, told = '',
+                     viewers_changed = viewers_changed OR ?3",
+                params![revision, settings, viewers_changed],
             )?;
             transaction.commit()
         });
         save.await
+    }
+
+    /// Tells officers how the settings differ from the last live ones, in the channel of those. Call
+    /// it at the start, before the bot connects. In practice mode it does nothing, so the next live
+    /// start tells what changed meanwhile.
+    pub async fn tell_changes(&self) {
+        let limit = self.discord_limit.min(CHANGES_LIMIT);
+        let told = tokio::time::timeout(limit, self.compare_and_tell()).await;
+        if let Err(error) = told.unwrap_or(Err(SendError::Temporary("it took too long"))) {
+            tracing::warn!("officers could not be told about the changed settings: {error}");
+        }
+    }
+
+    /// It first notes that these settings are live, and then tries once. If that fails, or the bot
+    /// stops in between, officers do not hear of it. The other order could tell them twice.
+    async fn compare_and_tell(&self) -> Result<(), SendError> {
+        let Ok((config, mut registry)) = self.current() else {
+            return Ok(());
+        };
+        if config.practice_mode {
+            return Ok(());
+        }
+        let after = without_people(&self.chosen.clone().unwrap_or_default().over(&self.files));
+        let live = after.to_string();
+        let note = self.store.call(move |db| {
+            let transaction = db.transaction()?;
+            let before = transaction.query_row(
+                "SELECT live, viewers_changed FROM settings_dashboard",
+                [],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
+            )?;
+            transaction.execute(
+                "UPDATE settings_dashboard SET live = ?1, viewers_changed = 0",
+                [live],
+            )?;
+            transaction.commit()?;
+            Ok(before)
+        });
+        let (before, viewers_changed) = note.await.map_err(Failure::from)?;
+        // Nothing was live before, or an earlier version of the bot did not note it.
+        let Some(before) = before.and_then(|live| serde_json::from_str::<Value>(&live).ok()) else {
+            return Ok(());
+        };
+        let changes = changes(&before, &after, viewers_changed);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let id = |setting| -> Option<Id<GenericMarker>> {
+            before[field(setting)?.name].as_str()?.parse().ok()
+        };
+        registry.officer_channel = id(CHANNEL).map(Id::cast);
+        // The channel may still be open to the officers from before, but to nobody else from then.
+        registry.officer_audience.allowed.extend(id(OFFICER));
+        let discord = Arc::new(Rest::new(
+            &config.discord_token,
+            config.guild_id,
+            registry.officer_channel,
+            registry.services.discord_host(),
+        ));
+        let outbound = app::outbound(&config, &registry, self.store.clone(), &discord);
+        if let Some(channel) = outbound.officer_channel() {
+            // No connection reports changes yet, but the notice follows this check at once.
+            channel.note_connection(true);
+            channel.check_when_due().await;
+        }
+        let sent = outbound.officer_notice(&change_notice(&changes)).await;
+        sent.map(|_| ())
     }
 
     /// Tells officers about a refused revision, once. True if they still have to hear of it.
@@ -797,6 +881,18 @@ fn as_fields(get: &Files, practice_mode: bool) -> Value {
         (field.name.to_owned(), value)
     });
     Value::Object(fields.collect())
+}
+
+/// The roles and channels in these settings, without who else may see the officer channel: that
+/// can name people, and PRIVACY.md promises that their IDs do not stay.
+fn without_people(get: &Files) -> Value {
+    let mut fields = as_fields(get, false);
+    if let Value::Object(fields) = &mut fields {
+        for setting in [VIEWERS, "PRACTICE_MODE"] {
+            fields.remove(field(setting).map_or("", |field| field.name));
+        }
+    }
+    fields
 }
 
 /// The files with the dashboard's fields in their place, through the same checks as the files.
@@ -954,6 +1050,71 @@ const fn explain(problem: NoAnswer) -> &'static str {
             "the dashboard reported an error, or does not offer settings yet"
         }
         NoAnswer::Unreadable => "the dashboard's answer could not be read",
+    }
+}
+
+/// One line for each setting that differs. `before` and `after` are [`without_people`].
+fn changes(before: &Value, after: &Value, viewers_changed: bool) -> Vec<String> {
+    let changed = |field: &Field| {
+        let what = if field.replaces[0] == VIEWERS {
+            viewers_changed.then(|| "the list changed".to_owned())?
+        } else {
+            // A later version may know more fields.
+            let (old, new) = (ids(before.get(field.name)?), ids(after.get(field.name)?));
+            let without = |ids: &[String], others: &[String]| -> Vec<String> {
+                let ids = ids.iter().filter(|id| !others.contains(id));
+                ids.cloned().collect()
+            };
+            let (added, removed) = (without(&new, &old), without(&old, &new));
+            if added.is_empty() && removed.is_empty() {
+                return None;
+            }
+            match field.replaces[0] {
+                MENTIONS => {
+                    let parts = [("added", added), ("removed", removed)].into_iter();
+                    let parts = parts.filter(|(_, ids)| !ids.is_empty());
+                    let parts = parts.map(|(what, ids)| format!("{what} {}", mentions("#", &ids)));
+                    parts.collect::<Vec<_>>().join("; ")
+                }
+                CHANNEL => format!("{} → {}", mentions("#", &old), mentions("#", &new)),
+                _ => format!("{} → {}", mentions("@&", &old), mentions("@&", &new)),
+            }
+        };
+        Some(format!("**{}**: {what}", field.label))
+    };
+    FIELDS.iter().filter_map(changed).collect()
+}
+
+/// The IDs in one of [`as_fields`].
+fn ids(value: &Value) -> Vec<String> {
+    let one = std::slice::from_ref(value);
+    let ids = value.as_array().map_or(one, Vec::as_slice);
+    ids.iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Discord shows these as names.
+fn mentions(sign: &str, ids: &[String]) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+    let named = ids.iter().take(NAMED).map(|id| format!("<{sign}{id}>"));
+    let mut text = named.collect::<Vec<_>>().join(", ");
+    if ids.len() > NAMED {
+        text += &format!(" and {} more", ids.len() - NAMED);
+    }
+    text
+}
+
+fn change_notice(changes: &[String]) -> Outgoing {
+    Outgoing {
+        text: format!(
+            "**Settings changed**\nThe bot uses the new ones from now on.\n{}",
+            changes.join("\n")
+        ),
+        components: vec![],
     }
 }
 

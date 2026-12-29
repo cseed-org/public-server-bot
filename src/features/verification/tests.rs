@@ -1,13 +1,15 @@
 //! The feature against fakes: every button and form, the limits, restarts and failing services.
 
+mod clock_and_texts;
 mod links;
+mod questions;
 
 use super::*;
 use crate::{
     error::SendError,
     features::custom_id,
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, OfficerChannel},
-    outbound::{Mail, MailSender, MemberLookup, NOT_SENT, Outbound, RoleAction, Senders},
+    outbound::{Linked, Mail, MailSender, MemberLookup, NOT_SENT, Outbound, RoleAction, Senders},
     store::Store,
     testing::{
         CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
@@ -208,6 +210,10 @@ impl MemberLookup for Broken {
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
+        Box::pin(async { Err(self.0) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
         Box::pin(async { Err(self.0) })
     }
 }
@@ -599,6 +605,10 @@ impl MemberLookup for Watching {
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
     }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 #[tokio::test]
@@ -860,6 +870,17 @@ async fn a_right_code_clears_the_wrong_ones() {
     assert_eq!(bot.number(rows).await, 0);
 }
 
+#[tokio::test]
+async fn a_right_code_clears_the_wrong_ones_of_someone_already_linked() {
+    let bot = Bot::new();
+    bot.run("INSERT INTO members VALUES (400, 'm-1', 0)").await;
+    let (_, code) = mailed(&bot.email(PERSON, EMAIL).await).unwrap();
+    bot.code(PERSON, wrong(&code)).await;
+    bot.code(PERSON, &code).await;
+    let counted = "SELECT count(*) FROM verification_failures WHERE cleared = 0";
+    assert_eq!(bot.number(counted).await, 0);
+}
+
 /// Several people try the same address while its owner verifies. They see what they would see
 /// with any other address.
 #[tokio::test]
@@ -1016,6 +1037,10 @@ impl MemberLookup for Crowded {
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -1973,6 +1998,24 @@ fn invite(who: u64) -> Vec<(u64, Vec<String>)> {
 }
 
 impl Bot {
+    /// What the officers' command does: every table with a person, except those ending in _met.
+    async fn forget(&self, who: u64) {
+        let tables = "SELECT group_concat(name) FROM sqlite_schema AS t WHERE type = 'table'
+             AND EXISTS (SELECT 1 FROM pragma_table_info(t.name) WHERE name = 'discord_id')
+             AND name NOT LIKE '%\\_met' ESCAPE '\\'";
+        let store = &self.fakes.context.store;
+        let forgotten = store.call(move |db| {
+            let tables: String = db.query_row(tables, [], |row| row.get(0))?;
+            assert!(tables.contains("verification_people"), "{tables}");
+            for table in tables.split(',') {
+                let delete = format!("DELETE FROM {table} WHERE discord_id = ?1");
+                db.execute(&delete, [who.cast_signed()])?;
+            }
+            Ok(())
+        });
+        forgotten.await.unwrap();
+    }
+
     /// Joins and gets the invitation.
     async fn invited(&mut self, who: u64) {
         self.round().await;
@@ -2074,23 +2117,7 @@ async fn people_missed_during_downtime_are_invited_one_at_a_time() {
 async fn a_forgotten_person_is_not_contacted_again() {
     let mut bot = Bot::new();
     bot.invited(401).await;
-    // What the officers' command does: every table with a person, except those ending in _met.
-    let tables = "SELECT group_concat(name) FROM sqlite_schema AS t WHERE type = 'table'
-         AND EXISTS (SELECT 1 FROM pragma_table_info(t.name) WHERE name = 'discord_id')
-         AND name LIKE 'verification%' AND name NOT LIKE '%\\_met' ESCAPE '\\'";
-    bot.fakes
-        .context
-        .store
-        .call(move |db| {
-            let tables: String = db.query_row(tables, [], |row| row.get(0))?;
-            assert_eq!(tables.split(',').count(), 7, "{tables}");
-            for table in tables.split(',') {
-                db.execute(&format!("DELETE FROM {table} WHERE discord_id = 401"), [])?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
+    bot.forget(401).await;
     bot.send(joined(&newcomer(401, 60))).await.0.unwrap();
     bot.restart();
     assert_eq!(bot.days(5).await, []);
@@ -3477,6 +3504,10 @@ impl MemberLookup for Crashes {
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn linked<'a>(&'a self, _: &'a [Person]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 

@@ -43,6 +43,7 @@ Every test runs offline with synthetic values.
 `cargo test --locked` runs all but the last three. It shows two tests as `ignored`, because they need something from outside: the real dashboard's, which its script runs, and the full-disk test. Run that one with `cargo test --lib -- --ignored`, and with the path of a small file system in `SMALL_DISK`. **It fills that file system**, so use one only for this. In Docker, add `--tmpfs /small:size=1m,mode=1777 -e SMALL_DISK=/small`. Without what they need, both fail.
 
 - Never sleep or depend on speed. Move time with `FakeClock`, and wait with `until` or `FakeHttp::wait_for`.
+- If a test listens on a port by itself, take connections with `testing::local::accept`: other programs on the computer may look at every new port.
 - Collect logs with `Logs::collect` or `TestApp`, never with `tracing::subscriber::set_default` alone: it can miss lines, and hide a leak.
 - For each bug, add a test that fails without the fix. Never ignore or retry one.
 

@@ -7,6 +7,7 @@
 pub mod app;
 pub mod gateway;
 pub mod http;
+pub mod local;
 pub mod payloads;
 pub mod privacy;
 
@@ -18,7 +19,7 @@ use crate::{
     features::Context,
     outbound::{
         AccountList, ChannelHistory, ChannelMessages, DirectMessages, Earlier, HISTORY_LIMIT,
-        InteractionReplies, Mail, MailSender, MemberAccount, MemberLookup, Nicknames,
+        InteractionReplies, Linked, Mail, MailSender, MemberAccount, MemberLookup, Nicknames,
         OfficerNotices, Outbound, Outgoing, RoleChange, RoleChanges, Senders, ServerMembers,
         check_private,
     },
@@ -65,6 +66,21 @@ pub async fn until(condition: impl Fn() -> bool) {
         }
     })
     .await;
+}
+
+/// Waits while paused time stands still. It jumps ahead as soon as the runtime has nothing to do,
+/// and so past every time limit while the database, which has its own thread, still works.
+pub async fn standing_still<T>(future: impl Future<Output = T>) -> T {
+    let keep_busy = async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = future => result,
+        () = keep_busy => unreachable!(),
+    }
 }
 
 /// A clock that moves only when told to.
@@ -127,6 +143,10 @@ pub struct FakeWorld {
     failure: Mutex<Option<SendError>>,
     /// Email to membership ID.
     pub memberships: Mutex<BTreeMap<String, String>>,
+    /// The accounts that the website has stored, with their membership IDs.
+    pub links: Mutex<BTreeMap<Id<UserMarker>, String>>,
+    /// The accounts in each question about memberships.
+    pub questions: Mutex<Vec<Vec<Id<UserMarker>>>>,
     /// The people in the server.
     pub members: Mutex<BTreeMap<Id<UserMarker>, Member>>,
     /// What people wrote before any message, newest first.
@@ -384,6 +404,22 @@ impl MemberLookup for FakeWorld {
         let memberships = self.memberships.lock().unwrap();
         let known = memberships.values().any(|known| known == id);
         self.answer(known.then(|| format!("Name of {id}")))
+    }
+
+    fn linked<'a>(
+        &'a self,
+        accounts: &'a [Id<UserMarker>],
+    ) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        self.questions.lock().unwrap().push(accounts.to_vec());
+        let links = self.links.lock().unwrap();
+        let known = accounts.iter().filter_map(|account| {
+            let membership = links.get(account)?.clone();
+            Some(Linked {
+                account: *account,
+                membership,
+            })
+        });
+        self.answer(known.collect())
     }
 }
 

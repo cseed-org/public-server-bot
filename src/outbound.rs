@@ -221,6 +221,19 @@ pub trait MemberLookup: Send + Sync {
     /// The membership that an email belongs to.
     fn find<'a>(&'a self, email: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>>;
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>>;
+    /// The memberships that these accounts were stored for. At most 100 at a time. One that is
+    /// missing from the answer may still have a membership.
+    fn linked<'a>(
+        &'a self,
+        accounts: &'a [Id<UserMarker>],
+    ) -> Boxed<'a, Result<Vec<Linked>, SendError>>;
+}
+
+/// An account and its membership. No `Debug`, because it says who a member is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Linked {
+    pub account: Id<UserMarker>,
+    pub membership: String,
 }
 
 /// The Discord account of someone who verified. No `Debug`, because it says who a member is.
@@ -312,6 +325,10 @@ impl MemberLookup for NotSetUp {
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Err(NO_LOOKUP) })
     }
+
+    fn linked<'a>(&'a self, _: &'a [Id<UserMarker>]) -> Boxed<'a, Result<Vec<Linked>, SendError>> {
+        Box::pin(async { Err(NO_LOOKUP) })
+    }
 }
 
 /// What a nonce belongs to. Discord drops a message whose nonce it saw in the last minutes, so no
@@ -324,6 +341,7 @@ pub enum NonceFor {
     /// Also verification's alerts that were held back.
     DeletedMeanwhile = 3,
     LeftUnsure = 4,
+    ReadBack = 5,
 }
 
 /// The same for every try at one message, and different for one that gets the same `id` after the
