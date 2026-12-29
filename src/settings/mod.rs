@@ -290,6 +290,47 @@ pub async fn left_over(store: &Store) -> Result<bool, StoreError> {
     left.await
 }
 
+/// Checks the roles in use against everything that they were used for before, and then, if the bot
+/// is live, notes what they are for. False, with a line in the log, if they mix up roles for
+/// members and for officers.
+///
+/// Call it at every start: the files can change without a new revision. In practice mode nobody
+/// gets a role, so nothing is noted and a mistake there can still be corrected.
+pub async fn claim_roles(store: &Store, used: Files, live: bool) -> Result<bool, StoreError> {
+    let roles = Purposes::of(&used);
+    let checked = store.call(move |db| {
+        let transaction = db.transaction()?;
+        let checked = roles.clone().read_earlier(&transaction)?.check(&used);
+        if live && checked.is_ok() {
+            roles.save(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok(checked)
+    });
+    let Err(answer) = checked.await? else {
+        return Ok(true);
+    };
+    let problem = match answer {
+        Answer::Bad(Refusal { field, why, .. }) => {
+            let field = FIELDS.iter().find(|known| known.name == field);
+            let settings = field.map_or(String::new(), |field| field.replaces.join(" or "));
+            format!("{settings} {why}")
+        }
+        _ => "the roles could not be checked".to_owned(),
+    };
+    tracing::error!(
+        "the bot does not start: {problem}; choose another role in bot.env, or in the dashboard \
+         if it is set there, and start the bot again"
+    );
+    Ok(false)
+}
+
+/// The roles in this setting and the others that its field replaces.
+fn roles(get: &Files, setting: &str) -> impl Iterator<Item = Id<RoleMarker>> {
+    let settings = field(setting).map_or(&[][..], |field| field.replaces);
+    settings.iter().filter_map(|name| get(name)?.parse().ok())
+}
+
 /// The roles that have a purpose in these settings.
 #[derive(Clone, Debug, Default)]
 struct Purposes {
@@ -299,10 +340,12 @@ struct Purposes {
 
 impl Purposes {
     fn of(get: &Files) -> Self {
-        let role = |setting: &str| get(setting)?.parse().ok();
         Self {
-            given: GIVEN.into_iter().filter_map(role).collect(),
-            officer: role(OFFICER).into_iter().collect(),
+            given: GIVEN
+                .into_iter()
+                .flat_map(|setting| roles(get, setting))
+                .collect(),
+            officer: roles(get, OFFICER).collect(),
         }
     }
 
@@ -355,8 +398,7 @@ impl Purposes {
             }
         }
         for setting in GIVEN {
-            let role = get(setting).and_then(|id| id.parse().ok());
-            if role.is_some_and(|role| self.officer.contains(&role)) {
+            if roles(get, setting).any(|role| self.officer.contains(&role)) {
                 let why = "this role makes someone an officer, or did before";
                 return Err(refuse_used(setting, why));
             }
@@ -484,15 +526,9 @@ impl Follower {
         Ok((config, registry))
     }
 
-    /// Notes what the roles in use are for, so that no later settings can mix them up. In practice
-    /// mode nobody gets a role, so a mistake can still be corrected.
-    pub async fn remember_roles(&self) -> Result<(), StoreError> {
-        if self.current().is_ok_and(|(config, _)| config.practice_mode) {
-            return Ok(());
-        }
-        let chosen = self.chosen.clone().unwrap_or_default();
-        let roles = Purposes::of(&chosen.over(&self.files));
-        self.store.call(move |db| roles.save(db)).await
+    /// The same settings, to read one by one.
+    pub fn used(&self) -> Files {
+        self.chosen.clone().unwrap_or_default().over(&self.files)
     }
 
     /// Asks for a new revision, and saves it if it is good. True if the bot has to restart.

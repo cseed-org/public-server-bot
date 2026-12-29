@@ -557,27 +557,26 @@ async fn a_database_belongs_to_one_server() {
     assert!(!claim(&rig.store, Id::new(201)).await.unwrap());
 }
 
+/// Runs the bot with these files. It must log this, and then wait, unhealthy and without Discord:
 /// Docker would restart a bot that exits, again and again.
-#[tokio::test]
-async fn the_database_of_another_server_is_not_used() {
-    let rig = Rig::new(&[]).await;
+async fn assert_does_not_start(rig: &Rig, files: &Files, reason: &str) {
     let (logs, _guard) = Logs::collect(Level::INFO);
     let path = |name: &str| rig._dir.path().join(name);
-    claim(&rig.store, Id::new(201)).await.unwrap();
     let database = path("bot.sqlite3").to_str().unwrap().to_owned();
     let health = path("health").to_str().unwrap().to_owned();
-    let own = rig.files.clone();
+    let own = files.clone();
     let files: Files = Arc::new(move |name| match name {
         "DATABASE_FILE" => Some(database.clone()),
         "HEALTH_FILE" => Some(health.clone()),
         _ => own(name),
     });
     let (config, registry) = Config::load_with(&*files, rig.services.clone()).unwrap();
+    let asked = rig.discord.requests().len();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(crate::app::run(config, registry, files, vec![], async {
         let _ = stopped.await;
     }));
-    crate::testing::until(|| logs.text().contains("belongs to another server")).await;
+    crate::testing::until(|| logs.text().contains(reason)).await;
     assert!(!running.is_finished());
     assert!(!crate::health::is_healthy(&path("health")));
     stop.send(()).unwrap();
@@ -586,7 +585,14 @@ async fn the_database_of_another_server_is_not_used() {
         format!("{code:?}"),
         format!("{:?}", std::process::ExitCode::FAILURE)
     );
-    assert_eq!(rig.discord.requests().len(), 0);
+    assert_eq!(rig.discord.requests().len(), asked);
+}
+
+#[tokio::test]
+async fn the_database_of_another_server_is_not_used() {
+    let rig = Rig::new(&[]).await;
+    claim(&rig.store, Id::new(201)).await.unwrap();
+    assert_does_not_start(&rig, &rig.files, "belongs to another server").await;
     assert_eq!(rig.dashboard.requests().len(), 0);
 }
 
@@ -1119,7 +1125,7 @@ async fn a_held_back_notice_is_tried_again_sooner() {
 #[tokio::test]
 async fn the_roles_that_the_bot_ran_with_are_remembered() {
     let rig = rig_with_real_roles().await;
-    rig.follower().await.remember_roles().await.unwrap();
+    assert!(claims_roles(&rig.follower().await).await);
     let [member, officer, one, two, ..] = SPARE.map(|id| id.to_string());
     let rig = Rig {
         files: files(rig._dir.path(), &[("ROLES_OFFICER_ID", &one)]),
@@ -1134,6 +1140,132 @@ async fn the_roles_that_the_bot_ran_with_are_remembered() {
     assert_eq!(refused_field(&follower), "memberRoleId");
     rig.save(3, json!({"memberRoleId": two}));
     assert!(follower.check().await);
+}
+
+/// As at a start with these settings.
+async fn claims_roles(follower: &Follower) -> bool {
+    let live = !practice(follower);
+    claim_roles(&follower.store, follower.used(), live)
+        .await
+        .unwrap()
+}
+
+/// What each role was used for, as saved.
+async fn saved_roles(rig: &Rig) -> Vec<(i64, String)> {
+    let read = rig.store.call(|db| {
+        let mut read = db.prepare("SELECT role_id, purpose FROM settings_roles ORDER BY 1, 2")?;
+        let rows = read.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    });
+    read.await.unwrap()
+}
+
+const FOR_MEMBERS: &str = "the bot does not start: ROLES_OFFICER_ID or \
+    VERIFICATION_OFFICER_ROLE_ID cannot be used: the bot gives this role to members";
+
+/// A start checks the roles whatever the dashboard says, and saves nothing that is wrong.
+#[tokio::test]
+async fn files_that_mix_up_roles_do_not_start_and_can_be_corrected() {
+    let [member, officer, other, ..] = SPARE;
+    for (status, body) in [
+        (503, json!({})),
+        (200, json!({"revision": 0, "settings": null})),
+        (200, json!({"revision": 1, "settings": {}})),
+    ] {
+        let mut rig = rig_with_real_roles().await;
+        rig.answer(status, body);
+        let mut follower = rig.follower().await;
+        follower.check().await;
+        assert!(claims_roles(&follower).await);
+        let (saved, good) = (saved_roles(&rig).await, rig.files.clone());
+
+        for (new, reason) in [
+            (
+                vec![("ROLES_MEMBER_ID", other), (super::OFFICER, member)],
+                FOR_MEMBERS,
+            ),
+            (
+                vec![(super::OFFICER, other), ("ROLES_MENTOR_ID", officer)],
+                "ROLES_MENTOR_ID cannot be used: this role makes someone an officer, or did before",
+            ),
+            (
+                vec![("ROLES_MEMBER_ID", other), (VIEWERS, member)],
+                "ROLES_OFFICER_CHANNEL_VIEWERS cannot be used: 10000000000000021 is a role",
+            ),
+        ] {
+            change_files(&mut rig, &new);
+            assert_does_not_start(&rig, &rig.files, reason).await;
+            assert_eq!(saved_roles(&rig).await, saved, "{reason}");
+            rig.files = good.clone();
+            assert!(claims_roles(&rig.follower().await).await, "{reason}");
+        }
+    }
+}
+
+/// Officers' commands work in practice mode too.
+#[tokio::test]
+async fn practice_mode_does_not_allow_a_mix_up_with_live_roles() {
+    let mut rig = rig_with_real_roles().await;
+    assert!(claims_roles(&rig.follower().await).await);
+    let [member, _, other, ..] = SPARE.map(|id| id.to_string());
+    let mixed_up = [("ROLES_MEMBER_ID", &*other), ("ROLES_OFFICER_ID", &*member)];
+    rig.files = files(rig._dir.path(), &mixed_up);
+    assert!(practice(&rig.follower().await));
+    assert_does_not_start(&rig, &rig.files, FOR_MEMBERS).await;
+}
+
+/// An earlier version could save a mix-up. `docs/deploy/troubleshooting.md` says how to remove it.
+#[tokio::test]
+async fn a_use_that_was_saved_by_mistake_can_be_removed() {
+    let rig = rig_with_real_roles().await;
+    let sql = async |change: &'static str| {
+        let changed = rig.store.call(move |db| db.execute(change, []));
+        assert_eq!(changed.await.unwrap(), 1);
+    };
+    sql("INSERT INTO settings_roles VALUES (10000000000000021, 'officer')").await;
+    assert!(!claims_roles(&rig.follower().await).await);
+    sql("DELETE FROM settings_roles WHERE role_id = 10000000000000021 AND purpose = 'officer'")
+        .await;
+    assert!(claims_roles(&rig.follower().await).await);
+}
+
+/// Without the roles feature there is no dashboard, but verification has roles of its own.
+#[tokio::test]
+async fn verification_alone_does_not_mix_up_roles_either() {
+    let rig = Rig::new(&[]).await;
+    let with_roles = |member: u64, officer: u64| -> Files {
+        let secret = |name: &str| {
+            let path = rig._dir.path().join(name);
+            fs::write(&path, format!("synthetic-{name}-0123456789abcdef")).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let mut settings = HashMap::from([
+            ("DISCORD_GUILD_ID", GUILD.to_string()),
+            ("PRACTICE_MODE", "false".to_owned()),
+            ("VERIFICATION_MEMBER_ROLE_ID", member.to_string()),
+            ("VERIFICATION_OFFICER_ROLE_ID", officer.to_string()),
+            ("VERIFICATION_LOOKUP_URL", URL.to_owned()),
+            ("VERIFICATION_EMAIL_FROM", "bot@example.com".to_owned()),
+        ]);
+        for name in [
+            "DISCORD_TOKEN_FILE",
+            "VERIFICATION_LOOKUP_TOKEN_FILE",
+            "VERIFICATION_RESEND_KEY_FILE",
+            "VERIFICATION_CODE_KEY_FILE",
+            "VERIFICATION_ADDRESS_KEY_FILE",
+        ] {
+            settings.insert(name, secret(name));
+        }
+        Arc::new(move |name| settings.get(name).cloned())
+    };
+    let good = with_roles(MEMBER, OFFICER);
+    let claims = async |files: &Files| claim_roles(&rig.store, files.clone(), true).await;
+    assert!(claims(&good).await.unwrap());
+    let same = with_roles(BUILDER, BUILDER);
+    for mixed_up in [with_roles(BUILDER, MEMBER), same] {
+        assert_does_not_start(&rig, &mixed_up, FOR_MEMBERS).await;
+    }
+    assert!(claims(&good).await.unwrap());
 }
 
 #[test]
@@ -1170,7 +1302,7 @@ async fn a_mix_up_in_practice_mode_can_be_corrected() {
     rig.files = files(rig._dir.path(), &swapped);
     let mut follower = rig.follower().await;
     assert!(practice(&follower));
-    follower.remember_roles().await.unwrap();
+    assert!(claims_roles(&follower).await);
     rig.save(1, json!({"builderRoleId": tried}));
     assert!(follower.check().await);
     let role: i64 = logged.parse().unwrap();
@@ -1184,7 +1316,7 @@ async fn a_mix_up_in_practice_mode_can_be_corrected() {
     assert!(follower.check().await);
     rig.files = corrected;
     let mut follower = rig.follower().await;
-    follower.remember_roles().await.unwrap();
+    assert!(claims_roles(&follower).await);
     for (revision, officer) in (3..).zip([&officer, &tried, &logged]) {
         rig.save(revision, json!({"officerRoleId": officer}));
         assert!(follower.check().await, "{:?}", follower.refused);

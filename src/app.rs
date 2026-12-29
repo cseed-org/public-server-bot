@@ -120,6 +120,7 @@ pub async fn run(
         }
     }
     outbound::install_tls();
+    let mut used = files.clone();
     let mut follower = None;
     if let Some(dashboard) = registry.dashboard.take() {
         let services = registry.services.clone();
@@ -130,10 +131,6 @@ pub async fn run(
             })?;
             // Before the bot does anything with settings that may be out of date.
             following.check().await;
-            following.remember_roles().await.map_err(|error| {
-                tracing::error!("cannot save what the roles are for: {error}");
-            })?;
-            following.tell_changes().await;
             let loaded = following.settings().map_err(|error| {
                 tracing::error!("{error}");
             })?;
@@ -147,6 +144,7 @@ pub async fn run(
             return ExitCode::FAILURE;
         };
         (config, registry) = loaded;
+        used = following.used();
         follower = Some(following);
     } else {
         match settings::left_over(&store).await {
@@ -164,6 +162,20 @@ pub async fn run(
                 tracing::error!("cannot read the settings from the dashboard: {error}");
                 return ExitCode::FAILURE;
             }
+        }
+    }
+    match settings::claim_roles(&store, used, !config.practice_mode).await {
+        Ok(true) => {}
+        Ok(false) => return stay_unhealthy(&config, shutdown).await,
+        Err(error) => {
+            tracing::error!("cannot check or save what the roles are for: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(following) = &follower {
+        tokio::select! {
+            () = &mut shutdown => return ExitCode::SUCCESS,
+            () = following.tell_changes() => {}
         }
     }
     registry.features.extend(extra);

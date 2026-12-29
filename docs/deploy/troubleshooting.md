@@ -22,10 +22,29 @@ If a secret may have leaked, replace it where it comes from.
 | `Discord refused the connection` | Check `discord_token` and **Server Members Intent**. Then `docker compose restart` |
 | `the bot is not in the server` | Check `DISCORD_GUILD_ID`, and invite the bot |
 | `the database belongs to another server` | Go back to that server's ID, or [use a new database](#start-with-a-new-database) |
+| `the bot does not start:` and a role setting | Choose [another role](#a-role-with-two-uses) |
 | `officer notices are held back` | Fix who can see [the officer channel](../roles.md#the-officer-channel). `/roles-summary` names them |
 | `the saved settings from the dashboard cannot be used any more` | It is in practice mode. Fix `bot.env`, or save the settings in the dashboard again |
 | `no dashboard is set up` | It is in practice mode. Set up the roles feature again, or [use a new database](#start-with-a-new-database) |
 | `the database does not work:` | If its file is damaged, [repair it](#a-damaged-database). Otherwise make room on the disk, or check the SD card: the bot recovers by itself |
+
+## A role with two uses
+
+The bot does not start if a role for members was the officer role before, or the other way round, or if a role for members may see the officer channel. Members or officers from before may still have it. Correct `bot.env`, or the dashboard if the role is set there, and run `docker compose up --detach --force-recreate`.
+
+A version up to v0.2.1 could start with such a mistake and save it. Then the bot also refuses the corrected settings. Create a new role for the setting that the log names. Only if you are sure that the role had one of the two uses by mistake, you can keep it and remove that use. You need a root shell (`sudo -i`) and `sqlite3`:
+
+1. Run `docker compose stop` in the bot's folder.
+2. In the root shell, run this with the role's ID. Write `officer` if it was the officer role by mistake, or `given` if it was a role for members by mistake:
+
+   ```sh
+   cd "$(docker volume inspect --format '{{.Mountpoint}}' public-server-bot-rust_state)"
+   sqlite3 bot.sqlite3 "DELETE FROM settings_roles WHERE role_id = ID AND purpose = 'officer'"
+   ```
+
+3. Check who has the role, and run `docker compose up --detach` in the bot's folder.
+
+If the bot gave the role to anyone, it still refuses it as the officer role: its role log says so.
 
 ## Something does not work
 
