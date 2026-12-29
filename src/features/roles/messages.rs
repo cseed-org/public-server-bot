@@ -1,5 +1,5 @@
-//! Everything the feature says. Names of people appear only as Discord mentions, which cannot
-//! ping here, and nothing repeats what a person typed.
+//! Everything the feature says. Names of people appear only as Discord mentions, which ping those
+//! who can see them, and nothing repeats what a person typed.
 
 use super::{
     NAME,
@@ -16,7 +16,7 @@ use crate::{
 use std::fmt::Write as _;
 use twilight_model::{
     channel::message::{
-        AllowedMentions, Component, MessageFlags,
+        Component, MessageFlags,
         component::{ActionRow, Button, ButtonStyle},
     },
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
@@ -468,8 +468,6 @@ fn respond(kind: InteractionResponseType, data: InteractionResponseData) -> Inte
 
 fn content(message: Outgoing) -> InteractionResponseData {
     InteractionResponseData {
-        // Say it here, because the client's default does not cover first responses.
-        allowed_mentions: Some(AllowedMentions::default()),
         content: Some(message.text),
         components: Some(message.components),
         ..InteractionResponseData::default()

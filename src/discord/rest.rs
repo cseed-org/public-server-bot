@@ -33,9 +33,12 @@ use twilight_http::{
     response::{DeserializeBodyError, Response, ResponseFuture},
 };
 use twilight_model::{
-    application::{command::Command, interaction::Interaction},
+    application::{
+        command::Command,
+        interaction::{Interaction, InteractionData},
+    },
     channel::{
-        message::{AllowedMentions, MessageType},
+        message::{AllowedMentions, MentionType, MessageType},
         thread::AutoArchiveDuration,
     },
     guild::{Member, Permissions},
@@ -70,8 +73,17 @@ fn client_builder(token: &SecretString) -> ClientBuilder {
     Client::builder()
         .token(token.expose_secret().to_owned())
         .timeout(REQUEST_TIMEOUT)
-        // Nothing the bot sends may ping anyone.
+        // Nothing may ping anyone, except where `people` is allowed.
         .default_allowed_mentions(AllowedMentions::default())
+}
+
+/// For what officers read. Discord's app has the name for a mention only if the message may
+/// mention that person, and shows a number otherwise. Those who can see it are pinged.
+fn people() -> AllowedMentions {
+    AllowedMentions {
+        parse: vec![MentionType::Users],
+        ..AllowedMentions::default()
+    }
 }
 
 /// `fake_host` is a fake server's address in tests. `None` connects to Discord.
@@ -186,12 +198,13 @@ impl Rest {
         reply_to: Option<Id<MessageMarker>>,
         message: &Outgoing,
         marker: Option<u64>,
+        allowed: AllowedMentions,
     ) -> Result<Id<MessageMarker>, SendError> {
         // twilight has no `enforce_nonce`, and ignores all its other fields when given a body.
         let mut body = json!({
             "content": message.text,
             "components": message.components,
-            "allowed_mentions": AllowedMentions::default(),
+            "allowed_mentions": allowed,
         });
         if let Some(reply_to) = reply_to {
             // If that message is gone by now, this is posted without the reference. With a marker,
@@ -209,6 +222,19 @@ impl Rest {
         let request = request.payload_json(body.as_bytes());
         let sent = self.ask(request, |answer| answer.model()).await?;
         Ok(sent.id)
+    }
+
+    /// Officers get what is in their channel, on a button under a notice too, and the answers to
+    /// their commands. An edit rebuilds who is mentioned, so it needs this as much as the first
+    /// message.
+    fn answer_mentions(&self, to: &Interaction) -> AllowedMentions {
+        let channel = to.channel.as_ref().map(|channel| channel.id);
+        let command = matches!(to.data, Some(InteractionData::ApplicationCommand(_)));
+        if command || (channel.is_some() && channel == self.officer_channel) {
+            people()
+        } else {
+            AllowedMentions::default()
+        }
     }
 
     /// The bot's own ID, which never changes.
@@ -554,7 +580,9 @@ impl DirectMessages for Rest {
                 SendError::Temporary(_) => NOT_SENT,
                 other => other,
             })?;
-            self.create(channel.id, None, message, None).await.map(drop)
+            let allowed = AllowedMentions::default();
+            let sent = self.create(channel.id, None, message, None, allowed);
+            sent.await.map(drop)
         })
     }
 }
@@ -568,9 +596,15 @@ impl ChannelMessages for Rest {
         marker: Option<u64>,
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
-            self.create(channel, reply_to, message, marker)
-                .await
-                .map(drop)
+            self.create(
+                channel,
+                reply_to,
+                message,
+                marker,
+                AllowedMentions::default(),
+            )
+            .await
+            .map(drop)
         })
     }
 
@@ -659,7 +693,7 @@ impl OfficerNotices for Rest {
     ) -> Boxed<'a, Result<Id<MessageMarker>, SendError>> {
         Box::pin(async move {
             let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
-            self.create(channel, None, message, marker).await
+            self.create(channel, None, message, marker, people()).await
         })
     }
 
@@ -670,9 +704,11 @@ impl OfficerNotices for Rest {
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             let channel = self.officer_channel.ok_or(NO_CHANNEL)?;
+            let allowed = people();
             let request = self
                 .client
                 .update_message(channel, notice)
+                .allowed_mentions(Some(&allowed))
                 .content(Some(&message.text))
                 .components(Some(&message.components));
             self.ask(request, unread).await
@@ -776,7 +812,7 @@ impl InteractionReplies for Rest {
             if let Some(data) = &mut response.data
                 && response.kind != InteractionResponseType::Modal
             {
-                data.allowed_mentions = Some(AllowedMentions::default());
+                data.allowed_mentions = Some(self.answer_mentions(to));
             }
             let client = self.client.interaction(to.application_id);
             let request = client.create_response(to.id, &to.token, &response);
@@ -792,8 +828,10 @@ impl InteractionReplies for Rest {
     ) -> Boxed<'a, Result<(), SendError>> {
         Box::pin(async move {
             let client = self.client.interaction(to.application_id);
+            let allowed = self.answer_mentions(to);
             let request = client
                 .update_response(&to.token)
+                .allowed_mentions(Some(&allowed))
                 .content(Some(&message.text))
                 .components(Some(&message.components));
             let explain = |error: &_| Err(answer_error(error));

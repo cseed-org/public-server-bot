@@ -22,7 +22,7 @@ async fn interactions_are_answered_without_pings() {
     ])
     .await;
     let rest = rest(&server);
-    let press = button("verification:start", true);
+    let press = elsewhere(button_json("verification:start", true));
     let private = Some(MessageFlags::EPHEMERAL);
     let mut asks_to_ping = response(UpdateMessage, None);
     asks_to_ping.data.as_mut().unwrap().allowed_mentions = Some(AllowedMentions {
@@ -42,6 +42,46 @@ async fn interactions_are_answered_without_pings() {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         let message = body.get("data").unwrap_or(&body);
         assert_eq!(message["allowed_mentions"]["parse"], json!([]), "{body}");
+    }
+}
+
+/// The same press, in another channel than the officers'.
+fn elsewhere(mut press: Value) -> Interaction {
+    press["channel_id"] = json!("301");
+    press["channel"]["id"] = json!("301");
+    serde_json::from_value(press).unwrap()
+}
+
+/// An edit rebuilds who a message mentions, so without this a name would turn back into a number.
+#[tokio::test]
+async fn answers_to_officers_may_mention_people_and_nothing_else() {
+    use InteractionResponseType::{ChannelMessageWithSource, UpdateMessage};
+    let server = FakeHttp::start(vec![
+        ("/callback", 204, Value::Null),
+        ("PATCH", 200, message("", &[])),
+    ])
+    .await;
+    let rest = rest(&server);
+    let private = Some(MessageFlags::EPHEMERAL);
+    let on_a_notice = button("roles:no:1", true);
+    let command = elsewhere(command_json("roles-summary"));
+    for (press, first) in [
+        (on_a_notice, response(UpdateMessage, None)),
+        (command, response(ChannelMessageWithSource, private)),
+    ] {
+        rest.respond(&press, &first).await.unwrap();
+        InteractionReplies::edit(&rest, &press, &note())
+            .await
+            .unwrap();
+    }
+    for request in server.requests() {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        let message = body.get("data").unwrap_or(&body);
+        assert_eq!(
+            message["allowed_mentions"],
+            json!({"parse": ["users"]}),
+            "{body}"
+        );
     }
 }
 

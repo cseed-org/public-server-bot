@@ -2,8 +2,9 @@
 
 use super::*;
 
+/// Discord gives its app a mentioned person's name only if the message may mention them.
 #[tokio::test]
-async fn messages_go_out_without_pings() {
+async fn only_the_officer_channel_may_mention_people() {
     let server = FakeHttp::start(vec![
         (
             "POST /api/v10/users/@me/channels",
@@ -34,10 +35,20 @@ async fn messages_go_out_without_pings() {
             "PATCH /api/v10/channels/300/messages/500",
         ]
     );
-    for request in &requests[1..] {
-        let body: Value = serde_json::from_str(&request.body).unwrap();
-        assert_eq!(body["allowed_mentions"]["parse"], json!([]), "{body}");
-    }
+    let allowed: Vec<_> = requests[1..]
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            body["allowed_mentions"].clone()
+        })
+        .collect();
+    // People only: no roles, and not everyone.
+    let people = json!({"parse": ["users"]});
+    assert_eq!(
+        allowed,
+        [json!({"parse": []}), people.clone(), people],
+        "the direct message, the notice and its edit"
+    );
 }
 
 #[tokio::test]
@@ -111,7 +122,7 @@ async fn a_nonce_asks_discord_not_to_post_twice() {
     assert_eq!(bodies[1].get("nonce"), None);
     for body in bodies {
         assert_eq!(body["content"], "hello @everyone");
-        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(body["allowed_mentions"], json!({"parse": ["users"]}));
     }
 }
 

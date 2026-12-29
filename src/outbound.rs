@@ -77,7 +77,8 @@ pub(crate) async fn read_json(
     serde_json::from_slice(&read_answer(response, limit).await?).ok()
 }
 
-/// A Discord message. It can never ping anyone.
+/// A Discord message. It pings nobody, except people it mentions in the officer channel or in an
+/// answer to an officer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outgoing {
     pub text: String,

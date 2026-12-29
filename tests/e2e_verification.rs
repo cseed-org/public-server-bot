@@ -122,8 +122,9 @@ async fn answer(app: &TestApp, count: usize) -> String {
 }
 
 /// Only the person who pressed sees an answer in a server, and nothing the bot says can ping.
-/// Forms are exempt, because Discord shows them to that person only.
-fn assert_quiet(app: &TestApp) {
+/// Forms are exempt, because Discord shows them to that person only. `answers` is who the opening
+/// answers may mention.
+fn assert_quiet(app: &TestApp, answers: &Value) {
     let opening = app.discord.matching("/callback");
     let opening: Vec<_> = opening
         .iter()
@@ -133,11 +134,14 @@ fn assert_quiet(app: &TestApp) {
     assert!(!opening.is_empty());
     for response in &opening {
         assert_eq!(response["data"]["flags"], 64, "{response}");
-        assert_eq!(response["data"]["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(response["data"]["allowed_mentions"]["parse"], *answers);
     }
-    for line in [ANSWER_LINE, "/messages"] {
+    for (line, parse) in [
+        (ANSWER_LINE, answers),
+        ("POST /api/v10/channels", &json!([])),
+    ] {
         for message in app.discord.matching(line).iter().map(body) {
-            assert_eq!(message["allowed_mentions"]["parse"], json!([]), "{message}");
+            assert_eq!(message["allowed_mentions"]["parse"], *parse, "{message}");
         }
     }
 }
@@ -234,7 +238,7 @@ async fn a_new_member_is_invited_and_verifies_across_restarts() {
     assert_eq!(services.resend.requests().len(), 1);
     // Its secret is not set.
     assert!(services.website.matching("/links").is_empty());
-    assert_quiet(&app);
+    assert_quiet(&app, &json!([]));
     app.assert_private(&[EMAIL, TYPED, "synthetic.person", &code]);
     assert!(app.history_reads().is_empty());
 }
@@ -371,7 +375,8 @@ async fn an_officer_posts_the_button() {
     );
     app.stop().await;
     assert_eq!(app.discord.matching(&channel_line()).len(), 1);
-    assert_quiet(&app);
+    // An answer to an officer's command, which only they see.
+    assert_quiet(&app, &json!(["users"]));
 }
 
 #[tokio::test]

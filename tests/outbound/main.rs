@@ -18,7 +18,9 @@ use public_server_bot::{
     testing::{
         BOT, CHANNEL, Effect, Fakes, GUILD, Logs, PERSON, TOKEN,
         http::FakeHttp,
-        payloads::{application, button, member_json, message, role, user},
+        payloads::{
+            application, button, button_json, command_json, member_json, message, role, user,
+        },
     },
 };
 use secrecy::ExposeSecret;
@@ -26,6 +28,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
 use tracing::Level;
 use twilight_model::{
+    application::interaction::Interaction,
     channel::message::{AllowedMentions, MentionType, MessageFlags},
     guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
