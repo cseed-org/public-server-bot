@@ -1,5 +1,5 @@
-//! Everything the feature says. Names of people appear only as Discord mentions, which ping those
-//! who can see them, and nothing repeats what a person typed.
+//! Everything the feature says. People are Discord mentions, which ping those who can see them,
+//! except in the role log, which writes their names. Nothing repeats what a person typed.
 
 use super::{
     NAME,
@@ -13,7 +13,7 @@ use crate::{
     officer_channel::{NotPrivate, Viewer},
     outbound::Outgoing,
 };
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 use twilight_model::{
     channel::message::{
         Component, MessageFlags,
@@ -185,21 +185,59 @@ pub fn recovered(service: Service) -> Outgoing {
     text(format!("**Solved: {}** is fine again.", service.name()))
 }
 
-/// Several role changes in one message.
-pub fn role_changes(entries: &[LogEntry]) -> Outgoing {
+/// Characters of a name in the role log.
+const NAME_LENGTH: usize = 32;
+
+/// Letters that show as nothing.
+const BLANK: [char; 4] = ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'];
+
+/// A link to the person's profile that shows their name, or a mention if nothing is left of it.
+/// A stranger chose the name, so it must not end the link, format anything or look like a ping.
+fn named(person: Id<UserMarker>, name: Option<&String>) -> String {
+    let kept: String = name
+        .map_or("", String::as_str)
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|&c| (c.is_alphanumeric() && !BLANK.contains(&c)) || " .-_'".contains(c))
+        .collect();
+    let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = words.chars().take(NAME_LENGTH).collect();
+    let short = short.trim_end();
+    if short.is_empty() {
+        return format!("<@{person}>");
+    }
+    let lower = short.to_lowercase();
+    // A zero-width space, so that it does not read as @everyone or @here.
+    let gap = if lower.starts_with("everyone") || lower.starts_with("here") {
+        "\u{200b}"
+    } else {
+        ""
+    };
+    let short = short.replace('_', "\\_");
+    format!("[@{gap}{short}](<https://discord.com/users/{person}>)")
+}
+
+/// Several role changes in one message. People without a name in `names` are mentions, and so is
+/// everyone if the names would make the message too long.
+pub fn role_changes(entries: &[LogEntry], names: &BTreeMap<Id<UserMarker>, String>) -> Outgoing {
     let mut message = String::from("**Role log**");
     for entry in entries {
-        let (person, role) = (entry.person, entry.role);
+        let role = entry.role;
+        let person = named(entry.person, names.get(&entry.person));
         let _ = match (entry.status.as_str(), entry.added) {
-            ("done", true) => write!(message, "\n<@{person}> got <@&{role}>"),
-            ("done", false) => write!(message, "\n<@{person}> lost <@&{role}>"),
+            ("done", true) => write!(message, "\n{person} got <@&{role}>"),
+            ("done", false) => write!(message, "\n{person} lost <@&{role}>"),
             ("started", _) => write!(
                 message,
-                "\nThe bot stopped while changing <@&{role}> for <@{person}>, so check it"
+                "\nThe bot stopped while changing <@&{role}> for {person}, so check it"
             ),
-            _ => write!(message, "\nFailed: changing <@&{role}> for <@{person}>"),
+            _ => write!(message, "\nFailed: changing <@&{role}> for {person}"),
         };
         let _ = write!(message, " ({}).", entry.reason);
+    }
+    // Discord's limit.
+    if message.chars().count() > 2000 && !names.is_empty() {
+        return role_changes(entries, &BTreeMap::new());
     }
     text(message)
 }
@@ -260,7 +298,7 @@ pub fn summary(
 /// Roles and people named in one message.
 const VIEWERS: usize = 10;
 
-/// Only the officer who asked sees this, so unlike the log it names people.
+/// Only the officer who asked sees this, so it may name who can see the channel.
 fn why_held_back(reason: &NotPrivate) -> String {
     let viewers = match reason {
         NotPrivate::Seen(viewers) => viewers,
