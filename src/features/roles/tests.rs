@@ -1,6 +1,7 @@
 //! The whole feature against fakes, one journey per test.
 
 mod left;
+mod names;
 mod practice;
 mod status;
 
@@ -1316,13 +1317,13 @@ async fn deleting_the_newest_log_entries_does_not_hide_later_ones() {
     let rig = Rig::new(builders([1])).await;
     rig.join(1, &[]);
     rig.tick().await;
-    assert_eq!(rig.notices_with("<@1> got"), 1);
+    assert_eq!(rig.notices_with("users/1>) got"), 1);
     rig.press(&officer("forget:1")).await.unwrap();
     // The next entry gets the deleted one's number.
     let rig = rig.restart(200, builders([2])).await;
     rig.join(2, &[]);
     rig.tick().await;
-    assert_eq!(rig.notices_with("<@2> got"), 1);
+    assert_eq!(rig.notices_with("users/2>) got"), 1);
 }
 
 // Alerts and the role log.
@@ -1766,7 +1767,7 @@ fn messages_fit_discords_limits() {
         }),
     };
     let mut all = vec![
-        messages::role_changes(&entries),
+        messages::role_changes(&entries, &BTreeMap::new()),
         messages::confirm_forget(person, Some(true)),
         messages::confirm_forget(person, None),
         messages::alert(Service::LaunchpadList, &trouble),
@@ -1820,6 +1821,11 @@ enum Fault {
     NotSent,
     /// Posting takes a moment.
     Slow,
+    LookupFails,
+    /// Looking someone up takes far too long.
+    SlowLookup,
+    /// Nobody may be looked up.
+    NoLookups,
     EditRefused,
     /// An officer deletes the person while another one's decision reaches this point.
     DeletedAtResponse,
@@ -1998,6 +2004,13 @@ impl ServerMembers for Quirks {
         Box::pin(async move {
             self.delete_at(Fault::DeletedAtFetch).await;
             self.break_at(true).await;
+            assert!(!self.has(Fault::NoLookups), "{person}");
+            if self.has(Fault::LookupFails) {
+                return Err(SendError::Temporary("Discord could not be reached"));
+            }
+            if self.has(Fault::SlowLookup) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             self.world.fetch(person).await
         })
     }

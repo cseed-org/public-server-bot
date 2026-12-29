@@ -220,7 +220,8 @@ async fn a_code_gives_the_role_and_officers_see_it_in_the_role_log() {
 
     // The officer tools look at every start.
     app.restart().await;
-    notice(&app, &["<@400> got <@&801> (verified by email)."]).await;
+    let link = "[@user-400](<https://discord.com/users/400>)";
+    notice(&app, &[link, "got <@&801> (verified by email)."]).await;
     let shown = "SELECT 1 FROM roles_state WHERE name = 'role-log-shown' AND value > 0";
     app.saved(shown).await;
     app.event("INTERACTION_CREATE", button_json("roles:help:asked", true))
@@ -341,8 +342,8 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     told(&app, "**Approved** by <@901>").await;
     has_role(&app);
     app.restart().await;
-    notice(&app, &["<@401> got <@&801> (verified by email)"]).await;
-    notice(&app, &["<@400> got <@&801> (approved by an officer)"]).await;
+    notice(&app, &["users/401>) got <@&801> (verified by email)"]).await;
+    notice(&app, &["users/400>) got <@&801> (approved by an officer)"]).await;
     app.event("INTERACTION_CREATE", form("email", EMAIL)).await;
     told(&app, "already verified").await;
     app.stop().await;

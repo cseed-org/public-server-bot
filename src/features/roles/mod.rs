@@ -21,7 +21,7 @@ use crate::{
 };
 use alerts::{Alerts, Service, Signals, Watched};
 use dashboard::Dashboard;
-use state::{List, Posted};
+use state::{List, LogEntry, Posted};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -57,6 +57,8 @@ const REVIEW_RETRY: i64 = 60 * 60;
 const CONFIRMED_RETRY: i64 = 10 * 60;
 /// Questions to officers sent in one tick, so that a long list does not flood the channel.
 const POSTS: i64 = 5;
+/// For all the lookups of the names in one role log message.
+const NAMES_WITHIN: Duration = Duration::from_secs(2);
 
 const SETTINGS: [&str; 10] = [
     "ROLES_MEMBER_ID",
@@ -517,7 +519,8 @@ impl Roles {
         let Some(next) = state::next_role_log(store, context.clock.now()).await? else {
             return Ok(());
         };
-        let message = messages::role_changes(&next.entries);
+        let names = names(context, &next.entries).await;
+        let message = messages::role_changes(&next.entries, &names);
         let marker = nonce(NonceFor::RoleLog, next.first_try, 0);
         let sent = context.outbound.officer_question(&message, marker).await;
         self.signals.note(Service::Discord, &sent);
@@ -526,4 +529,24 @@ impl Roles {
         }
         Ok(())
     }
+}
+
+/// The server's names for the people in these entries, as far as Discord gives them in time.
+async fn names(context: &Context, entries: &[LogEntry]) -> BTreeMap<Id<UserMarker>, String> {
+    let mut names = BTreeMap::new();
+    if context.outbound.is_practicing() {
+        return names;
+    }
+    let people: BTreeSet<_> = entries.iter().map(|entry| entry.person).collect();
+    let lookups = async {
+        for person in people {
+            if let Ok(Some(member)) = context.members.fetch(person).await {
+                let name = member.nick.or(member.user.global_name);
+                names.insert(person, name.unwrap_or(member.user.name));
+            }
+        }
+    };
+    // Those not found in time stay mentions.
+    let _ = tokio::time::timeout(NAMES_WITHIN, lookups).await;
+    names
 }
