@@ -26,6 +26,8 @@ const BOT_ROLE: u64 = 805;
 const OFFICER: u64 = 901;
 const OTHER: u64 = 401;
 const DAY: i64 = 24 * 60 * 60;
+/// The bot has saved that officers were shown a request.
+const POSTED: &str = "SELECT 1 FROM roles_requests WHERE posted_at IS NOT NULL";
 const VIEW: u64 = 1 << 10;
 
 const LOOKUP: &str = "https://lookup.example.com";
@@ -338,6 +340,7 @@ async fn a_second_account_and_its_help_request_tell_one_story() {
     assert_eq!(notices(&app, &["This account was linked"]), 0);
     assert!(app.discord.matching(GIVE_PERSON).is_empty());
 
+    app.saved(POSTED).await;
     app.event("INTERACTION_CREATE", officer_presses("yes:1"))
         .await;
     app.discord.wait_for(GIVE_PERSON, 1).await;
@@ -424,6 +427,7 @@ async fn reminders(approved: bool) -> usize {
         .await;
     notice(&app, &["**Help request 1**"]).await;
     if approved {
+        app.saved(POSTED).await;
         app.event("INTERACTION_CREATE", officer_presses("yes:1"))
             .await;
         app.discord.wait_for(GIVE_PERSON, 1).await;
@@ -658,7 +662,7 @@ async fn practice_mode_with_both_features_changes_nothing_outside() {
     told(&app, "Officers have your request").await;
     app.event("INTERACTION_CREATE", officer_presses("yes:1"))
         .await;
-    told(&app, "practice mode is on").await;
+    told(&app, "no record of this message").await;
     app.clock.advance(4 * DAY);
     app.restart().await;
     until(|| app.logs().contains("would send a direct message")).await;
