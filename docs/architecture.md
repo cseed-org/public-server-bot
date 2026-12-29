@@ -33,7 +33,7 @@ Discord ──> discord::run ──bounded queues─> feature handlers ──> O
 
 - `Outbound` enforces [practice mode](configuration.md#practice-mode). Every new kind of outside change goes through its `send` method.
 - In practice mode, senders return `Sent::Practice`, and `open_thread` and `officer_question` return no ID. That does not count as sent: what waited goes out later. A request already on its way when practice mode is turned on still goes out.
-- Messages never ping anyone. A new answer to an interaction in a channel must be private, or `respond` refuses it.
+- Messages ping nobody, except people mentioned in the officer channel and in answers to officers: Discord's app has their names only then. No message pings a role or everyone, and no text there may come from a stranger. A new answer to an interaction in a channel must be private, or `respond` refuses it.
 - HTTP clients come from `services.client()`, which sets timeouts, requires HTTPS and refuses redirects. Addresses come from `services.url(…)`, so that tests can replace them.
 
 **Privacy**

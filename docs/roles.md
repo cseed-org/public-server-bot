@@ -27,6 +27,8 @@ The officer channel gets every role change, notices about second accounts, and w
 
 Notices name people, so they go out only while the bot knows that the channel is private. Until then they wait, the bot is unhealthy, and the log gives the reason.
 
+A person mentioned there is pinged, if they can see the channel. Roles and everyone never are.
+
 **Who may see it:** the officer role, the bot, the server's owner, roles with Administrator, and `ROLES_OFFICER_CHANNEL_VIEWERS`. The Member, Builder and Mentor roles and everyone can never be added. Someone let in by name counts as a stranger, even an officer, unless listed there.
 
 ## Delete a person's data
