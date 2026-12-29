@@ -133,6 +133,7 @@ pub async fn run(
             following.remember_roles().await.map_err(|error| {
                 tracing::error!("cannot save what the roles are for: {error}");
             })?;
+            following.tell_changes().await;
             let loaded = following.settings().map_err(|error| {
                 tracing::error!("{error}");
             })?;
@@ -259,8 +260,13 @@ async fn stay_unhealthy(config: &Config, shutdown: impl Future<Output = ()>) -> 
     ExitCode::FAILURE
 }
 
-fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest>) -> Context {
-    let clock = registry.services.clock.clone();
+/// Sends as these settings say.
+pub(crate) fn outbound(
+    config: &Config,
+    registry: &Registry,
+    store: Store,
+    discord: &Arc<Rest>,
+) -> Outbound {
     let senders = Senders {
         direct_messages: discord.clone(),
         channels: discord.clone(),
@@ -273,17 +279,23 @@ fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest
         nicknames: discord.clone(),
         officers: discord.clone(),
     };
-    let mut outbound = Outbound::new(senders, config.practice_mode, store.clone(), clock.clone());
-    if let Some(channel) = registry.officer_channel {
-        let audience = registry.officer_audience.clone();
-        let channel = OfficerChannel::new(channel, audience, discord.clone());
-        outbound = outbound.with_officer_channel(Arc::new(channel));
-    }
+    let clock = registry.services.clock.clone();
+    let outbound = Outbound::new(senders, config.practice_mode, store, clock);
+    let Some(channel) = registry.officer_channel else {
+        return outbound;
+    };
+    let audience = registry.officer_audience.clone();
+    let channel = OfficerChannel::new(channel, audience, discord.clone());
+    outbound.with_officer_channel(Arc::new(channel))
+}
+
+fn context(config: &Config, registry: &Registry, store: Store, discord: Arc<Rest>) -> Context {
+    let outbound = outbound(config, registry, store.clone(), &discord);
     Context {
         guild: config.guild_id,
         outbound,
         store,
-        clock,
+        clock: registry.services.clock.clone(),
         interactions: discord.clone(),
         members: discord.clone(),
         history: discord,

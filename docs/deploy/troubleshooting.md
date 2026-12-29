@@ -79,11 +79,12 @@ The log says that the file is damaged, or `/roles-forget` that it needs a repair
 3. Start the bot with `docker compose up --detach`. Check the roles in the settings, then turn practice mode off in the same way.
 4. Delete `/root/damaged`.
 
-Roles in Discord stay, and the bot reads the dashboard's settings again. This is lost:
+Roles in Discord stay, and the bot reads the dashboard's settings again. It also asks the website [who verified](../verification.md#accounts-on-the-member-card), and tells officers how many it found, once practice mode is off. If that notice does not come, look for `the website will be asked later about accounts` in the log. People with the Member role whom it could not link cannot verify again while they have it, and another account can use their membership.
 
-- **Who verified.** They keep the Member role, but until they verify again, the bot does not notice when their membership ends, and another account can use it.
+This is lost:
+
 - **Which roles the bot gave.** It does not suggest taking those away.
-- **Who was invited, and who wants no messages.** People in the server get no invitation. Someone who left and returns gets one, **even if they had declined**.
+- **Who was invited, and who wants no messages.** People in the server get no invitation. Someone who left and returns can get one, **even if they had declined**.
 - **What was waiting:** reminders, codes, roles still owed and open requests.
 - **Which roles were used for officers or given out.** The bot can no longer refuse to mix them up.
 

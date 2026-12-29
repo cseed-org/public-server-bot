@@ -71,8 +71,10 @@ Tell the owners and officers first, and **check that the officer role is not one
 
 - **An invitation to everyone who joined since the bot's first start** and has no Member role, one every 20 seconds.
 - **Reminders** that are due.
+- **The Member role** for members who [came back](verification.md#come-back) meanwhile.
 - **Launchpad roles** for everyone on the list, within about 10 minutes.
 - **Requests for help** made meanwhile, to the officers.
+- **One notice of the settings that changed** since the bot was last live, to the officers.
 - **The Discord ID and username of everyone who has verified**, to the website, if `VERIFICATION_LINK_TOKEN_FILE` is set.
 - **Answers to @mentions**, if channels are set.
 
@@ -84,6 +86,7 @@ Under **Settings** → **Discord bot**, for owners. It needs the roles feature a
 - **Turning practice mode on there does nothing while the bot cannot reach the dashboard**, or if the token lacks the scope. Then use the [emergency stop](deploy/troubleshooting.md#emergency-stop).
 - If the bot refuses one field, it uses none of the change and tells officers, in practice mode only in the log. Turning practice mode on works anyway.
 - An empty field takes the value from `bot.env`. So **leave `PRACTICE_MODE=true` there, also on a live bot**: with `false`, going back to the setup's values also ends practice mode.
+- After the restart, officers get one notice of what changed, in the officer channel used until then, also for roles and channels changed in `bot.env`. In practice mode it waits until that is off. The bot tries once: if that fails, or others can see the channel, only the log says so.
 - Before you change the officer channel, deal with its open requests. They are not posted again.
 - A role that the bot gave out can never become the officer role or see the officer channel, and a role that made officers can never be given out. Create a new one. The bot cannot recognise other roles that many people have, so **check who has a role before you make it the officer role**.
 - If the saved settings no longer fit the files, or you take the roles feature out of `bot.env`, the bot stays in practice mode and unhealthy. **But if the dashboard's settings changed nothing, `bot.env` alone counts**, and the bot is live if that says so.
