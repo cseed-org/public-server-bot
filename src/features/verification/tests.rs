@@ -1,6 +1,7 @@
 //! The feature against fakes: every button and form, the limits, restarts and failing services.
 
 mod clock_and_texts;
+mod failures;
 mod links;
 mod questions;
 
@@ -1939,38 +1940,6 @@ async fn when_everything_fails_nothing_is_counted_or_sent() {
     bot.round().await;
     bot.fakes.world.fail_with(None);
     assert_eq!(bot.fakes.world.effects(), []);
-    assert_eq!(
-        bot.number("SELECT count(*) FROM verification_requests")
-            .await,
-        0
-    );
-}
-
-/// Answers the first response, then fails, like an interaction that was lost midway.
-struct LosesEdits(Arc<FakeWorld>);
-
-impl crate::outbound::InteractionReplies for LosesEdits {
-    fn respond<'a>(
-        &'a self,
-        to: &'a Interaction,
-        response: &'a twilight_model::http::interaction::InteractionResponse,
-    ) -> Boxed<'a, Result<(), SendError>> {
-        self.0.respond(to, response)
-    }
-
-    fn edit<'a>(&'a self, _: &'a Interaction, _: &'a Outgoing) -> Boxed<'a, Result<(), SendError>> {
-        Box::pin(async { Err(BROKEN) })
-    }
-}
-
-#[tokio::test]
-async fn a_request_that_could_not_be_answered_sends_nothing() {
-    let mut bot = Bot::new();
-    bot.fakes.context.interactions = Arc::new(LosesEdits(bot.fakes.world.clone()));
-    let form = form("verification:email", &[("value", EMAIL)]);
-    let (result, effects) = bot.send(Incoming::Interaction(Arc::new(form))).await;
-    assert!(result.is_err());
-    assert!(mailed(&effects).is_none());
     assert_eq!(
         bot.number("SELECT count(*) FROM verification_requests")
             .await,

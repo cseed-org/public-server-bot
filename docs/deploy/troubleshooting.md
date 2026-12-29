@@ -56,6 +56,9 @@ If the bot gave the role to anyone, it still refuses it as the officer role: its
 | Codes do not arrive | Practice mode, the key and domain at Resend, the [limits](../verification.md#limits) |
 | No answer to an @mention | The channel, the [permissions](../mentions.md#permissions), the [limits](../mentions.md#limits-and-stored-data) |
 | The dashboard refuses the bot | The tokens expired, were revoked, or lack a scope. A dashboard token also stops when its maker leaves |
+| `the website does not accept what the bot asked`, `the request too large` or `the request's format` | The bot and the website do not agree. Update both. `question=` in the line above says what was asked |
+| `something in front of the website blocked the request` | The firewall rules of the website's host |
+| `Discord stopped waiting for this answer` | Usually Discord's 3 seconds had passed. The line above gives ages in milliseconds. A high `age_at_handler_ms`: the press reached the bot late, or the bot's clock is off. A large step from there to `age_at_send_ms`: the bot was busy. The rest is sending |
 
 ## A damaged database
 
