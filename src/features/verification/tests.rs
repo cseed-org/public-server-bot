@@ -9,9 +9,7 @@ use crate::{
     error::SendError,
     features::custom_id,
     officer_channel::{Audience, ChannelPrivacy, NotPrivate, OfficerChannel},
-    outbound::{
-        Existing, Linked, Mail, MailSender, MemberLookup, NOT_SENT, Outbound, RoleAction, Senders,
-    },
+    outbound::{Linked, Mail, MailSender, MemberLookup, NOT_SENT, Outbound, RoleAction, Senders},
     store::Store,
     testing::{
         CHANNEL, Effect, FakeWorld, Fakes, Logs, PERSON,
@@ -208,10 +206,6 @@ impl MailSender for Broken {
 
 impl MemberLookup for Broken {
     fn find<'a>(&'a self, _: &'a SecretString) -> Boxed<'a, Result<Option<String>, SendError>> {
-        Box::pin(async { Err(self.0) })
-    }
-
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
         Box::pin(async { Err(self.0) })
     }
 
@@ -606,10 +600,6 @@ impl MemberLookup for Watching {
         let answered = !edits(&self.0.effects()).is_empty();
         *self.1.lock().unwrap() = answered;
         Box::pin(async { Ok(None) })
-    }
-
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async { Ok(Existing::default()) })
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
@@ -1043,10 +1033,6 @@ impl MemberLookup for Crowded {
             done.await.unwrap();
             Ok(self.membership.map(str::to_owned))
         })
-    }
-
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async { Ok(Existing::default()) })
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
@@ -3514,10 +3500,6 @@ impl MemberLookup for Crashes {
             assert!(!first, "a synthetic crash about {EMAIL}");
             Ok(Some("m-1".to_owned()))
         })
-    }
-
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async { Ok(Existing::default()) })
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {

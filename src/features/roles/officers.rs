@@ -179,7 +179,9 @@ impl Roles {
             text.push_str(&messages::delete_by_hand(context.guild, &by_hand));
         }
         if left > by_hand.len() {
-            text.push_str("\n\nSome messages to officers still name them. The bot keeps trying.");
+            text.push_str(
+                "\n\nSome messages about requests still name people. The bot keeps trying.",
+            );
         }
         context
             .interactions
@@ -201,7 +203,10 @@ impl Roles {
 
     async fn command(&self, press: &Interaction, context: &Context) -> Result<(), Failure> {
         let Some(InteractionData::ApplicationCommand(command)) = &press.data else {
-            return Err(Failure("a button of the roles feature is not known"));
+            // From another version of the bot.
+            let answer = messages::replace(messages::OLD_BUTTON);
+            context.interactions.respond(press, &answer).await?;
+            return Ok(());
         };
         match command.name.as_str() {
             SUMMARY => {

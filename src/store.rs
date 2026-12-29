@@ -640,6 +640,7 @@ mod tests {
         "verification 4 e4aa369e64397120fee33bc0c6a0e94ee6baaf5403ebc10e5833b61d008b2c64",
         "roles 1 2c3e389cc14c954e374fa7d04b7e91e3ffe3d4f393fcbbf3ba737c695d2ac129",
         "roles 2 bfcfca4621d56ae5e12da533690f2e3faa211df6bad48c103e896abcfbdbeb63",
+        "roles 3 513d53df7f49713ccb870aeec73419d4bb5117150813f71954b4979079137f6d",
         "mentions 1 69c21f067c8657a43bffa22f8cad6e83ef7493e6a18e2e7ed374b5ae4c336d77",
         "mentions 2 024a44e03979d243efa77365b3a86dce1245ef3b5ef13dc760f00c7847d0fa67",
         "settings 1 8ff91cd403e707edda2b0f70abbd9dedeef2f3e360d03cba27f52dfbcb9f0430",

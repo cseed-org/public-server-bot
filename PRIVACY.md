@@ -60,7 +60,6 @@ The bot answers only in channels that the officer dashboard's owners or whoever 
   - When the bot sees you join and does not know your membership, it sends your Discord ID to the website, for up to about a day, to learn whether it belongs to one. If it does, and neither the website nor the bot has another account for that membership, you get the Member role, and the bot stores the membership again, also if officers had deleted it. The website does not store the question.
   - When you ask for a code, the bot sends it the address you typed and gets back a membership ID, or nothing.
   - For **Use my cseed name**, it sends your membership ID, gets back your name, and sets that as your nickname.
-  - It regularly sends linked memberships' IDs, to learn which still exist.
   - If this is turned on, it sends your Discord ID and username once you have verified, and later a changed username, normally within about 6 hours. The website keeps them with your membership, so that officers can see which account is yours. They stay after you leave the server and after the bot has deleted its own data, until [you ask for that](#how-to-have-your-data-deleted), another account verifies with your membership, or your membership is deleted.
 - **The officer dashboard** gives the bot the Launchpad list, by Discord ID, for the roles. The bot does not store that list.
   - The bot tells the dashboard its settings. If they let you see the officer channel by your Discord ID, they include it, also if it is only in the bot's own setup.

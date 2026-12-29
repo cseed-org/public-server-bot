@@ -34,7 +34,7 @@ The bot of cseed's public Discord server. It checks by email that someone is a c
 **By itself**
 
 - Give the Builder and Mentor roles to the people [on the Launchpad list](docs/roles.md#launchpad-roles), every 10 minutes.
-- Check once a day for memberships and Launchpad places that ended, and ask officers about them.
+- Check once a day for Launchpad places that ended, and ask officers about them.
 - [Delete a person's data](docs/roles.md#people-who-leave) 30 days after they leave the server.
 - Hold officer notices back while anyone else can [see the officer channel](docs/roles.md#the-officer-channel).
 - Send nothing and change no roles in [practice mode](docs/configuration.md#practice-mode), with a few exceptions. It is on until someone turns it off.

@@ -18,9 +18,9 @@ use crate::{
     features::parse_custom_id,
     officer_channel::{NotPrivate, OfficerChannel, Viewer},
     outbound::{
-        AccountList, Existing, InteractionReplies, Linked, Mail, MailSender, MemberLookup,
-        NOT_SENT, NotSetUp, OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange,
-        RoleChanges, Senders, ServerMembers,
+        AccountList, InteractionReplies, Linked, Mail, MailSender, MemberLookup, NOT_SENT,
+        NotSetUp, OfficerNotices, Outbound, Outgoing, RoleAction, RoleChange, RoleChanges, Senders,
+        ServerMembers,
     },
     store::Store,
     testing::{
@@ -182,11 +182,6 @@ impl Rig {
     fn membership(&self, id: &str) {
         let mut memberships = self.fakes.world.memberships.lock().unwrap();
         memberships.insert(format!("{id}@example.com"), id.to_owned());
-    }
-
-    fn lapse(&self, id: &str) {
-        let mut memberships = self.fakes.world.memberships.lock().unwrap();
-        memberships.remove(&format!("{id}@example.com"));
     }
 
     async fn sql<T: Send + 'static>(
@@ -581,86 +576,96 @@ async fn a_much_shorter_list_needs_an_officers_word() {
     assert_eq!(rig.changes().len(), 10, "nothing is removed by itself");
 }
 
-#[tokio::test]
-async fn a_lapsed_membership_is_reviewed() {
-    let rig = Rig::new(builders([])).await;
-    // More than one question to the website holds.
-    for id in 1..=150 {
-        rig.link(id, &format!("m-{id}"), true).await;
-        rig.join(id, &[MEMBER]);
+/// The bot right after an update from a version that asked about memberships that had ended. No
+/// background job has run yet. Everyone has `role`, which those questions are about.
+async fn after_the_membership_reviews(role: u64) -> Rig {
+    let mut rig = Rig::new(builders([9])).await;
+    rig.sql(move |db| {
+        db.execute_batch(&format!(
+            "INSERT INTO roles_requests
+                 (discord_id, role_id, reason, status, posted_at, message_id, channel_id, kind,
+                  created_at)
+             VALUES (1, {role}, 'not-a-member', 'open', 0, 71, {CHANNEL}, 'review', 0),
+                 (2, {role}, 'not-a-member', 'open', NULL, NULL, NULL, 'review', 0),
+                 (3, {role}, 'not-a-member', 'claimed', 0, 73, {CHANNEL}, 'review', 0),
+                 (4, {role}, 'not-a-member', 'no', 0, 74, {CHANNEL}, 'review', 0),
+                 (5, {MENTOR}, 'not-in-launchpad', 'open', 0, 75, {CHANNEL}, 'review', 0),
+                 (6, {MEMBER}, 'asked', 'open', 0, 76, {CHANNEL}, 'help', 0);
+             DELETE FROM migrations WHERE owner = 'roles' AND number >= 3;"
+        ))
+    })
+    .await;
+    for id in 1..=4 {
+        rig.join(id, &[role]);
     }
-    // Lapsed, but one does not have the role and the other is not in the server.
-    for id in [151, 152] {
-        rig.link(id, &format!("m-{id}"), false).await;
-    }
-    rig.join(151, &[]);
-    rig.lapse("m-120");
-    rig.tick().await;
-    assert_eq!(rig.requests().await, ["review 120 open"]);
-    let question = rig.notices().pop().unwrap();
-    assert!(question.text.contains("membership list"));
-    assert_eq!(buttons(&question), ["roles:yes:1", "roles:no:1"]);
-    assert_eq!(rig.changes(), []);
-
-    rig.press(&officer("yes:1")).await.unwrap();
-    assert_eq!(rig.changes(), [(120, MEMBER, RoleAction::Remove)]);
-    assert_eq!(rig.requests().await, ["review 120 yes"]);
-    let settled = rig.last_edit();
-    assert!(
-        settled
-            .text
-            .contains(&format!("**Removed** by <@{OFFICER}>"))
-    );
-    assert_eq!(settled.components, []);
+    let path = rig.fakes.dir.path().join("bot.sqlite3");
+    rig.fakes.context.store = Store::open(&path).unwrap();
+    rig
 }
 
-#[tokio::test]
-async fn a_broken_membership_list_reviews_nobody() {
-    let rig = Rig::new(builders([])).await;
-    for id in 1..=20 {
-        rig.link(id, &format!("m-{id}"), true).await;
-        rig.join(id, &[MEMBER]);
-    }
-    rig.tick().await;
-    // An error.
-    let failure = Some(SendError::Temporary("synthetic"));
-    rig.fakes.world.fail_with(failure);
-    rig.next_day().await;
-    rig.fakes.world.fail_with(None);
-    // Empty.
-    let all = std::mem::take(&mut *rig.fakes.world.memberships.lock().unwrap());
-    rig.next_day().await;
-    assert_eq!(rig.notices_with("Problem: The membership list"), 1);
-    // The linked people are there, but the list as a whole shrank.
-    *rig.fakes.world.memberships.lock().unwrap() = all;
-    for id in 100..200 {
-        rig.membership(&format!("m-{id}"));
-    }
-    rig.next_day().await;
-    assert_eq!(rig.notices_with("Solved: The membership list"), 1);
-    for id in 100..200 {
-        rig.lapse(&format!("m-{id}"));
-    }
-    rig.lapse("m-1");
-    rig.next_day().await;
-    let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members"));
-    // Many linked people are gone from a list of the usual length.
-    for id in 1..=8 {
-        rig.lapse(&format!("m-{id}"));
-    }
-    for id in 200..308 {
-        rig.membership(&format!("m-{id}"));
-    }
-    rig.next_day().await;
-    let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
+const AFTER_THE_REVIEWS: [&str; 6] = [
+    "review 1 closed",
+    "review 2 closed",
+    "review 3 closed",
+    "review 4 no",
+    "review 5 open",
+    "help 6 open",
+];
 
-    assert_eq!(rig.requests().await, [""; 0]);
-    assert_eq!(rig.changes(), []);
-    rig.accept("members", 2).await.unwrap();
+#[tokio::test]
+async fn an_update_ends_the_questions_about_memberships() {
+    let rig = after_the_membership_reviews(MEMBER).await;
+    assert_eq!(rig.requests().await, AFTER_THE_REVIEWS);
+    let summary = from(command_json(officers::SUMMARY), OFFICER, &[OFFICER_ROLE]);
+    rig.press(&summary).await.unwrap();
+    assert!(rig.last_response().1.contains("Role reviews: 1"));
+
+    // Practice mode changes no message, and forgets none.
+    let rig = rig.restart_with(true).await;
+    rig.minutes(15).await;
+    assert_eq!(officer_edits(&rig), []);
+    let rig = rig.restart_with(false).await;
+    rig.minutes(15).await;
+    // Their buttons are gone, and the one that was not posted never is.
+    let closed = [messages::taken_out(1), messages::taken_out(3)];
+    assert_eq!(officer_edits(&rig), closed);
+    assert_eq!(rig.notices(), []);
+    assert_eq!(rig.requests().await, AFTER_THE_REVIEWS);
+}
+
+/// Also if the role is one that the bot now gives to builders.
+#[tokio::test]
+async fn an_old_question_about_a_membership_decides_nothing() {
+    for role in [MEMBER, BUILDER] {
+        let rig = after_the_membership_reviews(role).await;
+        for action in ["yes:1", "no:1", "yes:3", "no:3", "yes:4"] {
+            rig.press(&officer(action)).await.unwrap();
+            assert!(rig.last_response().1.contains("or it was closed"));
+        }
+        // The question about the whole list.
+        rig.press(&officer("accept:members:7")).await.unwrap();
+        let (kind, text, _) = rig.last_response();
+        assert_eq!(kind, InteractionResponseType::UpdateMessage);
+        assert_eq!(text, messages::OLD_BUTTON);
+        assert_eq!(rig.requests().await, AFTER_THE_REVIEWS);
+        assert_eq!(rig.changes(), []);
+    }
+}
+
+/// The people were not deleted, so officers may not be told so.
+#[tokio::test]
+async fn officers_delete_what_the_bot_cannot_change_after_the_update() {
+    let mut rig = after_the_membership_reviews(MEMBER).await;
+    rig.roles.settings.channel = Id::new(CHANNEL + 1);
     rig.tick().await;
-    assert_eq!(rig.requests().await.len(), 8);
+    rig.tick().await;
+    let [notice] = rig.notices().try_into().unwrap();
+    for message in [71, 73] {
+        let link = format!("/{GUILD}/{CHANNEL}/{message}");
+        assert!(notice.text.contains(&link), "{}", notice.text);
+    }
+    assert!(notice.text.contains("closed requests"), "{}", notice.text);
+    assert!(!notice.text.contains("deleted person"), "{}", notice.text);
 }
 
 #[tokio::test]
@@ -1476,14 +1481,12 @@ async fn other_features_services_are_watched() {
     };
     assert!(mail.send(&letter).await.is_err());
     assert!(lookup.find(&letter.to).await.is_err());
-    assert!(lookup.existing(&[]).await.is_err());
     assert!(lookup.display_name("m-1").await.is_err());
     assert!(accounts.save(&[]).await.is_err());
     alerts.report(&signals, &fakes.context).await;
     let failing = [
         Service::Email,
         Service::Membership,
-        Service::MembershipCheck,
         Service::MemberName,
         Service::Accounts,
     ];
@@ -1818,8 +1821,6 @@ enum Fault {
     /// Posting takes a moment.
     Slow,
     EditRefused,
-    /// The website says that fewer people exist than it just named.
-    TotalTooSmall,
     /// An officer deletes the person while another one's decision reaches this point.
     DeletedAtResponse,
     DeletedAtFetch,
@@ -2048,16 +2049,6 @@ impl MemberLookup for Quirks {
         self.world.find(email)
     }
 
-    fn existing<'a>(&'a self, ids: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async move {
-            let mut answer = self.world.existing(ids).await?;
-            if self.has(Fault::TotalTooSmall) {
-                answer.total = answer.ids.len() as u64 - 1;
-            }
-            Ok(answer)
-        })
-    }
-
     fn display_name<'a>(&'a self, id: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         self.world.display_name(id)
     }
@@ -2144,26 +2135,28 @@ impl Rig {
     }
 }
 
+/// The Launchpad list with these builders, and mentors who are not in the server.
+fn crowd(people: impl IntoIterator<Item = u64>, mentors: impl IntoIterator<Item = u64>) -> Value {
+    let people = people.into_iter().map(|id| entry(id, "builder"));
+    let mentors = mentors.into_iter().map(|id| entry(id, "mentor"));
+    json!({ "roles": people.chain(mentors).collect::<Vec<_>>() })
+}
+
 #[tokio::test]
 async fn a_partial_list_after_growth_reviews_nobody() {
-    let rig = Rig::new(builders([])).await;
-    rig.link_all(1..=5).await;
-    for id in 1000..1200 {
-        rig.membership(&format!("m-{id}"));
-    }
-    rig.tick().await;
-    // Launch week. The next answer knows 10 of the 100, and its total is as usual.
-    rig.link_all(6..=100).await;
-    for id in 11..=100 {
-        rig.lapse(&format!("m-{id}"));
-    }
+    let rig = Rig::new(crowd(1..=5, 1000..1200)).await;
+    rig.give(1..=5, BUILDER).await;
+    // Launch week. The next answer knows 10 of the 100, and its length is as usual.
+    rig.list(crowd(1..=100, 1000..1200));
+    rig.give(6..=100, BUILDER).await;
+    rig.list(crowd(1..=10, 1000..1200));
     rig.next_day().await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
     assert!(alert.text.contains("up for review: 90"), "{}", alert.text);
     // It keeps looking, but asks once a day.
     rig.minutes(180).await;
-    assert_eq!(rig.notices_with("Problem: The membership list"), 1);
+    assert_eq!(rig.notices_with("Problem: The Launchpad list"), 1);
     assert_eq!(rig.requests().await, [""; 0]);
 }
 
@@ -2227,7 +2220,7 @@ async fn no_part_of_a_list_puts_many_people_up_for_review() {
     let mut numbers = Numbers(11);
     let mut asked_about_someone = 0;
     for _ in 0..30 {
-        let (builders, members) = (1 + numbers.below(25), 1 + numbers.below(25));
+        let builders = 1 + numbers.below(25);
         let part = |numbers: &mut Numbers, people: std::ops::RangeInclusive<u64>| -> Vec<u64> {
             let kept = [50, 90, 98, 100][usize::try_from(numbers.below(4)).unwrap()];
             people.filter(|_| numbers.below(100) < kept).collect()
@@ -2240,29 +2233,15 @@ async fn no_part_of_a_list_puts_many_people_up_for_review() {
         };
         let first: Vec<u64> = (1..=builders).collect();
         let rig = Rig::new(list(&first)).await;
-        for id in 1000..1000 + numbers.below(100) {
-            rig.membership(&format!("m-{id}"));
-        }
-        rig.link_all(101..=100 + members).await;
         rig.give(1..=builders, BUILDER).await;
         for _ in 0..4 {
             rig.list(list(&part(&mut numbers, 1..=builders)));
-            let there = part(&mut numbers, 101..=100 + members);
-            for id in 101..=100 + members {
-                if there.contains(&id) {
-                    rig.membership(&format!("m-{id}"));
-                } else {
-                    rig.lapse(&format!("m-{id}"));
-                }
-            }
             rig.next_day().await;
-            for (role, size) in [(BUILDER, builders), (MEMBER, members)] {
-                let reviews = state::reviews(&rig.fakes.context.store, Id::new(role)).await;
-                let waiting = reviews.unwrap().people.len() as u64;
-                let allowed = (size / 5).max(1);
-                assert!(waiting <= allowed, "{waiting} of {size}");
-                asked_about_someone += waiting;
-            }
+            let reviews = state::reviews(&rig.fakes.context.store, Id::new(BUILDER)).await;
+            let waiting = reviews.unwrap().people.len() as u64;
+            let allowed = (builders / 5).max(1);
+            assert!(waiting <= allowed, "{waiting} of {builders}");
+            asked_about_someone += waiting;
         }
         assert!(
             rig.changes()
@@ -2275,28 +2254,20 @@ async fn no_part_of_a_list_puts_many_people_up_for_review() {
 
 #[tokio::test]
 async fn one_answer_covers_everything_wrong_with_a_list() {
-    let rig = Rig::new(builders([])).await;
-    rig.link_all(1..=20).await;
-    for id in 100..200 {
-        rig.membership(&format!("m-{id}"));
-    }
-    rig.tick().await;
-    // Both the whole list and the part about linked people shrink.
-    for id in (100..200).chain(1..=8) {
-        rig.lapse(&format!("m-{id}"));
-    }
+    let rig = Rig::new(crowd(1..=20, 100..200)).await;
+    rig.give(1..=20, BUILDER).await;
+    // Both the whole list and the part about builders shrink.
+    rig.list(builders(9..=20));
     rig.next_day().await;
-    rig.accept("members", 1).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 8);
     // The officer said yes to that list only.
-    for id in 9..=14 {
-        rig.lapse(&format!("m-{id}"));
-    }
+    rig.list(builders(15..=20));
     rig.next_day().await;
     assert_eq!(rig.requests().await.len(), 8);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
 }
 
 #[tokio::test]
@@ -2340,17 +2311,6 @@ async fn an_answer_right_after_a_restart_counts() {
     rig.tick().await;
     let alert = rig.notices().pop().unwrap();
     assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
-}
-
-#[tokio::test]
-async fn a_total_smaller_than_the_people_found_is_a_fault() {
-    let mut rig = Rig::new(builders([])).await;
-    rig.link_all(1..=20).await;
-    rig.lapse("m-1");
-    quirks(&mut rig, Fault::TotalTooSmall);
-    rig.tick().await;
-    assert_eq!(rig.requests().await, [""; 0]);
-    assert_eq!(rig.notices_with("Problem: The membership list"), 1);
 }
 
 #[tokio::test]
@@ -2621,32 +2581,20 @@ async fn someone_who_is_back_on_the_list_keeps_the_role() {
     assert!(rig.last_edit().text.contains("on the list again"));
     assert_eq!(rig.requests().await, ["review 1 closed"]);
     assert_eq!(rig.changes().len(), 2, "nothing was removed");
-
-    // Membership.
-    let rig = Rig::new(builders([])).await;
-    rig.link_all(1..=10).await;
-    rig.lapse("m-3");
-    rig.tick().await;
-    assert_eq!(rig.requests().await, ["review 3 open"]);
-    let all = std::mem::take(&mut *rig.fakes.world.memberships.lock().unwrap());
-    rig.press(&officer("yes:1")).await.unwrap();
-    assert_eq!(
-        rig.requests().await,
-        ["review 3 open"],
-        "an empty list is a fault"
-    );
-    *rig.fakes.world.memberships.lock().unwrap() = all;
-    rig.membership("m-3");
-    rig.press(&officer("yes:1")).await.unwrap();
-    assert_eq!(rig.requests().await, ["review 3 closed"]);
-    assert_eq!(rig.changes(), []);
 }
 
 #[tokio::test]
 async fn a_role_taken_by_an_officer_is_no_longer_the_bots() {
     let rig = reviewed_builder().await;
+    let question = rig.notices().pop().unwrap();
+    assert!(question.text.contains("no longer on the Launchpad list"));
+    assert_eq!(buttons(&question), ["roles:yes:1", "roles:no:1"]);
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes()[2..], [(1, BUILDER, RoleAction::Remove)]);
+    let settled = rig.last_edit();
+    let outcome = format!("**Removed** by <@{OFFICER}>");
+    assert!(settled.text.contains(&outcome), "{}", settled.text);
+    assert_eq!(settled.components, []);
     // Someone gives it back by hand. That one is not for the bot to review.
     rig.next_day().await;
     assert_eq!(rig.requests().await, ["review 1 yes"]);
@@ -2985,19 +2933,6 @@ async fn an_empty_launchpad_list_is_fine_once_nobody_has_the_role() {
 }
 
 #[tokio::test]
-async fn an_empty_membership_list_has_no_button() {
-    let rig = Rig::new(builders([])).await;
-    rig.link_all(1..=3).await;
-    rig.tick().await;
-    rig.fakes.world.memberships.lock().unwrap().clear();
-    rig.next_day().await;
-    let alert = rig.notices().pop().unwrap();
-    assert!(alert.text.contains("looks like a fault"), "{}", alert.text);
-    assert_eq!(buttons(&alert), [""; 0]);
-    assert_eq!(rig.requests().await, [""; 0]);
-}
-
-#[tokio::test]
 async fn a_help_request_says_whether_the_account_is_linked() {
     const LINKED: &str = "This account was linked to a membership earlier. The bot has \
                           not checked whether it is still valid.";
@@ -3029,10 +2964,6 @@ impl MemberLookup for HalfDown {
         email: &'a secrecy::SecretString,
     ) -> Boxed<'a, Result<Option<String>, SendError>> {
         self.0.find(email)
-    }
-
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async { Err(SendError::Refused("synthetic")) })
     }
 
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
@@ -3067,25 +2998,6 @@ async fn a_verification_does_not_solve_the_failing_name_lookup() {
 }
 
 #[tokio::test]
-async fn a_verification_does_not_solve_the_failing_daily_check() {
-    let mut rig = Rig::new(builders([])).await;
-    rig.link_all(1..=5).await;
-    let lookup = Watched::<dyn MemberLookup> {
-        inner: Arc::new(HalfDown(rig.fakes.world.clone())),
-        signals: rig.roles.signals.clone(),
-    };
-    rig.fakes.context.member_lookup = Arc::new(lookup);
-    for _ in 0..23 {
-        rig.minutes(30).await;
-        let lookup = &rig.fakes.context.member_lookup;
-        lookup.find(&"someone@example.com".into()).await.unwrap();
-        rig.minutes(30).await;
-    }
-    assert_eq!(rig.notices_with("Problem: The website"), 1);
-    assert_eq!(rig.notices_with("Solved"), 0);
-}
-
-#[tokio::test]
 async fn a_deletion_names_what_stays() {
     let rig = reviewed_builder().await;
     let mut command = command_json(officers::FORGET);
@@ -3111,20 +3023,14 @@ async fn a_deletion_names_what_stays() {
     assert!(!answer.contains("this channel"), "{answer}");
 }
 
-/// Twenty linked people, of whom 1 to 8 are missing. Officers were asked with question 1.
+/// Twenty builders, of whom 1 to 8 are missing. Officers were asked with question 1.
 async fn eight_missing() -> Rig {
-    let rig = Rig::new(builders([])).await;
-    rig.link_all(1..=20).await;
-    for id in 100..200 {
-        rig.membership(&format!("m-{id}"));
-    }
-    rig.tick().await;
-    for id in 1..=8 {
-        rig.lapse(&format!("m-{id}"));
-    }
+    let rig = Rig::new(crowd(1..=20, 100..200)).await;
+    rig.give(1..=20, BUILDER).await;
+    rig.list(crowd(9..=20, 100..200));
     rig.next_day().await;
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members"));
+    assert_eq!(buttons(&alert), rig.questions("launchpad"));
     assert!(
         alert
             .text
@@ -3133,39 +3039,41 @@ async fn eight_missing() -> Rig {
     rig
 }
 
+/// The list if 1 to 7 and 9 are missing: as many as before, but others.
+fn others_missing() -> Value {
+    crowd((8..=20).filter(|id| *id != 9), 100..200)
+}
+
 #[tokio::test]
 async fn a_confirmation_covers_only_the_people_it_was_about() {
     let rig = eight_missing().await;
-    rig.accept("members", 1).await.unwrap();
-    // As many are missing, but others.
-    rig.membership("m-8");
-    rig.lapse("m-9");
+    rig.accept("launchpad", 1).await.unwrap();
+    rig.list(others_missing());
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
 }
 
 #[tokio::test]
 async fn a_button_stays_good_while_the_same_people_are_missing() {
     let rig = eight_missing().await;
-    // New signups, and restarts.
-    for id in 300..303 {
-        rig.membership(&format!("m-{id}"));
+    // New people, and restarts.
+    for end in 201..=203 {
+        rig.list(crowd(9..=20, 100..end));
         rig.minutes(60).await;
     }
-    let rig = rig.restart(200, builders([])).await;
+    let rig = rig.restart(200, crowd(9..=20, 100..203)).await;
     rig.minutes(60).await;
-    rig.accept("members", 1).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     rig.minutes(1).await;
     assert_eq!(rig.requests().await.len(), 8);
 
-    // Not if other people are missing by then, however many signed up.
+    // Not if other people are missing by then.
     let rig = eight_missing().await;
-    rig.membership("m-8");
-    rig.lapse("m-9");
+    rig.list(others_missing());
     rig.minutes(60).await;
-    rig.accept("members", 1).await.unwrap();
+    rig.accept("launchpad", 1).await.unwrap();
     assert!(rig.last_response().1.contains("has changed since"));
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
@@ -3173,17 +3081,16 @@ async fn a_button_stays_good_while_the_same_people_are_missing() {
 
 #[tokio::test]
 async fn a_confirmation_lasts_an_hour() {
-    let down = Some(SendError::Temporary("synthetic"));
-    // The website is down for some minutes after the press.
+    // The dashboard is down for some minutes after the press.
     for (minutes, reviews) in [(30, 8), (59, 0), (90, 0)] {
         let rig = eight_missing().await;
-        rig.accept("members", 1).await.unwrap();
-        rig.fakes.world.fail_with(down);
+        rig.accept("launchpad", 1).await.unwrap();
+        rig.server.answer(("launchpad-roles", 500, json!({})));
         rig.minutes(minutes).await;
-        rig.fakes.world.fail_with(None);
+        rig.list(crowd(9..=20, 100..200));
         rig.minutes(60).await;
         assert_eq!(rig.requests().await.len(), reviews, "after {minutes}");
-        let asked = rig.questions("members");
+        let asked = rig.questions("launchpad");
         assert_eq!(asked.len() > 1, reviews == 0, "{asked:?}");
     }
 }
@@ -3241,23 +3148,6 @@ async fn a_yes_to_a_shorter_list_is_not_one_to_an_empty_list() {
     rig.list(builders([]));
     rig.press(&officer("yes:1")).await.unwrap();
     assert_eq!(rig.changes().len(), 10, "nobody loses a role");
-}
-
-#[tokio::test]
-async fn a_much_shorter_membership_list_is_questioned_whoever_has_the_role() {
-    let rig = Rig::new(builders([])).await;
-    rig.link(1, "m-1", true).await;
-    rig.join(1, &[]);
-    for id in 100..200 {
-        rig.membership(&format!("m-{id}"));
-    }
-    rig.tick().await;
-    for id in 100..200 {
-        rig.lapse(&format!("m-{id}"));
-    }
-    rig.next_day().await;
-    let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members"));
 }
 
 #[tokio::test]
@@ -3325,13 +3215,13 @@ async fn an_empty_list_is_not_trusted_after_the_list_was_back() {
 #[tokio::test]
 async fn a_confirmation_does_not_cover_a_shorter_list() {
     let rig = eight_missing().await;
-    rig.accept("members", 1).await.unwrap();
-    // The same people are missing, and one who never linked an account.
-    rig.lapse("m-100");
+    rig.accept("launchpad", 1).await.unwrap();
+    // The same people are missing, and one who is not in the server.
+    rig.list(crowd(9..=20, 101..200));
     rig.minutes(1).await;
     assert_eq!(rig.requests().await, [""; 0]);
     let alert = rig.notices().pop().unwrap();
-    assert_eq!(buttons(&alert), rig.questions("members")[1..]);
+    assert_eq!(buttons(&alert), rig.questions("launchpad")[1..]);
 }
 
 /// Says that the officer channel is private, or why not.
@@ -4130,5 +4020,9 @@ async fn the_background_job_works_and_never_ends() {
     let joined = Incoming::MemberJoined(Arc::new(joined));
     feature.handle(joined, &context).await.unwrap();
     let press = Incoming::Interaction(Arc::new(officer("unknown")));
-    assert!(feature.handle(press, &context).await.is_err());
+    let before = world.effects().len();
+    feature.handle(press, &context).await.unwrap();
+    let after = world.effects();
+    assert_eq!(after.len(), before + 1);
+    assert!(format!("{after:?}").contains(messages::OLD_BUTTON));
 }

@@ -43,6 +43,7 @@ pub const NAME: &str = "roles";
 pub const MIGRATIONS: &[&str] = &[
     include_str!("0001_requests.sql"),
     include_str!("0002_left.sql"),
+    include_str!("0003_membership_reviews.sql"),
 ];
 
 const TICK: Duration = Duration::from_secs(60);
@@ -399,32 +400,24 @@ impl Roles {
         }
     }
 
-    /// The daily removal reviews. If a list is missing or looks wrong, it tries again in an hour.
+    /// The daily removal reviews. If the list is missing or looks wrong, it tries again in an hour.
     async fn reviews(&self, context: &Context) -> Result<(), Failure> {
         let now = context.clock.now();
-        for list in [List::Members, List::Launchpad] {
-            let name = list.checked();
-            let checked = state::number(&context.store, name).await?;
-            if checked.is_some_and(|checked| now - checked < REVIEW_EVERY) {
-                continue;
-            }
-            let done = match list {
-                List::Members => self.review_members(context).await?,
-                List::Launchpad => self.review_launchpad(context).await?,
-                // Has a job of its own.
-                List::Server => continue,
-            };
-            let next = if done {
-                REVIEW_EVERY
-            } else if state::is_confirmed(&context.store, list, now).await? {
-                CONFIRMED_RETRY
-            } else {
-                REVIEW_RETRY
-            };
-            let checked = now - REVIEW_EVERY + next;
-            state::set_numbers(&context.store, vec![(name, checked)]).await?;
+        let list = List::Launchpad;
+        let name = list.checked();
+        let checked = state::number(&context.store, name).await?;
+        if checked.is_some_and(|checked| now - checked < REVIEW_EVERY) {
+            return Ok(());
         }
-        Ok(())
+        let next = if self.review_launchpad(context).await? {
+            REVIEW_EVERY
+        } else if state::is_confirmed(&context.store, list, now).await? {
+            CONFIRMED_RETRY
+        } else {
+            REVIEW_RETRY
+        };
+        let checked = now - REVIEW_EVERY + next;
+        state::set_numbers(&context.store, vec![(name, checked)]).await
     }
 
     /// Shows waiting requests to officers. In practice mode they keep waiting.
@@ -465,7 +458,7 @@ impl Roles {
         Ok(())
     }
 
-    /// Takes people whose data was deleted out of the questions about them. Returns messages that
+    /// Takes people out of the messages in [`state::redactions`]. Returns messages that
     /// Discord does not let the bot change, which officers have to delete by hand: at most as many
     /// as fit in one message.
     async fn redact(&self, context: &Context) -> Result<Vec<Posted>, Failure> {

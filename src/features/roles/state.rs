@@ -188,7 +188,6 @@ pub async fn reviews(store: &Store, role: Id<RoleMarker>) -> Result<Reviews, Fai
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum List {
-    Members,
     Launchpad,
     /// Everyone in the Discord server.
     Server,
@@ -197,14 +196,13 @@ pub enum List {
 impl List {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Members => "members",
             Self::Launchpad => "launchpad",
             Self::Server => "server",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Members, Self::Launchpad, Self::Server]
+        [Self::Launchpad, Self::Server]
             .into_iter()
             .find(|list| list.name() == name)
     }
@@ -212,7 +210,6 @@ impl List {
     /// The name of the number that says when it was last checked.
     pub const fn checked(self) -> &'static str {
         match self {
-            Self::Members => "members-checked",
             Self::Launchpad => "launchpad-checked",
             Self::Server => "server-checked",
         }
@@ -639,7 +636,7 @@ pub async fn mark_posted(store: &Store, posted: Posted, now: i64) -> Result<(), 
     Ok(())
 }
 
-/// Messages that still name a person whose data was deleted.
+/// Messages about closed requests that still name a person, mostly one whose data was deleted.
 pub async fn redactions(store: &Store) -> Result<Vec<Posted>, Failure> {
     let messages = store
         .call(|db| {
@@ -696,33 +693,6 @@ pub async fn set_numbers(store: &Store, numbers: Vec<(&'static str, i64)>) -> Re
         })
         .await?;
     Ok(())
-}
-
-/// Every membership that a Discord account proved it owns.
-pub async fn linked(store: &Store) -> Result<Vec<(Id<UserMarker>, String)>, Failure> {
-    let links = store
-        .call(|db| {
-            db.prepare("SELECT discord_id, membership_id FROM members ORDER BY discord_id")?
-                .query_map([], |row| Ok((id_at(row, "discord_id")?, row.get(1)?)))?
-                .collect()
-        })
-        .await?;
-    Ok(links)
-}
-
-/// The membership that this person proved they own.
-pub async fn membership(store: &Store, person: Id<UserMarker>) -> Result<Option<String>, Failure> {
-    let id = store
-        .call(move |db| {
-            db.query_row(
-                "SELECT membership_id FROM members WHERE discord_id = ?1",
-                [stored(person)],
-                |row| row.get(0),
-            )
-            .optional()
-        })
-        .await?;
-    Ok(id)
 }
 
 /// When the bot gave each person this role, unless it took it away again later.
