@@ -22,11 +22,6 @@ use twilight_model::{
     },
 };
 
-/// The website accepts this many memberships in one question.
-const LOOKUP: usize = 100;
-
-const FAULT: &str = "It is empty or incomplete, which looks like a fault. No role was put up for \
-                     review";
 const EMPTY: &str = "It is empty. No role was put up for review. If that is right, for example \
                      because the last cohort ended, press the button";
 const SHRUNK: &str = "People are missing from it, more than the bot accepts without asking. No role \
@@ -197,39 +192,6 @@ impl Roles {
         Ok(())
     }
 
-    /// Looks for linked memberships that no longer exist. Returns whether the check is done for
-    /// today.
-    pub(super) async fn review_members(&self, context: &Context) -> Result<bool, Failure> {
-        let linked = state::linked(&context.store).await?;
-        if linked.is_empty() {
-            return Ok(true);
-        }
-        let ids: Vec<_> = linked.iter().map(|(_, id)| id.clone()).collect();
-        let mut existing = BTreeSet::new();
-        let mut total = i64::MAX;
-        for ids in ids.chunks(LOOKUP) {
-            let answer = context.member_lookup.existing(ids).await;
-            self.signals.note(Service::MembershipCheck, &answer);
-            let Ok(answer) = answer else { return Ok(false) };
-            existing.extend(answer.ids);
-            total = total.min(answer.total.try_into().unwrap_or(i64::MAX));
-        }
-        let role = Listed {
-            role: self.settings.member,
-            reason: messages::NOT_A_MEMBER,
-            on_list: linked
-                .iter()
-                .filter(|(_, id)| existing.contains(id))
-                .map(|(person, _)| *person)
-                .collect(),
-            known: linked.iter().map(|(person, _)| *person).collect(),
-        };
-        // The website always has members, and never fewer than were just found.
-        let broken = total == 0 || total < count(role.on_list.len());
-        self.review_list(context, List::Members, total, broken, vec![role])
-            .await
-    }
-
     /// Looks for Launchpad roles that the bot gave to people who are not on the dashboard's list
     /// any more. Returns whether the check is done for today.
     pub(super) async fn review_launchpad(&self, context: &Context) -> Result<bool, Failure> {
@@ -242,7 +204,6 @@ impl Roles {
             let given = state::given(&context.store, role, true).await?;
             roles.push(Listed {
                 role,
-                reason: messages::NOT_IN_LAUNCHPAD,
                 on_list: list
                     .iter()
                     .filter(|(_, listed)| *listed == kind)
@@ -251,8 +212,7 @@ impl Roles {
                 known: given.into_keys().collect(),
             });
         }
-        self.review_list(context, List::Launchpad, count(list.len()), false, roles)
-            .await
+        self.review_list(context, count(list.len()), roles).await
     }
 
     /// Puts people up for review who have a role but are not on its list. If the list may be
@@ -260,17 +220,12 @@ impl Roles {
     async fn review_list(
         &self,
         context: &Context,
-        list: List,
         total: i64,
-        broken: bool,
         roles: Vec<Listed>,
     ) -> Result<bool, Failure> {
         let store = &context.store;
+        let list = List::Launchpad;
         let service = service(list);
-        if broken {
-            self.list_trouble(service, FAULT, None);
-            return Ok(false);
-        }
         let known = roles.iter().flat_map(|role| role.known.iter().copied());
         let Some(members) = self.members_among(context, known.collect()).await else {
             return Ok(false);
@@ -298,7 +253,7 @@ impl Roles {
                 .map(|person| Gone {
                     person: *person,
                     role,
-                    reason: listed.reason,
+                    reason: messages::NOT_IN_LAUNCHPAD,
                 })
                 .collect();
             // An empty list also decides about those who are up for review already: Remove trusts it
@@ -317,8 +272,8 @@ impl Roles {
             doubtful |= listed.on_list.is_empty() || too_many(missing, count(holders.len()));
             gone.extend(new);
         }
-        // Then the Launchpad list decides nothing. After the last cohort, it is simply empty.
-        doubtful &= !(list == List::Launchpad && nobody_has_a_role);
+        // Then the list decides nothing. After the last cohort, it is simply empty.
+        doubtful &= !nobody_has_a_role;
         let now = context.clock.now();
         let missing: BTreeSet<_> = gone.iter().map(|gone| (gone.role, gone.person)).collect();
         let shape = Shape {
@@ -360,21 +315,6 @@ impl Roles {
         request: &Request,
         context: &Context,
     ) -> Result<bool, Failure> {
-        if request.role == self.settings.member {
-            let membership = state::membership(&context.store, request.person).await?;
-            let Some(membership) = membership else {
-                return Ok(false);
-            };
-            let answer = context
-                .member_lookup
-                .existing(std::slice::from_ref(&membership))
-                .await
-                .map_err(|_| UNSURE)?;
-            return match (answer.ids.contains(&membership), answer.total) {
-                (false, 0) => Err(UNSURE),
-                (back, _) => Ok(back),
-            };
-        }
         let kind = self
             .kind(request.role)
             .ok_or(Failure("the bot's settings no longer include this role"))?;
@@ -404,15 +344,13 @@ impl Roles {
 /// What a list says about one role.
 struct Listed {
     role: Id<RoleMarker>,
-    reason: &'static str,
     on_list: BTreeSet<Id<UserMarker>>,
-    /// Everyone who was linked, or whom the bot gave the role.
+    /// Everyone whom the bot gave the role.
     known: BTreeSet<Id<UserMarker>>,
 }
 
 pub const fn service(list: List) -> Service {
     match list {
-        List::Members => Service::MembershipList,
         List::Launchpad => Service::LaunchpadList,
         List::Server => Service::ServerList,
     }

@@ -230,10 +230,6 @@ impl MemberLookup for Leaves {
         Box::pin(async { Ok(None) })
     }
 
-    fn existing<'a>(&'a self, _: &'a [String]) -> Boxed<'a, Result<Existing, SendError>> {
-        Box::pin(async { Ok(Existing::default()) })
-    }
-
     fn display_name<'a>(&'a self, _: &'a str) -> Boxed<'a, Result<Option<String>, SendError>> {
         Box::pin(async { Ok(None) })
     }

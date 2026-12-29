@@ -27,6 +27,7 @@ use twilight_model::{
 };
 
 pub const OFFICERS_ONLY: &str = "Only officers can do this.";
+pub const OLD_BUTTON: &str = "The bot no longer uses this button. Nothing was changed.";
 pub const FAILED: &str = "Something went wrong. Please try again in a few minutes.";
 
 pub const NOT_DELETED: &str = "The bot's database is damaged and needs a repair. Nothing was \
@@ -54,7 +55,6 @@ pub fn help_reason(code: &str) -> &'static str {
     known.unwrap_or(&HELP_REASONS[0]).0
 }
 
-pub const NOT_A_MEMBER: &str = "not-a-member";
 pub const NOT_IN_LAUNCHPAD: &str = "not-in-launchpad";
 
 pub fn text(text: impl Into<String>) -> Outgoing {
@@ -103,17 +103,10 @@ fn question(request: &Request) -> String {
                 request.id
             )
         }
-        Kind::Review => {
-            let list = if request.reason == NOT_A_MEMBER {
-                "membership"
-            } else {
-                "Launchpad"
-            };
-            format!(
-                "**Role review {}**\n<@{person}> has <@&{role}> but is no longer on the {list} list.\nNothing changes until an officer decides.",
-                request.id
-            )
-        }
+        Kind::Review => format!(
+            "**Role review {}**\n<@{person}> has <@&{role}> but is no longer on the Launchpad list.\nNothing changes until an officer decides.",
+            request.id
+        ),
     }
 }
 
@@ -381,8 +374,8 @@ pub const LINKS: usize = 8;
 /// Asks officers to delete messages that the bot could not change, with a link to each.
 pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
     let mut text = String::from(
-        "The bot could not take a deleted person out of these messages. Please delete them by \
-         hand if they are still there:",
+        "The bot could not change these messages on closed requests. Please delete them by hand if \
+         they are still there:",
     );
     for Posted {
         message, channel, ..
@@ -405,8 +398,8 @@ pub fn unknown_message(request: i64) -> Outgoing {
     ))
 }
 
-/// Replaces a question about a person whose data was deleted, some time later. By then the bot may
-/// no longer know whether the deletion was complete.
+/// Replaces a question that was closed, usually because the person's data was deleted some time
+/// earlier. By then the bot may no longer know whether the deletion was complete.
 pub fn taken_out(request: i64) -> Outgoing {
     text(format!(
         "**Request {request}** is closed. The person was taken out of this message."

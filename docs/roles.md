@@ -15,9 +15,9 @@ Every 10 minutes, the bot gives everyone on the dashboard's Launchpad list who i
 
 ## Role reviews
 
-Once a day, the bot asks officers about people whose membership is gone, or who are off the Launchpad list but have a role that the bot gave. It **changes nothing by itself**. After **Keep**, it does not ask about that person and role again until they return to the list.
+Once a day, the bot asks officers about people who are off the Launchpad list but have a role that the bot gave. It **changes nothing by itself**. After **Keep**, it does not ask about that person and role again until they return to the list.
 
-If many people are missing from a list, the bot tells officers instead. If it is right, press **The new list is right**, which counts for an hour.
+If many people are missing from the list, the bot tells officers instead. If it is right, press **The new list is right**, which counts for an hour.
 
 ## Alerts
 
