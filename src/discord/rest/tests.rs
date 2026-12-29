@@ -262,12 +262,12 @@ async fn a_bot_outside_the_server_is_not_a_wrong_channel() {
 async fn a_late_or_dismissed_answer_says_so() {
     const LATE: SendError = SendError::Refused("Discord stopped waiting for this answer");
     const GONE: SendError = SendError::Refused("the message to change is gone");
+    const EXPIRED: SendError = SendError::Refused("Discord no longer accepts this answer");
     for (status, code, expected) in [
         (404, 10_062, LATE),
         (404, 10_008, GONE),
-        (404, 10_015, GONE),
-        // After 15 minutes, the token of the interaction no longer works.
-        (401, 50_027, GONE),
+        (404, 10_015, EXPIRED),
+        (401, 50_027, EXPIRED),
     ] {
         let discord = Discord::start(move |_, _| {
             answer(status, "", &json!({"code": code, "message": "synthetic"}))
@@ -284,4 +284,30 @@ async fn a_late_or_dismissed_answer_says_so() {
         let edit = within(InteractionReplies::edit(&rest, &press, &note())).await;
         assert_eq!(edit, Err(expected), "{code}");
     }
+}
+
+#[tokio::test]
+async fn a_token_that_fails_right_after_the_first_response_is_no_dismissed_message() {
+    let discord = Discord::start(|line, _| {
+        if line.starts_with("PATCH") {
+            answer(401, "", &json!({"code": 50_027, "message": "synthetic"}))
+        } else {
+            answer(200, "", &found())
+        }
+    })
+    .await;
+    let rest = discord.rest();
+    let press = button("verification:start", true);
+    let response = InteractionResponse {
+        kind: InteractionResponseType::Modal,
+        data: None,
+    };
+    let first = within(InteractionReplies::respond(&rest, &press, &response)).await;
+    assert_eq!(first, Ok(()));
+    let edit = within(InteractionReplies::edit(&rest, &press, &note())).await;
+    let expired = SendError::Refused("Discord no longer accepts this answer");
+    assert_eq!(edit, Err(expired));
+    // The bot's own token still counts as good.
+    let member = within(rest.fetch(Id::new(PERSON))).await;
+    assert!(member.is_ok(), "{member:?}");
 }

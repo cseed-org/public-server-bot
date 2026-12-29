@@ -10,17 +10,10 @@ use crate::{
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeSet, VecDeque},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 const UNREADABLE: SendError = SendError::Temporary("the membership lookup's answer was unreadable");
 const TOO_MANY: &str = "the membership lookup got too many requests";
-const BAD_REQUEST: SendError = SendError::Refused("the website does not accept what the bot asked");
-const TOO_LARGE: SendError = SendError::Refused("the website found the request too large");
-/// The most requests for one batch. The website takes 30 questions a minute.
-const MOST_PARTS: usize = 20;
 
 pub(super) struct Website {
     client: reqwest::Client,
@@ -147,11 +140,15 @@ fn refusal(status: StatusCode) -> SendError {
 /// An answer that neither route is known to give.
 fn unexpected(status: StatusCode) -> SendError {
     match status {
-        StatusCode::BAD_REQUEST => BAD_REQUEST,
+        StatusCode::BAD_REQUEST => {
+            SendError::Refused("the website does not accept what the bot asked")
+        }
         StatusCode::FORBIDDEN => {
             SendError::Refused("something in front of the website blocked the request")
         }
-        StatusCode::PAYLOAD_TOO_LARGE => TOO_LARGE,
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            SendError::Refused("the website found the request too large")
+        }
         StatusCode::UNSUPPORTED_MEDIA_TYPE => {
             SendError::Refused("the website does not accept the request's format")
         }
@@ -171,56 +168,6 @@ fn unexpected(status: StatusCode) -> SendError {
 /// `question` is a fixed word, so that the log shows what failed and nothing about anyone.
 fn failed(question: &'static str, error: SendError) {
     tracing::warn!(question, "a request to the website failed: {error}");
-}
-
-/// What came of asking about one batch.
-pub(super) struct Parts<T, R> {
-    pub answers: Vec<R>,
-    /// The entries behind `answers`.
-    pub answered: Vec<T>,
-    /// The entries that the website refuses by themselves. Only a fault of theirs if `answers`
-    /// is not empty.
-    pub refused: Vec<T>,
-    pub error: Option<SendError>,
-}
-
-/// If the website refuses what is in a request, asks again in halves, so that one entry cannot
-/// stop all the others.
-pub(super) async fn in_parts<T: Clone, R, F>(all: Vec<T>, ask: impl Fn(Vec<T>) -> F) -> Parts<T, R>
-where
-    F: Future<Output = Result<R, SendError>>,
-{
-    let mut done = Parts {
-        answers: Vec::new(),
-        answered: Vec::new(),
-        refused: Vec::new(),
-        error: None,
-    };
-    let mut waiting = VecDeque::from([all]);
-    for _ in 0..MOST_PARTS {
-        let Some(mut part) = waiting.pop_front() else {
-            break;
-        };
-        match ask(part.clone()).await {
-            Ok(answer) => {
-                done.answers.push(answer);
-                done.answered.append(&mut part);
-            }
-            Err(error) => {
-                done.error = Some(error);
-                if error != BAD_REQUEST && error != TOO_LARGE {
-                    break;
-                }
-                if part.len() > 1 {
-                    let second = part.split_off(part.len() / 2);
-                    waiting.extend([part, second]);
-                } else {
-                    done.refused.append(&mut part);
-                }
-            }
-        }
-    }
-    done
 }
 
 /// A text or `null`. A missing or different value is an error, never "no member".

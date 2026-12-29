@@ -153,8 +153,11 @@ pub const MESSAGE_GONE: SendError = SendError::Refused("the message was deleted"
 pub const ANSWER_TOO_LATE: SendError =
     SendError::Refused("Discord stopped waiting for this answer");
 
-/// The answer was dismissed, or is too old to change.
+/// The answer's message is gone: the person dismissed it.
 pub const ANSWER_GONE: SendError = SendError::Refused("the message to change is gone");
+
+/// The interaction's token does not work, for example 15 minutes after the press.
+pub const ANSWER_EXPIRED: SendError = SendError::Refused("Discord no longer accepts this answer");
 
 pub trait MailSender: Send + Sync {
     fn send<'a>(&'a self, mail: &'a Mail) -> Boxed<'a, Result<(), SendError>>;
