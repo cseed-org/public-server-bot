@@ -5,6 +5,7 @@ use public_server_bot::testing::{
     BOT, CHANNEL, GUILD, PERSON,
     app::{Setup, TellsWhenStopping, TestApp, channel_line, dm_line},
     http::{FakeHttp, Request, Route},
+    local,
     payloads::{
         button_json, channel, command_json, form_json, member_json, message, overwrite, role, user,
     },
@@ -695,7 +696,7 @@ async fn both_features_finish_when_the_bot_stops() {
     setup.urls[0].1 = format!("http://{}", website.local_addr().unwrap());
     setup.features = vec![Arc::new(TellsWhenStopping(stopping.clone()))];
     tokio::spawn(async move {
-        let (mut stream, _) = website.accept().await.unwrap();
+        let mut stream = local::accept(&website).await;
         stream.read_u8().await.unwrap();
         asked.send(()).unwrap();
         stopping.notified().await;
