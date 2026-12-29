@@ -576,63 +576,96 @@ async fn a_much_shorter_list_needs_an_officers_word() {
     assert_eq!(rig.changes().len(), 10, "nothing is removed by itself");
 }
 
-/// An earlier version asked about memberships that had ended.
-#[tokio::test]
-async fn old_questions_about_memberships_end() {
-    let rig = Rig::new(builders([9])).await;
-    rig.sql(|db| {
-        db.execute_batch(
-            "INSERT INTO members VALUES (400, 'm-1', 0);
-             INSERT INTO roles_requests
+/// The bot right after an update from a version that asked about memberships that had ended. No
+/// background job has run yet. Everyone has `role`, which those questions are about.
+async fn after_the_membership_reviews(role: u64) -> Rig {
+    let mut rig = Rig::new(builders([9])).await;
+    rig.sql(move |db| {
+        db.execute_batch(&format!(
+            "INSERT INTO roles_requests
                  (discord_id, role_id, reason, status, posted_at, message_id, channel_id, kind,
                   created_at)
-             VALUES (1, 801, 'not-a-member', 'open', 0, 71, 100, 'review', 0),
-                 (2, 801, 'not-a-member', 'open', NULL, NULL, NULL, 'review', 0),
-                 (3, 801, 'not-a-member', 'claimed', 0, 73, 100, 'review', 0),
-                 (4, 801, 'not-a-member', 'no', 0, 74, 100, 'review', 0),
-                 (5, 802, 'not-in-launchpad', 'open', 0, 75, 100, 'review', 0);
-             UPDATE roles_requests SET channel_id = 300 WHERE channel_id IS NOT NULL;",
-        )
+             VALUES (1, {role}, 'not-a-member', 'open', 0, 71, {CHANNEL}, 'review', 0),
+                 (2, {role}, 'not-a-member', 'open', NULL, NULL, NULL, 'review', 0),
+                 (3, {role}, 'not-a-member', 'claimed', 0, 73, {CHANNEL}, 'review', 0),
+                 (4, {role}, 'not-a-member', 'no', 0, 74, {CHANNEL}, 'review', 0),
+                 (5, {MENTOR}, 'not-in-launchpad', 'open', 0, 75, {CHANNEL}, 'review', 0),
+                 (6, {MEMBER}, 'asked', 'open', 0, 76, {CHANNEL}, 'help', 0);
+             DELETE FROM migrations WHERE owner = 'roles' AND number >= 3;"
+        ))
     })
     .await;
-    for id in [1, 2, 3, PERSON] {
-        rig.join(id, &[MEMBER]);
+    for id in 1..=4 {
+        rig.join(id, &[role]);
     }
-    rig.next_day().await;
-    rig.next_day().await;
-    let now = [
-        "review 1 closed",
-        "review 2 closed",
-        "review 3 closed",
-        "review 4 no",
-        "review 5 open",
-    ];
-    assert_eq!(rig.requests().await, now);
-    // Their buttons are gone, and nobody is asked again.
-    assert_eq!(
-        officer_edits(&rig),
-        [messages::taken_out(1), messages::taken_out(3)]
-    );
-    assert_eq!(rig.notices(), []);
-    rig.press(&from(
-        command_json(officers::SUMMARY),
-        OFFICER,
-        &[OFFICER_ROLE],
-    ))
-    .await
-    .unwrap();
+    let path = rig.fakes.dir.path().join("bot.sqlite3");
+    rig.fakes.context.store = Store::open(&path).unwrap();
+    rig
+}
+
+const AFTER_THE_REVIEWS: [&str; 6] = [
+    "review 1 closed",
+    "review 2 closed",
+    "review 3 closed",
+    "review 4 no",
+    "review 5 open",
+    "help 6 open",
+];
+
+#[tokio::test]
+async fn an_update_ends_the_questions_about_memberships() {
+    let rig = after_the_membership_reviews(MEMBER).await;
+    assert_eq!(rig.requests().await, AFTER_THE_REVIEWS);
+    let summary = from(command_json(officers::SUMMARY), OFFICER, &[OFFICER_ROLE]);
+    rig.press(&summary).await.unwrap();
     assert!(rig.last_response().1.contains("Role reviews: 1"));
 
-    for action in ["yes:1", "no:1"] {
-        rig.press(&officer(action)).await.unwrap();
-        assert!(rig.last_response().1.contains("or it was closed"));
+    // Practice mode changes no message, and forgets none.
+    let rig = rig.restart_with(true).await;
+    rig.minutes(15).await;
+    assert_eq!(officer_edits(&rig), []);
+    let rig = rig.restart_with(false).await;
+    rig.minutes(15).await;
+    // Their buttons are gone, and the one that was not posted never is.
+    let closed = [messages::taken_out(1), messages::taken_out(3)];
+    assert_eq!(officer_edits(&rig), closed);
+    assert_eq!(rig.notices(), []);
+    assert_eq!(rig.requests().await, AFTER_THE_REVIEWS);
+}
+
+/// Also if the role is one that the bot now gives to builders.
+#[tokio::test]
+async fn an_old_question_about_a_membership_decides_nothing() {
+    for role in [MEMBER, BUILDER] {
+        let rig = after_the_membership_reviews(role).await;
+        for action in ["yes:1", "no:1", "yes:3", "no:3", "yes:4"] {
+            rig.press(&officer(action)).await.unwrap();
+            assert!(rig.last_response().1.contains("or it was closed"));
+        }
+        // The question about the whole list.
+        rig.press(&officer("accept:members:7")).await.unwrap();
+        let (kind, text, _) = rig.last_response();
+        assert_eq!(kind, InteractionResponseType::UpdateMessage);
+        assert_eq!(text, messages::OLD_BUTTON);
+        assert_eq!(rig.requests().await, AFTER_THE_REVIEWS);
+        assert_eq!(rig.changes(), []);
     }
-    // The question about the whole list.
-    rig.press(&officer("accept:members:7")).await.unwrap();
-    let (kind, text, _) = rig.last_response();
-    assert_eq!(kind, InteractionResponseType::UpdateMessage);
-    assert!(text.contains("no longer uses this button"), "{text}");
-    assert_eq!(rig.changes(), []);
+}
+
+/// The people were not deleted, so officers may not be told so.
+#[tokio::test]
+async fn officers_delete_what_the_bot_cannot_change_after_the_update() {
+    let mut rig = after_the_membership_reviews(MEMBER).await;
+    rig.roles.settings.channel = Id::new(CHANNEL + 1);
+    rig.tick().await;
+    rig.tick().await;
+    let [notice] = rig.notices().try_into().unwrap();
+    for message in [71, 73] {
+        let link = format!("/{GUILD}/{CHANNEL}/{message}");
+        assert!(notice.text.contains(&link), "{}", notice.text);
+    }
+    assert!(notice.text.contains("closed requests"), "{}", notice.text);
+    assert!(!notice.text.contains("deleted person"), "{}", notice.text);
 }
 
 #[tokio::test]

@@ -433,26 +433,6 @@ pub async fn close_reviews(
     Ok(())
 }
 
-/// Closes the reviews of ended memberships that an earlier version opened, and has their messages
-/// changed as those of [`redactions`].
-pub async fn close_membership_reviews(store: &Store) -> Result<(), Failure> {
-    store
-        .call(|db| {
-            let transaction = db.transaction()?;
-            transaction.execute_batch(
-                "INSERT OR IGNORE INTO roles_redactions (message_id, channel_id, request_id)
-                 SELECT message_id, channel_id, id FROM roles_requests
-                 WHERE reason = 'not-a-member' AND status IN ('open', 'claimed')
-                 AND message_id IS NOT NULL;
-                 UPDATE roles_requests SET status = 'closed'
-                 WHERE reason = 'not-a-member' AND status IN ('open', 'claimed');",
-            )?;
-            transaction.commit()
-        })
-        .await?;
-    Ok(())
-}
-
 /// What an officer's press on a request comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Press {
@@ -656,7 +636,7 @@ pub async fn mark_posted(store: &Store, posted: Posted, now: i64) -> Result<(), 
     Ok(())
 }
 
-/// Messages that still name a person whose data was deleted.
+/// Messages about closed requests that still name a person, mostly one whose data was deleted.
 pub async fn redactions(store: &Store) -> Result<Vec<Posted>, Failure> {
     let messages = store
         .call(|db| {

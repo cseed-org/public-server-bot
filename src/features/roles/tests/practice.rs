@@ -4,7 +4,7 @@ use super::*;
 
 impl Rig {
     /// Restarts the bot with practice mode on or off, and the same database.
-    async fn restart_with(mut self, practice_mode: bool) -> Self {
+    pub(super) async fn restart_with(mut self, practice_mode: bool) -> Self {
         let world = &self.fakes.world;
         let senders = Senders {
             direct_messages: world.clone(),

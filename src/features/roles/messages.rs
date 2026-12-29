@@ -374,8 +374,8 @@ pub const LINKS: usize = 8;
 /// Asks officers to delete messages that the bot could not change, with a link to each.
 pub fn delete_by_hand(guild: Id<GuildMarker>, messages: &[Posted]) -> String {
     let mut text = String::from(
-        "The bot could not take a deleted person out of these messages. Please delete them by \
-         hand if they are still there:",
+        "The bot could not change these messages on closed requests. Please delete them by hand if \
+         they are still there:",
     );
     for Posted {
         message, channel, ..
@@ -398,8 +398,8 @@ pub fn unknown_message(request: i64) -> Outgoing {
     ))
 }
 
-/// Replaces a question about a person whose data was deleted, some time later. By then the bot may
-/// no longer know whether the deletion was complete.
+/// Replaces a question that was closed, usually because the person's data was deleted some time
+/// earlier. By then the bot may no longer know whether the deletion was complete.
 pub fn taken_out(request: i64) -> Outgoing {
     text(format!(
         "**Request {request}** is closed. The person was taken out of this message."

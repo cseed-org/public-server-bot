@@ -43,6 +43,7 @@ pub const NAME: &str = "roles";
 pub const MIGRATIONS: &[&str] = &[
     include_str!("0001_requests.sql"),
     include_str!("0002_left.sql"),
+    include_str!("0003_membership_reviews.sql"),
 ];
 
 const TICK: Duration = Duration::from_secs(60);
@@ -373,7 +374,6 @@ impl Roles {
             results.push(self.give_launchpad_roles(context).await);
         }
         results.push(self.reviews(context).await);
-        results.push(state::close_membership_reviews(&context.store).await);
         results.push(self.finish_deletions(context).await);
         results.push(self.post_requests(context).await);
         results.push(self.post_role_log(context).await);
@@ -458,7 +458,7 @@ impl Roles {
         Ok(())
     }
 
-    /// Takes people whose data was deleted out of the questions about them. Returns messages that
+    /// Takes people out of the messages in [`state::redactions`]. Returns messages that
     /// Discord does not let the bot change, which officers have to delete by hand: at most as many
     /// as fit in one message.
     async fn redact(&self, context: &Context) -> Result<Vec<Posted>, Failure> {
