@@ -104,14 +104,14 @@ fn person_locked(db: &Connection, person: Person) -> rusqlite::Result<bool> {
 }
 
 /// Whether there were too many wrong codes for an address, which takes several people.
-fn address_locked(db: &Connection, address_hash: &[u8]) -> rusqlite::Result<bool> {
+fn address_locked(db: &Connection, address_hash: &[u8], now: i64) -> rusqlite::Result<bool> {
     let wrong = count(
         db,
         "SELECT coalesce(sum(min(wrong, ?2)), 0) FROM (
              SELECT count(*) AS wrong FROM verification_failures
-             WHERE address_hash = ?1 GROUP BY discord_id
+             WHERE address_hash = ?1 AND at > ?3 GROUP BY discord_id
          )",
-        params![address_hash, FAILURES_EACH],
+        params![address_hash, FAILURES_EACH, now - MONTH],
     )?;
     Ok(wrong >= FAILURES)
 }
@@ -121,7 +121,7 @@ fn address_locked(db: &Connection, address_hash: &[u8]) -> rusqlite::Result<bool
 fn address_used_up(db: &Connection, address_hash: &[u8], now: i64) -> rusqlite::Result<bool> {
     let requests = "SELECT count(*) FROM verification_requests
          WHERE address_hash = ?1 AND at > ?2 AND used_up = 0";
-    Ok(address_locked(db, address_hash)?
+    Ok(address_locked(db, address_hash, now)?
         || count(db, requests, params![address_hash, now - DAY])? >= ADDRESS_PER_DAY
         || count(db, requests, params![address_hash, now - MONTH])? >= ADDRESS_PER_MONTH)
 }
@@ -310,7 +310,7 @@ pub(super) fn enter(
     if person_locked(&tx, who)? {
         return Ok((Entry::Locked, false));
     }
-    let address_locked = address_locked(&tx, &address_hash)?;
+    let address_locked = address_locked(&tx, &address_hash, now)?;
     let left = CODE_TRIES - tries - 1;
     tx.execute(
         "UPDATE verification_codes SET tries = tries + 1 WHERE id = ?1",

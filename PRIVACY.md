@@ -8,6 +8,8 @@ The bot's database holds no names, no email addresses and no messages. Every row
 
 **Until deletion** means until 30 days after you leave the server, or until officers delete it. After 30 days, the bot normally takes up to a day more to delete, or longer if it or that part of it was off.
 
+The bot normally deletes verification data up to about 6 hours after its 30 days are over.
+
 | What | Why | For how long |
 | --- | --- | --- |
 | How far your invitation to verify got. This covers everyone in the server, and everyone whom the older bot had met, even if they have left | To invite new people once | Until deletion. A bare list of the IDs that the bot has met stays even then |
